@@ -9667,6 +9667,121 @@ fn poly_curve_arc_area(segs: &[PolyCurveSeg]) -> f64 {
         .sum()
 }
 
+fn poly_curve_bbox(segs: &[PolyCurveSeg]) -> Option<[f64; 4]> {
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for seg in segs {
+        match *seg {
+            PolyCurveSeg::Line(p0, p1) => {
+                for [x, y] in [p0, p1] {
+                    if x.is_finite() && y.is_finite() {
+                        min_x = min_x.min(x);
+                        min_y = min_y.min(y);
+                        max_x = max_x.max(x);
+                        max_y = max_y.max(y);
+                    }
+                }
+            }
+            PolyCurveSeg::Arc(a) => {
+                if let Some((x0, y0, x1, y1)) = a.bbox() {
+                    min_x = min_x.min(x0);
+                    min_y = min_y.min(y0);
+                    max_x = max_x.max(x1);
+                    max_y = max_y.max(y1);
+                }
+            }
+        }
+    }
+    if min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite() {
+        Some([min_x, min_y, max_x, max_y])
+    } else {
+        None
+    }
+}
+
+fn area_contour_exact_bbox(contour: &AreaContour) -> Option<[f64; 4]> {
+    let (pts, _, arc, segs_opt, _) = contour;
+    if let Some(a) = arc {
+        if let Some((x0, y0, x1, y1)) = a.bbox() {
+            return Some([x0, y0, x1, y1]);
+        }
+    }
+    if let Some(segs) = segs_opt {
+        if let Some(bb) = poly_curve_bbox(segs) {
+            return Some(bb);
+        }
+    }
+    bbox_from_points(pts)
+}
+
+fn materialize_contour_node_for_overlay(
+    node: &ContourNode,
+    steps: usize,
+    point_budget: &mut usize,
+) -> Option<(Vec<[f64; 2]>, bool)> {
+    let (mut pts, used_approx) = if let Some(arc) = &node.arc {
+        *point_budget = point_budget.checked_sub(steps)?;
+        (overlay_conic(arc, steps), true)
+    } else if let Some(ref segs) = node.curve_segments {
+        let p = overlay_poly_curve_segments(segs, steps, point_budget)?;
+        (p, true)
+    } else {
+        (node.pts.clone(), node.is_curved)
+    };
+    if contour_signed_area(&pts) < 0.0 {
+        pts.reverse();
+    }
+    Some((pts, used_approx))
+}
+
+fn deduplicate_area_contours_local(
+    contours: &[AreaContour],
+    eps_len: f64,
+    eps_area: f64,
+) -> Vec<ContourNode> {
+    let dedup_eps = (eps_len * 10.0).max(f64::MIN_POSITIVE);
+    let mut seen: HashMap<(u128, usize), Vec<[f64; 4]>> = HashMap::with_capacity(contours.len());
+    let mut unique: Vec<ContourNode> = Vec::with_capacity(contours.len());
+    for contour in contours {
+        let (c, exact_opt, arc, segs_opt, is_curved) = contour;
+        if c.len() < 3 {
+            continue;
+        }
+        let poly_area = contour_signed_area(c).abs();
+        let curved_analytic = exact_opt
+            .filter(|a| a.is_finite() && *a > eps_area)
+            .filter(|a| poly_area > eps_area && (*a - poly_area).abs() / *a > 1e-7);
+        let eff_area = curved_analytic.unwrap_or(poly_area);
+        if !eff_area.is_finite() || eff_area <= eps_area {
+            continue;
+        }
+        let Some(bb) = area_contour_exact_bbox(contour) else {
+            continue;
+        };
+        let sig = canonical_contour_signature(c, dedup_eps);
+        let bucket_bbs = seen.entry(sig).or_default();
+        let is_dup = bucket_bbs.iter().any(|prev_bb| {
+            (bb[0] - prev_bb[0]).abs() <= dedup_eps
+                && (bb[1] - prev_bb[1]).abs() <= dedup_eps
+                && (bb[2] - prev_bb[2]).abs() <= dedup_eps
+                && (bb[3] - prev_bb[3]).abs() <= dedup_eps
+        });
+        if !is_dup {
+            bucket_bbs.push(bb);
+            let node_curved =
+                *is_curved || curved_analytic.is_some() || arc.is_some() || segs_opt.is_some();
+            unique.push(
+                ContourNode::new(c.clone(), bb, eff_area, *arc, eps_len)
+                    .with_curved(node_curved)
+                    .with_curve_segments(segs_opt.clone()),
+            );
+        }
+    }
+    unique
+}
+
 fn overlay_poly_curve_segments(
     segs: &[PolyCurveSeg],
     full_circle_steps: usize,
@@ -9739,17 +9854,9 @@ fn union_area_of_level(nodes: &[&ContourNode]) -> Option<(f64, usize, bool)> {
         let mut raw = Vec::with_capacity(group.len());
         for index in group {
             let node = nodes[index];
-            let mut pts = if let Some(arc) = &node.arc {
-                point_budget = point_budget.checked_sub(steps)?;
-                overlay_conic(arc, steps)
-            } else if let Some(ref segs) = node.curve_segments {
-                overlay_poly_curve_segments(segs, steps, &mut point_budget)?
-            } else {
-                node.pts.clone()
-            };
-            if contour_signed_area(&pts) < 0.0 {
-                pts.reverse();
-            }
+            let (pts, node_approx) =
+                materialize_contour_node_for_overlay(node, steps, &mut point_budget)?;
+            used_curve_discretization |= node_approx;
             raw.push(pts);
         }
         let (area, shapes) = overlay_area_with_rule(&raw, FillRule::NonZero);
@@ -9770,10 +9877,9 @@ fn strictly_nested_net_and_gross_partitioned(
     }
     let mut valid_idx: Vec<usize> = Vec::with_capacity(contours.len());
     let mut bboxes: Vec<[f64; 4]> = Vec::with_capacity(contours.len());
-    for (i, (pts, _, arc, _, _)) in contours.iter().enumerate() {
-        if pts.len() >= 3 {
-            if let Some(bb) = arc.as_ref().and_then(|a| a.bbox())
-                .map(|(x, y, u, v)| [x, y, u, v]).or_else(|| bbox_from_points(pts)) {
+    for (i, contour) in contours.iter().enumerate() {
+        if contour.0.len() >= 3 {
+            if let Some(bb) = area_contour_exact_bbox(contour) {
                 valid_idx.push(i);
                 bboxes.push(bb);
             }
@@ -9889,36 +9995,7 @@ fn strictly_nested_net_and_gross_local(
     if contours.is_empty() {
         return Some((0.0, 0.0, 0, false));
     }
-    let dedup_eps = (eps_len * 10.0).max(f64::MIN_POSITIVE);
-    let mut seen: HashSet<(u128, usize)> = HashSet::with_capacity(contours.len());
-    let mut unique: Vec<ContourNode> = Vec::with_capacity(contours.len());
-    for (c, exact_opt, arc, segs_opt, is_curved) in contours {
-        if c.len() < 3 {
-            continue;
-        }
-        let poly_area = contour_signed_area(c).abs();
-        let curved_analytic = exact_opt
-            .filter(|a| a.is_finite() && *a > eps_area)
-            .filter(|a| poly_area > eps_area && (*a - poly_area).abs() / *a > 1e-7);
-        let eff_area = curved_analytic.unwrap_or(poly_area);
-        if !eff_area.is_finite() || eff_area <= eps_area {
-            continue;
-        }
-        let Some(bb) = arc.as_ref().and_then(|a| a.bbox())
-            .map(|(x, y, u, v)| [x, y, u, v]).or_else(|| bbox_from_points(c)) else {
-            continue;
-        };
-        let sig = canonical_contour_signature(c, dedup_eps);
-        if seen.insert(sig) {
-            let node_curved =
-                *is_curved || curved_analytic.is_some() || arc.is_some() || segs_opt.is_some();
-            unique.push(
-                ContourNode::new(c.clone(), bb, eff_area, *arc, eps_len)
-                    .with_curved(node_curved)
-                    .with_curve_segments(segs_opt.clone()),
-            );
-        }
-    }
+    let unique = deduplicate_area_contours_local(contours, eps_len, eps_area);
     if unique.is_empty() {
         return Some((0.0, 0.0, 0, false));
     }
@@ -10292,101 +10369,310 @@ pub(crate) fn compute_closed_loops_with_all_opts(
     )
 }
 
-fn compute_closed_loops_with_all_opts_budgeted(
-    scene: &NormalizedScene,
-    layers: &[String],
-    bbox_filter: Option<[f64; 4]>,
-    gap_tol_opt: Option<f64>,
+struct ClosedContourInput {
+    pts: Vec<[f64; 2]>,
+    layer: String,
+    src: &'static str,
+    exact_area: Option<f64>,
+    exact_perim: Option<f64>,
+    exact_bbox: Option<[f64; 4]>,
+    arc: Option<crate::transform::ProjectedArc>,
+    curve_segments: Option<Vec<PolyCurveSeg>>,
+    is_curved: bool,
+}
+
+#[derive(Default)]
+struct AreaSpaceBucket {
+    closed_contours: Vec<ClosedContourInput>,
+    open_segments: Vec<OpenSeg>,
+    hatch_area_space: f64,
+}
+
+struct AreaCollectScope<'a> {
+    layers: &'a [String],
+    frozen_layers: Option<&'a HashSet<String>>,
+    norm_bbox: Option<[f64; 4]>,
     include_nonplot_layers: bool,
     include_occluded: bool,
-    already_reserved: bool,
-) -> LoopOverlaySummary {
-    let layer_set: HashSet<String> = layers.iter().map(|s| s.to_ascii_lowercase()).collect();
-    let norm_bbox = bbox_filter.map(normalize_bbox);
-    let cont_axes = norm_bbox.map(bbox_axis_eps);
+}
 
-    struct ClosedInput {
-        pts: Vec<[f64; 2]>,
-        layer: String,
-        src: &'static str,
-        exact_area: Option<f64>,
-        exact_perim: Option<f64>,
-        exact_bbox: Option<[f64; 4]>,
-        arc: Option<crate::transform::ProjectedArc>,
-        curve_segments: Option<Vec<PolyCurveSeg>>,
-        is_curved: bool,
+struct CollectedSceneAreaInputs {
+    by_space: HashMap<String, AreaSpaceBucket>,
+    excluded_nonplot_map: HashMap<String, (String, usize, f64)>,
+}
+
+fn collect_scene_input_degradations(scene: &NormalizedScene) -> Vec<String> {
+    let mut reasons = scene.spline_errors.clone();
+    if scene.missing_xrefs_count > 0 {
+        reasons.push(format!("missing_xrefs({})", scene.missing_xrefs_count));
     }
-
-    #[derive(Default)]
-    struct SpaceBucket {
-        closed_contours: Vec<ClosedInput>,
-        open_segments: Vec<OpenSeg>,
-        hatch_area_space: f64,
+    if scene.truncated {
+        reasons.push("scene_entity_limit_truncated".to_string());
     }
-    let mut by_space: HashMap<String, SpaceBucket> = HashMap::new();
-    let mut excluded_nonplot_map: HashMap<String, (String, usize, f64)> = HashMap::new();
+    if scene.depth_truncated_count > 0 {
+        reasons.push(format!("block_depth_truncated({})", scene.depth_truncated_count));
+    }
+    reasons
+}
 
-    let candidate_indices: Vec<usize> = if let Some(nb) = norm_bbox {
-        let env = AABB::from_corners([nb[0], nb[1]], [nb[2], nb[3]]);
-        let mut idxs: Vec<usize> = scene
-            .entity_rtree
-            .locate_in_envelope_intersecting(env)
-            .map(|item| item.data)
-            .collect();
-        idxs.sort_unstable();
-        idxs
+fn median_text_height_world(scene: &NormalizedScene) -> f64 {
+    let mut text_hs: Vec<f64> = scene
+        .entities
+        .iter()
+        .filter(|e| {
+            matches!(e.etype.as_str(), "TEXT" | "MTEXT" | "ATTRIB")
+                && e.height.is_finite()
+                && e.height > 0.0
+        })
+        .map(|e| e.height)
+        .collect();
+    text_hs.sort_by(f64::total_cmp);
+    if text_hs.is_empty() {
+        0.0
     } else {
-        (0..scene.entities.len()).collect()
-    };
+        text_hs[text_hs.len() / 2]
+    }
+}
 
-    let _local_budget_guard = if !already_reserved {
-        let cand_pts: usize = candidate_indices
-            .iter()
-            .map(|&i| scene.entities[i].points.len())
-            .sum();
-        let est_bytes = candidate_indices
-            .len()
-            .saturating_mul(256)
-            .saturating_add(cand_pts.saturating_mul(32));
-        match crate::memory_budget::reserve("closed loops", est_bytes) {
-            Ok(g) => Some(g),
-            Err(reason) => {
-                return LoopOverlaySummary {
-                    rows: Vec::new(),
-                    total_net_area: None,
-                    total_gross_area: None,
-                    total_net_area_lower_bound: None,
-                    total_gross_area_lower_bound: Some(0.0),
-                    area_certainty: AreaCertainty::Unavailable,
-                    hatch_area: 0.0,
-                    total_net_area_m2: None,
-                    overlay_shapes_count: 0,
-                    open_segments_processed: 0,
-                    stitched_open_cycles: 0,
-                    by_layer_net_area: HashMap::new(),
-                    loops_incomplete: true,
-                    degraded: true,
-                    degraded_reasons: vec![reason],
-                    excluded_nonplot_layers: Vec::new(),
-                    gap_tol_applied: gap_tol_opt.filter(|gt| gt.is_finite() && *gt > 0.0),
-                    gap_snapped_count: 0,
-                };
+/// Unambiguously reconstruct complete 360-degree closed conic contours from open `ARC` entities
+/// on the **same `(space, layer)`** that share the exact same supporting ellipse/circle
+/// (center and quadratic form `U U^T + V V^T`) and whose angular intervals seamlessly cover `[0, 2π)`.
+///
+/// Partial arc chains (fillets, D-shapes, lens holes, cross-layer arcs) are NOT promoted and remain
+/// in `open_segments` for planar face partitioning.
+fn reconstruct_full_co_conic_open_arcs(
+    scene: &NormalizedScene,
+    candidate_arc_indices: &[usize],
+    norm_bbox: Option<[f64; 4]>,
+    cont_axes: Option<(f64, f64)>,
+    by_space: &mut HashMap<String, AreaSpaceBucket>,
+) -> HashSet<usize> {
+    let mut consumed: HashSet<usize> = HashSet::new();
+    if candidate_arc_indices.len() < 2 {
+        return consumed;
+    }
+
+    let mut groups_by_space_layer: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
+    for &idx in candidate_arc_indices {
+        let ent = &scene.entities[idx];
+        groups_by_space_layer
+            .entry((ent.space.clone(), ent.layer.to_ascii_lowercase()))
+            .or_default()
+            .push(idx);
+    }
+
+    for ((space_name, _ly_lower), idxs) in groups_by_space_layer {
+        if idxs.len() < 2 {
+            continue;
+        }
+        struct ArcCluster {
+            ref_arc: crate::transform::ProjectedArc,
+            q: (f64, f64, f64),
+            q_scale: f64,
+            r_scale: f64,
+            members: Vec<(usize, crate::transform::ProjectedArc, f64)>,
+        }
+        let mut clusters: Vec<ArcCluster> = Vec::new();
+        for idx in idxs {
+            let ent = &scene.entities[idx];
+            let Some(arc) = ent.projected_arc.as_deref().copied() else {
+                continue;
+            };
+            let det = arc.det();
+            let r_scale = 0.5 * (arc.u.0.hypot(arc.u.1) + arc.v.0.hypot(arc.v.1));
+            if !det.is_finite() || det.abs() <= 1e-12 || !r_scale.is_finite() || r_scale <= 0.0 {
+                continue;
+            }
+            let q = (
+                arc.u.0 * arc.u.0 + arc.v.0 * arc.v.0,
+                arc.u.0 * arc.u.1 + arc.v.0 * arc.v.1,
+                arc.u.1 * arc.u.1 + arc.v.1 * arc.v.1,
+            );
+            let q_scale = (q.0 + q.2).max(1e-12);
+            let mut matched = false;
+            for cl in &mut clusters {
+                let c_dist = (arc.center.0 - cl.ref_arc.center.0)
+                    .hypot(arc.center.1 - cl.ref_arc.center.1);
+                let q_tol = cl.q_scale.max(q_scale) * 1e-5;
+                if c_dist <= cl.r_scale.max(r_scale) * 1e-6
+                    && (q.0 - cl.q.0).abs() <= q_tol
+                    && (q.1 - cl.q.1).abs() <= q_tol
+                    && (q.2 - cl.q.2).abs() <= q_tol
+                {
+                    cl.members.push((idx, arc, ent.length));
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched {
+                clusters.push(ArcCluster {
+                    ref_arc: arc,
+                    q,
+                    q_scale,
+                    r_scale,
+                    members: vec![(idx, arc, ent.length)],
+                });
             }
         }
-    } else {
-        None
-    };
 
-    for idx in candidate_indices {
+        for cl in clusters {
+            if cl.members.len() < 2 {
+                continue;
+            }
+            let ref_arc = cl.ref_arc;
+            let det = ref_arc.det();
+            let inv_angle = |p: (f64, f64)| -> f64 {
+                let dx = p.0 - ref_arc.center.0;
+                let dy = p.1 - ref_arc.center.1;
+                let cos_t = (ref_arc.v.1 * dx - ref_arc.v.0 * dy) / det;
+                let sin_t = (-ref_arc.u.1 * dx + ref_arc.u.0 * dy) / det;
+                sin_t.atan2(cos_t).rem_euclid(TAU)
+            };
+            let mut intervals: Vec<(f64, f64)> = Vec::with_capacity(cl.members.len() * 2);
+            let mut sweep_sum = 0.0_f64;
+            let mut len_sum = 0.0_f64;
+            let mut all_lens_valid = true;
+            for &(_, arc, ent_len) in &cl.members {
+                let span = arc.sweep.abs();
+                if !span.is_finite() || span <= 1e-9 {
+                    continue;
+                }
+                sweep_sum += span;
+                if ent_len.is_finite() && ent_len > 0.0 {
+                    len_sum += ent_len;
+                } else {
+                    all_lens_valid = false;
+                }
+                if span >= TAU - 1e-5 {
+                    intervals.push((0.0, TAU));
+                    continue;
+                }
+                let t0 = inv_angle(arc.point(arc.start));
+                let tm = inv_angle(arc.point(arc.start + 0.5 * arc.sweep));
+                let t1 = inv_angle(arc.point(arc.start + arc.sweep));
+                let ccw_01 = (t1 - t0).rem_euclid(TAU);
+                let ccw_0m = (tm - t0).rem_euclid(TAU);
+                let (lo, span_ccw) = if ccw_0m <= ccw_01 + 1e-4 {
+                    (t0, ccw_01)
+                } else {
+                    (t1, (TAU - ccw_01).rem_euclid(TAU))
+                };
+                if span_ccw <= 1e-9 {
+                    continue;
+                }
+                let hi = lo + span_ccw;
+                if hi <= TAU {
+                    intervals.push((lo, hi));
+                } else {
+                    intervals.push((lo, TAU));
+                    intervals.push((0.0, hi - TAU));
+                }
+            }
+            if intervals.is_empty() {
+                continue;
+            }
+            intervals.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+            let mut merged: Vec<(f64, f64)> = Vec::with_capacity(intervals.len());
+            for (lo, hi) in intervals {
+                if let Some(last) = merged.last_mut() {
+                    if lo <= last.1 + 1e-4 {
+                        last.1 = last.1.max(hi);
+                        continue;
+                    }
+                }
+                merged.push((lo, hi));
+            }
+            let covers_full =
+                merged.len() == 1 && merged[0].0 <= 1e-4 && merged[0].1 >= TAU - 1e-4;
+            if !covers_full {
+                continue;
+            }
+            let full_arc = crate::transform::ProjectedArc {
+                center: ref_arc.center,
+                u: ref_arc.u,
+                v: ref_arc.v,
+                start: 0.0,
+                sweep: TAU,
+            };
+            let Some((x0, y0, x1, y1)) = full_arc.bbox() else {
+                continue;
+            };
+            let exact_bb = [x0, y0, x1, y1];
+            let pts: Vec<[f64; 2]> = full_arc.samples(64, false).map(|(x, y)| [x, y]).collect();
+            let exact_area = Some(std::f64::consts::PI * det.abs());
+            let exact_perim = if all_lens_valid && (sweep_sum - TAU).abs() <= 1e-3 {
+                Some(len_sum)
+            } else {
+                let ru = ref_arc.u.0.hypot(ref_arc.u.1);
+                let rv = ref_arc.v.0.hypot(ref_arc.v.1);
+                let dot = ref_arc.u.0 * ref_arc.v.0 + ref_arc.u.1 * ref_arc.v.1;
+                if (ru - rv).abs() <= ru.max(rv) * 1e-6 && dot.abs() <= ru * rv * 1e-6 {
+                    Some(TAU * 0.5 * (ru + rv))
+                } else {
+                    None
+                }
+            };
+            for &(idx, _, _) in &cl.members {
+                consumed.insert(idx);
+            }
+            if let (Some(nb), Some((ex, ey))) = (norm_bbox, cont_axes) {
+                if !bbox_contained_in_axes(exact_bb, nb, ex, ey) {
+                    continue;
+                }
+            }
+            let layer_name = scene.entities[cl.members[0].0].layer.clone();
+            by_space
+                .entry(space_name.clone())
+                .or_default()
+                .closed_contours
+                .push(ClosedContourInput {
+                    pts,
+                    layer: layer_name,
+                    src: "stitched_segments",
+                    exact_area,
+                    exact_perim,
+                    exact_bbox: Some(exact_bb),
+                    arc: Some(full_arc),
+                    curve_segments: None,
+                    is_curved: true,
+                });
+        }
+    }
+    consumed
+}
+
+fn collect_scene_area_inputs(
+    scene: &NormalizedScene,
+    candidate_indices: &[usize],
+    scope: &AreaCollectScope<'_>,
+) -> CollectedSceneAreaInputs {
+    let layer_set: HashSet<String> = scope
+        .layers
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    let cont_axes = scope.norm_bbox.map(bbox_axis_eps);
+
+    let mut by_space: HashMap<String, AreaSpaceBucket> = HashMap::new();
+    let mut excluded_nonplot_map: HashMap<String, (String, usize, f64)> = HashMap::new();
+    let mut open_arc_candidates: Vec<usize> = Vec::new();
+    let mut visible_indices: Vec<usize> = Vec::with_capacity(candidate_indices.len());
+
+    for &idx in candidate_indices {
         let ent = &scene.entities[idx];
-        if !include_occluded && ent.occluded_by_wipeout {
+        if !scope.include_occluded && ent.occluded_by_wipeout {
             continue;
         }
         let ly_lower = ent.layer.to_ascii_lowercase();
+        if let Some(frozen) = scope.frozen_layers {
+            if frozen.contains(&ly_lower) {
+                continue;
+            }
+        }
         if !layer_set.is_empty() && !layer_set.contains(&ly_lower) {
             continue;
         }
-        if let Some(nb) = norm_bbox {
+        if let Some(nb) = scope.norm_bbox {
             if !boxes_intersect(ent.bbox, nb) {
                 continue;
             }
@@ -10399,7 +10685,7 @@ fn compute_closed_loops_with_all_opts_budgeted(
             "HATCH" | "LWPOLYLINE" | "POLYLINE" | "CIRCLE" | "ELLIPSE" | "SPLINE" | "LINE" | "ARC"
         );
         if is_geom_for_area
-            && !include_nonplot_layers
+            && !scope.include_nonplot_layers
             && !layer_set.contains(&ly_lower)
             && !scene.layers.is_plottable(&ent.layer)
         {
@@ -10414,9 +10700,28 @@ fn compute_closed_loops_with_all_opts_budgeted(
             }
             continue;
         }
+        if ent.etype == "ARC" && !ent.closed && ent.projected_arc.is_some() {
+            open_arc_candidates.push(idx);
+        }
+        visible_indices.push(idx);
+    }
+
+    let consumed_arc_indices = reconstruct_full_co_conic_open_arcs(
+        scene,
+        &open_arc_candidates,
+        scope.norm_bbox,
+        cont_axes,
+        &mut by_space,
+    );
+
+    for idx in visible_indices {
+        if consumed_arc_indices.contains(&idx) {
+            continue;
+        }
+        let ent = &scene.entities[idx];
         match ent.etype.as_str() {
             "HATCH" => {
-                if let (Some(nb), Some((ex, ey))) = (norm_bbox, cont_axes) {
+                if let (Some(nb), Some((ex, ey))) = (scope.norm_bbox, cont_axes) {
                     if !bbox_contained_in_axes(ent.bbox, nb, ex, ey) {
                         continue;
                     }
@@ -10429,7 +10734,7 @@ fn compute_closed_loops_with_all_opts_budgeted(
                 }
             }
             "LWPOLYLINE" | "POLYLINE" | "CIRCLE" | "ELLIPSE" | "SPLINE" if ent.closed => {
-                if let (Some(nb), Some((ex, ey))) = (norm_bbox, cont_axes) {
+                if let (Some(nb), Some((ex, ey))) = (scope.norm_bbox, cont_axes) {
                     if !bbox_contained_in_axes(ent.bbox, nb, ex, ey) {
                         continue;
                     }
@@ -10461,7 +10766,7 @@ fn compute_closed_loops_with_all_opts_budgeted(
                         .entry(ent.space.clone())
                         .or_default()
                         .closed_contours
-                        .push(ClosedInput {
+                        .push(ClosedContourInput {
                             pts: ent.points.clone(),
                             layer: ent.layer.clone(),
                             src,
@@ -10522,6 +10827,90 @@ fn compute_closed_loops_with_all_opts_budgeted(
         }
     }
 
+    CollectedSceneAreaInputs {
+        by_space,
+        excluded_nonplot_map,
+    }
+}
+
+fn compute_closed_loops_with_all_opts_budgeted(
+    scene: &NormalizedScene,
+    layers: &[String],
+    bbox_filter: Option<[f64; 4]>,
+    gap_tol_opt: Option<f64>,
+    include_nonplot_layers: bool,
+    include_occluded: bool,
+    already_reserved: bool,
+) -> LoopOverlaySummary {
+    let norm_bbox = bbox_filter.map(normalize_bbox);
+    let cont_axes = norm_bbox.map(bbox_axis_eps);
+
+    let candidate_indices: Vec<usize> = if let Some(nb) = norm_bbox {
+        let env = AABB::from_corners([nb[0], nb[1]], [nb[2], nb[3]]);
+        let mut idxs: Vec<usize> = scene
+            .entity_rtree
+            .locate_in_envelope_intersecting(env)
+            .map(|item| item.data)
+            .collect();
+        idxs.sort_unstable();
+        idxs
+    } else {
+        (0..scene.entities.len()).collect()
+    };
+
+    let _local_budget_guard = if !already_reserved {
+        let cand_pts: usize = candidate_indices
+            .iter()
+            .map(|&i| scene.entities[i].points.len())
+            .sum();
+        let est_bytes = candidate_indices
+            .len()
+            .saturating_mul(256)
+            .saturating_add(cand_pts.saturating_mul(32));
+        match crate::memory_budget::reserve("closed loops", est_bytes) {
+            Ok(g) => Some(g),
+            Err(reason) => {
+                return LoopOverlaySummary {
+                    rows: Vec::new(),
+                    total_net_area: None,
+                    total_gross_area: None,
+                    total_net_area_lower_bound: None,
+                    total_gross_area_lower_bound: Some(0.0),
+                    area_certainty: AreaCertainty::Unavailable,
+                    hatch_area: 0.0,
+                    total_net_area_m2: None,
+                    overlay_shapes_count: 0,
+                    open_segments_processed: 0,
+                    stitched_open_cycles: 0,
+                    by_layer_net_area: HashMap::new(),
+                    loops_incomplete: true,
+                    degraded: true,
+                    degraded_reasons: vec![reason],
+                    excluded_nonplot_layers: Vec::new(),
+                    gap_tol_applied: gap_tol_opt.filter(|gt| gt.is_finite() && *gt > 0.0),
+                    gap_snapped_count: 0,
+                };
+            }
+        }
+    } else {
+        None
+    };
+
+    let CollectedSceneAreaInputs {
+        mut by_space,
+        excluded_nonplot_map,
+    } = collect_scene_area_inputs(
+        scene,
+        &candidate_indices,
+        &AreaCollectScope {
+            layers,
+            frozen_layers: None,
+            norm_bbox,
+            include_nonplot_layers,
+            include_occluded,
+        },
+    );
+
     let m2_factor = scene.units.to_meters.map(|m| m * m);
     let mut rows: Vec<ClosedLoopRow> = Vec::new();
     let mut total_net_area = 0.0_f64;
@@ -10533,36 +10922,12 @@ fn compute_closed_loops_with_all_opts_budgeted(
     let mut gap_snapped_count = 0usize;
     let gap_tol_applied = gap_tol_opt.filter(|gt| gt.is_finite() && *gt > 0.0);
     let mut by_layer_net_area: HashMap<String, f64> = HashMap::new();
-    let mut degraded_reasons = scene.spline_errors.clone();
-    if scene.missing_xrefs_count > 0 {
-        degraded_reasons.push(format!("missing_xrefs({})", scene.missing_xrefs_count));
-    }
-    if scene.truncated {
-        degraded_reasons.push("scene_entity_limit_truncated".to_string());
-    }
-    if scene.depth_truncated_count > 0 {
-        degraded_reasons.push(format!("block_depth_truncated({})", scene.depth_truncated_count));
-    }
+    let mut degraded_reasons = collect_scene_input_degradations(scene);
     let mut any_incomplete = !degraded_reasons.is_empty();
     let mut any_area_degraded = any_incomplete;
     let mut used_curve_approx = false;
 
-    let mut text_hs: Vec<f64> = scene
-        .entities
-        .iter()
-        .filter(|e| {
-            matches!(e.etype.as_str(), "TEXT" | "MTEXT" | "ATTRIB")
-                && e.height.is_finite()
-                && e.height > 0.0
-        })
-        .map(|e| e.height)
-        .collect();
-    text_hs.sort_by(f64::total_cmp);
-    let med_text_h_world = if text_hs.is_empty() {
-        0.0
-    } else {
-        text_hs[text_hs.len() / 2]
-    };
+    let med_text_h_world = median_text_height_world(scene);
 
     let mut space_names: Vec<String> = by_space.keys().cloned().collect();
     space_names.sort();
@@ -11525,52 +11890,276 @@ fn shapes_to_oriented_contours(shapes: &[Vec<Vec<[f64; 2]>>], dx: f64, dy: f64) 
     out
 }
 
-/// Clipped model-space region returned by `compute_clipped_model_region`.
+/// Clipped model-space region returned by `evaluate_clipped_model_region`.
 struct ClippedModelRegion {
     gross_area: Option<f64>,
     net_area: Option<f64>,
     area_certainty: AreaCertainty,
     gross_contours_world: Vec<Vec<[f64; 2]>>,
     net_contours_world: Vec<Vec<[f64; 2]>>,
+    has_curved_world_contours: bool,
     degraded_reasons: Vec<String>,
 }
 
-/// Extract closed contours + noded open cycles from `model_scene` (excluding `frozen_layers` and
-/// optionally non-plotting layers), compute their strict-containment nesting depths, and intersect
-/// each depth level `U_d` with the NonZero union of `clip_polys_model` via `i_overlay`
-/// (`OverlayRule::Intersect`), returning both areas, exact/approximate certainty, and oriented world-space contours.
-fn compute_clipped_model_region(
+/// Request-scoped prepared model-space contours for a specific `(layers_filter, frozen_layers,
+/// include_nonplot_layers)` visibility set so multiple viewports and `model_visible_union`
+/// sharing identical visibility never re-collect or re-stitch open segments.
+struct PreparedModelRegionContours {
+    contours: Vec<AreaContour>,
+    source_approx: Vec<bool>,
+    bboxes: Vec<[f64; 4]>,
+    degraded_reasons: Vec<String>,
+    empty_scene: bool,
+}
+
+fn prepare_model_region_contours(
     model_scene: &NormalizedScene,
     layers_filter: &[String],
     frozen_layers: &HashSet<String>,
-    clip_polys_model: &[Vec<[f64; 2]>],
     include_nonplot_layers: bool,
-) -> ClippedModelRegion {
-    let mut input_degraded: Vec<String> = model_scene.spline_errors.clone();
-    if model_scene.missing_xrefs_count > 0 {
-        input_degraded.push(format!("missing_xrefs({})", model_scene.missing_xrefs_count));
-    }
-    if model_scene.truncated {
-        input_degraded.push("scene_entity_limit_truncated".to_string());
-    }
-    if model_scene.depth_truncated_count > 0 {
-        input_degraded.push(format!(
-            "block_depth_truncated({})",
-            model_scene.depth_truncated_count
-        ));
-    }
+) -> PreparedModelRegionContours {
+    let input_degraded = collect_scene_input_degradations(model_scene);
     if !input_degraded.is_empty() {
+        return PreparedModelRegionContours {
+            contours: Vec::new(),
+            source_approx: Vec::new(),
+            bboxes: Vec::new(),
+            degraded_reasons: input_degraded,
+            empty_scene: model_scene.entities.is_empty(),
+        };
+    }
+
+    let all_indices: Vec<usize> = (0..model_scene.entities.len()).collect();
+    let CollectedSceneAreaInputs { mut by_space, .. } = collect_scene_area_inputs(
+        model_scene,
+        &all_indices,
+        &AreaCollectScope {
+            layers: layers_filter,
+            frozen_layers: Some(frozen_layers),
+            norm_bbox: None,
+            include_nonplot_layers,
+            include_occluded: false,
+        },
+    );
+
+    let med_text_h_world = median_text_height_world(model_scene);
+    let mut space_names: Vec<String> = by_space.keys().cloned().collect();
+    space_names.sort();
+
+    let mut contours: Vec<AreaContour> = Vec::new();
+    let mut source_approx: Vec<bool> = Vec::new();
+    let mut degraded_reasons: Vec<String> = Vec::new();
+    let mut seen_reasons: HashSet<String> = HashSet::new();
+    let mut reusable_ov = FloatOverlay::<[f64; 2], i64>::new_empty(
+        Default::default(),
+        Default::default(),
+        64,
+    );
+
+    for space_name in space_names {
+        let Some(bucket) = by_space.remove(&space_name) else {
+            continue;
+        };
+        let scale = model_scene.space_scale(&space_name);
+        let inv_scale = 1.0 / scale;
+        let inv_scale2 = inv_scale * inv_scale;
+
+        if !bucket.open_segments.is_empty() {
+            let stitched = stitch_open_segments_for_space(
+                &bucket.open_segments,
+                scale,
+                med_text_h_world,
+                None,
+            );
+            for r in stitched.reasons {
+                if seen_reasons.insert(r.clone()) {
+                    degraded_reasons.push(r);
+                }
+            }
+            if stitched.any_step_trunc
+                && seen_reasons.insert("loop_cycle_step_limit_reached".to_string())
+            {
+                degraded_reasons.push("loop_cycle_step_limit_reached".to_string());
+            }
+            for cyc in stitched.stitched {
+                if cyc.pts.len() >= 3 {
+                    let Some(bb) = bbox_from_points(&cyc.pts) else {
+                        continue;
+                    };
+                    let shifted: Vec<[f64; 2]> = cyc
+                        .pts
+                        .iter()
+                        .map(|&[x, y]| [x - bb[0], y - bb[1]])
+                        .collect();
+                    let poly_a = contour_signed_area(&shifted).abs();
+                    let exact_world = cyc.exact_area.map(|a| a * inv_scale2);
+                    let cyc_curved = cyc.used_approx
+                        || cyc.curve_segments.is_some()
+                        || cyc.exact_area.is_some_and(|ea| {
+                            poly_a > 0.0 && (ea - poly_a).abs() / ea.max(1e-12) > 1e-7
+                        });
+                    contours.push((
+                        cyc.pts,
+                        exact_world,
+                        None,
+                        cyc.curve_segments,
+                        cyc_curved,
+                    ));
+                    source_approx.push(cyc.used_approx);
+                }
+            }
+        }
+
+        for ci in bucket.closed_contours {
+            let Some(poly_bb) = bbox_from_points(&ci.pts) else {
+                continue;
+            };
+            let ci_ox = poly_bb[0];
+            let ci_oy = poly_bb[1];
+            let ci_diag = (poly_bb[2] - poly_bb[0]).hypot(poly_bb[3] - poly_bb[1]);
+            if !ci_diag.is_finite() || ci_diag <= 0.0 {
+                continue;
+            }
+            let ci_eps_len = (ci_diag * 1e-6).max(f64::EPSILON * ci_diag * 1024.0);
+            let ci_eps_area = ci_eps_len * ci_eps_len;
+            let self_shifted: Vec<[f64; 2]> = ci
+                .pts
+                .iter()
+                .map(|&[x, y]| [x - ci_ox, y - ci_oy])
+                .collect();
+            let (shapes, is_simple_single) = if is_strictly_convex_simple_polygon(&self_shifted) {
+                (Vec::new(), true)
+            } else {
+                reusable_ov.reinit_with_subj(&self_shifted);
+                let sh = reusable_ov.overlay(OverlayRule::Subject, FillRule::EvenOdd);
+                let simple = sh.len() == 1 && sh[0].len() == 1;
+                (sh, simple)
+            };
+            if is_simple_single {
+                let exact_world = ci.exact_area;
+                let src_approx = ci.src == "spline" || (ci.is_curved && exact_world.is_none());
+                contours.push((
+                    ci.pts,
+                    exact_world,
+                    ci.arc,
+                    ci.curve_segments,
+                    ci.is_curved,
+                ));
+                source_approx.push(src_approx);
+            } else {
+                for shape in shapes {
+                    for ring in shape {
+                        if ring.len() >= 3 && contour_signed_area(&ring).abs() > ci_eps_area {
+                            let world_ring: Vec<[f64; 2]> = ring
+                                .iter()
+                                .map(|&[x, y]| [x + ci_ox, y + ci_oy])
+                                .collect();
+                            contours.push((world_ring, None, None, None, ci.is_curved));
+                            source_approx.push(ci.is_curved);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut valid_contours = Vec::with_capacity(contours.len());
+    let mut valid_approx = Vec::with_capacity(source_approx.len());
+    let mut bboxes = Vec::with_capacity(contours.len());
+    for (c, approx) in contours.into_iter().zip(source_approx.into_iter()) {
+        if c.0.len() >= 3 {
+            if let Some(bb) = area_contour_exact_bbox(&c) {
+                bboxes.push(bb);
+                valid_contours.push(c);
+                valid_approx.push(approx);
+            }
+        }
+    }
+
+    PreparedModelRegionContours {
+        contours: valid_contours,
+        source_approx: valid_approx,
+        bboxes,
+        degraded_reasons,
+        empty_scene: model_scene.entities.is_empty(),
+    }
+}
+
+fn shift_area_contour(c: &AreaContour, ox: f64, oy: f64) -> AreaContour {
+    let (ref pts, exact_a, mut arc, ref segs_opt, is_curved) = *c;
+    if let Some(a) = &mut arc {
+        a.center.0 -= ox;
+        a.center.1 -= oy;
+    }
+    let shifted_segs = segs_opt.as_ref().map(|segs| {
+        segs.iter()
+            .map(|seg| match *seg {
+                PolyCurveSeg::Line(p0, p1) => {
+                    PolyCurveSeg::Line([p0[0] - ox, p0[1] - oy], [p1[0] - ox, p1[1] - oy])
+                }
+                PolyCurveSeg::Arc(mut a) => {
+                    a.center.0 -= ox;
+                    a.center.1 -= oy;
+                    PolyCurveSeg::Arc(a)
+                }
+            })
+            .collect()
+    });
+    let shifted: Vec<[f64; 2]> = pts.iter().map(|&[x, y]| [x - ox, y - oy]).collect();
+    (shifted, exact_a, arc, shifted_segs, is_curved)
+}
+
+fn compute_level_overlay_steps(nodes: &[&ContourNode]) -> usize {
+    let max_area = nodes.iter().map(|n| n.area).fold(0.0, f64::max);
+    let conic_area: f64 = nodes
+        .iter()
+        .map(|n| {
+            if n.arc.is_some() {
+                n.area
+            } else if let Some(ref segs) = n.curve_segments {
+                poly_curve_arc_area(segs).max(n.area)
+            } else {
+                0.0
+            }
+        })
+        .sum();
+    overlay_steps(if max_area > 0.0 {
+        conic_area / max_area
+    } else {
+        1.0
+    })
+}
+
+/// Evaluate exact/high-precision clipped model-space areas and (optionally) world-space oriented
+/// contours for `clip_polys_model` against a prepared model-space contour set.
+///
+/// - Disjoint components strictly inside the normalized clip union reuse the exact ModelSpace
+///   analytic/boolean kernel (`strictly_nested_net_and_gross_local`), guaranteeing zero drift
+///   between ModelSpace and full/duplicate/complementary viewports.
+/// - Strictly-inside certification uses O(1) analytic-bbox check ONLY for a single axis-aligned
+///   rectangle without holes; concave, rotated, multi-part, or holed clip windows are verified
+///   via `i_overlay` `OverlayRule::Difference` against high-precision curve discretizations.
+/// - Partially clipped components discretize curves using the unified `AREA_REL_ERROR = 8e-7`
+///   conic/bulge tessellation and mark `AreaCertainty::Approximate` directly from the step that
+///   performed discretization.
+fn evaluate_clipped_model_region(
+    prepared: &PreparedModelRegionContours,
+    clip_polys_model: &[Vec<[f64; 2]>],
+    need_world_contours: bool,
+) -> ClippedModelRegion {
+    if !prepared.degraded_reasons.is_empty() {
         return ClippedModelRegion {
             gross_area: None,
             net_area: None,
-            area_certainty: if model_scene.entities.is_empty() {
+            area_certainty: if prepared.empty_scene || prepared.contours.is_empty() {
                 AreaCertainty::Unavailable
             } else {
                 AreaCertainty::Partial
             },
             gross_contours_world: Vec::new(),
             net_contours_world: Vec::new(),
-            degraded_reasons: input_degraded,
+            has_curved_world_contours: false,
+            degraded_reasons: prepared.degraded_reasons.clone(),
         };
     }
 
@@ -11580,328 +12169,333 @@ fn compute_clipped_model_region(
         area_certainty: AreaCertainty::Exact,
         gross_contours_world: Vec::new(),
         net_contours_world: Vec::new(),
+        has_curved_world_contours: false,
         degraded_reasons: Vec::new(),
     };
-    if clip_polys_model.is_empty() {
-        return empty_ok();
-    }
-    let layer_set: HashSet<String> = layers_filter
-        .iter()
-        .map(|s| s.to_ascii_lowercase())
-        .collect();
-
-    let mut closed_contours: Vec<(Vec<[f64; 2]>, Option<f64>)> = Vec::new();
-    let mut open_segments: Vec<OpenSeg> = Vec::new();
-    let mut used_curve_approx = false;
-    for ent in &model_scene.entities {
-        let ly_lower = ent.layer.to_ascii_lowercase();
-        if frozen_layers.contains(&ly_lower) {
-            continue;
-        }
-        if !layer_set.is_empty() && !layer_set.contains(&ly_lower) {
-            continue;
-        }
-        let is_geom = matches!(
-            ent.etype.as_str(),
-            "LWPOLYLINE" | "POLYLINE" | "CIRCLE" | "ELLIPSE" | "SPLINE" | "LINE" | "ARC"
-        );
-        if !is_geom {
-            continue;
-        }
-        if !include_nonplot_layers
-            && !layer_set.contains(&ly_lower)
-            && !model_scene.layers.is_plottable(&ent.layer)
-        {
-            continue;
-        }
-        if matches!(ent.etype.as_str(), "CIRCLE" | "ELLIPSE" | "SPLINE" | "ARC")
-            || ent.projected_arc.is_some()
-            || ent.curve_segments.is_some()
-            || !ent.seg_curvatures.is_empty()
-        {
-            used_curve_approx = true;
-        }
-        if ent.closed && ent.points.len() >= 3 {
-            let is_analytic = matches!(
-                ent.etype.as_str(),
-                "CIRCLE" | "ELLIPSE" | "LWPOLYLINE" | "POLYLINE"
-            );
-            let exact_area = is_analytic
-                .then_some(ent.area)
-                .filter(|a| a.is_finite() && *a > 0.0);
-            closed_contours.push((ent.points.clone(), exact_area));
-        } else if !ent.closed && ent.points.len() >= 2 {
-            let has_curvs = ent.seg_curvatures.len() == ent.points.len() - 1;
-            for (seg_idx, w) in ent.points.windows(2).enumerate() {
-                if w[0][0].is_finite()
-                    && w[0][1].is_finite()
-                    && w[1][0].is_finite()
-                    && w[1][1].is_finite()
-                    && (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]) > 0.0
-                {
-                    let (delta_area, exact_len) = if has_curvs {
-                        ent.seg_curvatures[seg_idx]
-                    } else {
-                        (0.0, 0.0)
-                    };
-                    let is_approx = ent.etype == "SPLINE"
-                        || (matches!(ent.etype.as_str(), "ARC" | "ELLIPSE") && !has_curvs);
-                    open_segments.push(OpenSeg {
-                        a: (w[0][0], w[0][1]),
-                        b: (w[1][0], w[1][1]),
-                        layer: Arc::from(ent.layer.as_str()),
-                        delta_area,
-                        exact_len,
-                        is_approx,
-                        src_arc: None,
-                    });
-                }
-            }
-        }
-    }
-    if closed_contours.is_empty() && open_segments.is_empty() {
+    if clip_polys_model.is_empty() || prepared.contours.is_empty() {
         return empty_ok();
     }
 
-    // SE(2)-invariant local origin & scale across model geometry + clip polygons
-    let mut sum_x = 0.0_f64;
-    let mut sum_y = 0.0_f64;
-    let mut pt_cnt = 0usize;
-    for (pts, _) in &closed_contours {
-        for &[x, y] in pts {
-            if x.is_finite() && y.is_finite() {
-                sum_x += x;
-                sum_y += y;
-                pt_cnt += 1;
-            }
-        }
-    }
-    for seg in &open_segments {
-        for p in [seg.a, seg.b] {
-            sum_x += p.0;
-            sum_y += p.1;
-            pt_cnt += 1;
-        }
-    }
+    // Normalize `clip_polys_model` into a single NonZero union in clip-local coordinates so
+    // duplicate viewports (`twice`) and complementary adjacent viewports (`halves`) fuse cleanly,
+    // and concave/holed clip shapes are represented faithfully.
+    let mut clip_min_x = f64::INFINITY;
+    let mut clip_min_y = f64::INFINITY;
+    let mut clip_max_x = f64::NEG_INFINITY;
+    let mut clip_max_y = f64::NEG_INFINITY;
     for cp in clip_polys_model {
+        if cp.len() < 3 {
+            continue;
+        }
         for &[x, y] in cp {
             if x.is_finite() && y.is_finite() {
-                sum_x += x;
-                sum_y += y;
-                pt_cnt += 1;
+                clip_min_x = clip_min_x.min(x);
+                clip_min_y = clip_min_y.min(y);
+                clip_max_x = clip_max_x.max(x);
+                clip_max_y = clip_max_y.max(y);
             }
         }
     }
-    if pt_cnt == 0 {
+    if !clip_min_x.is_finite()
+        || !clip_min_y.is_finite()
+        || !clip_max_x.is_finite()
+        || !clip_max_y.is_finite()
+    {
         return empty_ok();
     }
-    let ox = sum_x / (pt_cnt as f64);
-    let oy = sum_y / (pt_cnt as f64);
-    let mut max_r2 = 0.0_f64;
-    for (pts, _) in &closed_contours {
-        for &[x, y] in pts {
-            let r2 = (x - ox) * (x - ox) + (y - oy) * (y - oy);
-            if r2 > max_r2 {
-                max_r2 = r2;
-            }
-        }
-    }
-    for seg in &open_segments {
-        for p in [seg.a, seg.b] {
-            let r2 = (p.0 - ox) * (p.0 - ox) + (p.1 - oy) * (p.1 - oy);
-            if r2 > max_r2 {
-                max_r2 = r2;
-            }
-        }
-    }
-    for cp in clip_polys_model {
-        for &[x, y] in cp {
-            let r2 = (x - ox) * (x - ox) + (y - oy) * (y - oy);
-            if r2 > max_r2 {
-                max_r2 = r2;
-            }
-        }
-    }
-    let local_diag = 2.0 * max_r2.sqrt();
-    if !local_diag.is_finite() || local_diag <= 0.0 {
+    let clip_diag = (clip_max_x - clip_min_x).hypot(clip_max_y - clip_min_y);
+    if !clip_diag.is_finite() || clip_diag <= 0.0 {
         return empty_ok();
     }
-    let eps_len = (local_diag * 1e-6).max(f64::EPSILON * local_diag * 1024.0);
-    let eps_area = eps_len * eps_len;
-
-    let local_open: Vec<OpenSeg> = open_segments
-        .into_iter()
-        .filter(|s| (s.b.0 - s.a.0).hypot(s.b.1 - s.a.1) > eps_len * 0.01)
-        .map(|s| OpenSeg {
-            a: (s.a.0 - ox, s.a.1 - oy),
-            b: (s.b.0 - ox, s.b.1 - oy),
-            layer: s.layer,
-            delta_area: s.delta_area,
-            exact_len: s.exact_len,
-            is_approx: s.is_approx,
-            src_arc: None,
-        })
-        .collect();
-    let (stitched_local, step_trunc, budget_err) =
-        extract_cycles_from_open_segments_local(&local_open, eps_len, eps_len, eps_area);
-    let mut degraded_reasons = Vec::new();
-    if let Some(reason) = budget_err {
-        degraded_reasons.push(reason);
-    }
-    if step_trunc {
-        degraded_reasons.push("loop_cycle_step_limit_reached".to_string());
-    }
-    if !degraded_reasons.is_empty() {
-        return ClippedModelRegion {
-            gross_area: None,
-            net_area: None,
-            area_certainty: if closed_contours.is_empty() {
-                AreaCertainty::Unavailable
-            } else {
-                AreaCertainty::Partial
-            },
-            gross_contours_world: Vec::new(),
-            net_contours_world: Vec::new(),
-            degraded_reasons,
-        };
-    }
-
-    let mut all_contours: Vec<(Vec<[f64; 2]>, Option<f64>)> =
-        Vec::with_capacity(closed_contours.len() + stitched_local.len());
-    let mut reusable_ov = FloatOverlay::<[f64; 2], i64>::new_empty(
-        Default::default(),
-        Default::default(),
-        64,
-    );
-    for (pts, exact_area) in closed_contours {
-        let lp: Vec<[f64; 2]> = pts.into_iter().map(|[x, y]| [x - ox, y - oy]).collect();
-        if is_strictly_convex_simple_polygon(&lp) {
-            all_contours.push((lp, exact_area));
-            continue;
-        }
-        reusable_ov.reinit_with_subj(&lp);
-        let shapes = reusable_ov.overlay(OverlayRule::Subject, FillRule::EvenOdd);
-        if shapes.len() == 1 && shapes[0].len() == 1 {
-            all_contours.push((lp, exact_area));
-        } else {
-            for shape in shapes {
-                for ring in shape {
-                    if ring.len() >= 3 && contour_signed_area(&ring).abs() > eps_area {
-                        all_contours.push((ring, None));
-                    }
-                }
-            }
-        }
-    }
-    for cyc in stitched_local {
-        if cyc.used_approx || cyc.curve_segments.is_some() {
-            used_curve_approx = true;
-        }
-        if cyc.pts.len() >= 3 {
-            all_contours.push((cyc.pts, cyc.exact_area));
-        }
-    }
-
-    // Deduplicate + compute strict-containment nesting depths
-    let dedup_eps = (eps_len * 10.0).max(f64::MIN_POSITIVE);
-    let mut seen: HashSet<(u128, usize)> = HashSet::with_capacity(all_contours.len());
-    let mut unique: Vec<ContourNode> = Vec::with_capacity(all_contours.len());
-    for (c, exact_opt) in all_contours {
-        if c.len() < 3 {
-            continue;
-        }
-        let poly_area = contour_signed_area(&c).abs();
-        let curved_analytic = exact_opt
-            .filter(|a| a.is_finite() && *a > eps_area)
-            .filter(|a| poly_area > eps_area && (*a - poly_area).abs() / *a > 1e-7);
-        if curved_analytic.is_some() {
-            used_curve_approx = true;
-        }
-        let eff_area = curved_analytic.unwrap_or(poly_area);
-        if !eff_area.is_finite() || eff_area <= eps_area {
-            continue;
-        }
-        let Some(bb) = bbox_from_points(&c) else {
-            continue;
-        };
-        let sig = canonical_contour_signature(&c, dedup_eps);
-        if seen.insert(sig) {
-            unique.push(ContourNode::new(
-                c,
-                bb,
-                eff_area,
-                None,
-                eps_len,
-            ));
-        }
-    }
-    if unique.is_empty() {
-        return empty_ok();
-    }
-
-    let local_clips: Vec<Vec<[f64; 2]>> = clip_polys_model
+    let clip_eps = (clip_diag * 1e-6).max(f64::EPSILON * clip_diag * 1024.0);
+    let clip_shifted_raw: Vec<Vec<[f64; 2]>> = clip_polys_model
         .iter()
         .filter(|cp| cp.len() >= 3)
         .map(|cp| {
-            let mut v: Vec<[f64; 2]> = cp.iter().map(|&[x, y]| [x - ox, y - oy]).collect();
+            let mut v: Vec<[f64; 2]> = cp
+                .iter()
+                .map(|&[x, y]| [x - clip_min_x, y - clip_min_y])
+                .collect();
             if contour_signed_area(&v) < 0.0 {
                 v.reverse();
             }
             v
         })
         .collect();
-    if local_clips.is_empty() {
+    if clip_shifted_raw.is_empty() {
         return empty_ok();
     }
-
-    let depths = compute_strict_containment_depths(&unique, eps_len);
-    let max_depth = depths.iter().copied().max().unwrap_or(0);
-    let mut by_depth: Vec<Vec<&ContourNode>> = vec![Vec::new(); max_depth + 1];
-    for (node, &d) in unique.iter().zip(depths.iter()) {
-        by_depth[d].push(node);
+    let clip_shapes_norm = FloatOverlay::<[f64; 2], i64>::from_subj(&clip_shifted_raw)
+        .overlay(OverlayRule::Subject, FillRule::NonZero);
+    if clip_shapes_norm.is_empty() {
+        return empty_ok();
     }
+    let clip_oriented_world =
+        shapes_to_oriented_contours(&clip_shapes_norm, clip_min_x, clip_min_y);
+    let mut clip_union_bb = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    for c in &clip_oriented_world {
+        for &[x, y] in c {
+            clip_union_bb[0] = clip_union_bb[0].min(x);
+            clip_union_bb[1] = clip_union_bb[1].min(y);
+            clip_union_bb[2] = clip_union_bb[2].max(x);
+            clip_union_bb[3] = clip_union_bb[3].max(y);
+        }
+    }
+    if !clip_union_bb[0].is_finite() {
+        return empty_ok();
+    }
+    let clip_is_single_axis_rect: Option<[f64; 4]> =
+        if clip_shapes_norm.len() == 1 && clip_shapes_norm[0].len() == 1 {
+            let outer = &clip_shapes_norm[0][0];
+            let area = contour_signed_area(outer).abs();
+            if let Some(bb_local) = bbox_from_points(outer) {
+                let node = ContourNode::new(outer.clone(), bb_local, area, None, clip_eps);
+                if node.is_axis_aligned_rect {
+                    Some([
+                        bb_local[0] + clip_min_x,
+                        bb_local[1] + clip_min_y,
+                        bb_local[2] + clip_min_x,
+                        bb_local[3] + clip_min_y,
+                    ])
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
-    let mut gross_shapes: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
-    let mut net_shapes: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
-    for (d, level) in by_depth.iter().enumerate() {
-        if level.is_empty() {
+    let comps = partition_disjoint_bbox_components(&prepared.bboxes, 1e-4);
+    let mut total_gross = 0.0_f64;
+    let mut total_net = 0.0_f64;
+    let mut used_curve_approx = false;
+    let mut has_curved_world_contours = false;
+    let mut budget_exceeded = false;
+    let mut gross_contours_world: Vec<Vec<[f64; 2]>> = Vec::new();
+    let mut net_contours_world: Vec<Vec<[f64; 2]>> = Vec::new();
+
+    for comp in comps {
+        let mut comp_bb = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+        for &ci in &comp {
+            let bb = prepared.bboxes[ci];
+            comp_bb[0] = comp_bb[0].min(bb[0]);
+            comp_bb[1] = comp_bb[1].min(bb[1]);
+            comp_bb[2] = comp_bb[2].max(bb[2]);
+            comp_bb[3] = comp_bb[3].max(bb[3]);
+        }
+        if !boxes_intersect(comp_bb, clip_union_bb) {
             continue;
         }
-        let ccw_level: Vec<Vec<[f64; 2]>> = level
+        let ox = comp_bb[0];
+        let oy = comp_bb[1];
+        let comp_diag = (comp_bb[2] - comp_bb[0]).hypot(comp_bb[3] - comp_bb[1]);
+        if !comp_diag.is_finite() || comp_diag <= 0.0 {
+            continue;
+        }
+        let eps_len = (comp_diag * 1e-6).max(f64::EPSILON * comp_diag * 1024.0);
+        let eps_area = eps_len * eps_len;
+
+        let comp_shifted: Vec<AreaContour> = comp
             .iter()
-            .map(|n| {
-                let mut pts = n.pts.clone();
-                if contour_signed_area(&pts) < 0.0 {
-                    pts.reverse();
-                }
-                pts
-            })
+            .map(|&ci| shift_area_contour(&prepared.contours[ci], ox, oy))
             .collect();
-        let clipped_shapes =
-            FloatOverlay::<[f64; 2], i64>::from_subj_and_clip(&ccw_level, &local_clips)
-                .overlay(OverlayRule::Intersect, FillRule::NonZero);
-        if d == 0 {
-            gross_shapes = clipped_shapes.clone();
-            net_shapes = clipped_shapes;
-        } else if !clipped_shapes.is_empty() {
-            let cur_net = shapes_to_oriented_contours(&net_shapes, 0.0, 0.0);
-            let cur_clip = shapes_to_oriented_contours(&clipped_shapes, 0.0, 0.0);
-            let rule = if d % 2 == 1 {
-                OverlayRule::Difference
+        let comp_source_approx = comp.iter().any(|&ci| prepared.source_approx[ci]);
+
+        let unique = deduplicate_area_contours_local(&comp_shifted, eps_len, eps_area);
+        if unique.is_empty() {
+            continue;
+        }
+        let depths = compute_strict_containment_depths(&unique, eps_len);
+        let max_depth = depths.iter().copied().max().unwrap_or(0);
+        let mut by_depth: Vec<Vec<&ContourNode>> = vec![Vec::new(); max_depth + 1];
+        for (node, &d) in unique.iter().zip(depths.iter()) {
+            by_depth[d].push(node);
+        }
+
+        // Strict inside-clip certification:
+        // 1) Fast O(1) exact certificate when normalized clip union is a single axis-aligned
+        //    rectangle without holes AND the analytic component bbox lies strictly inside it.
+        // 2) General exact check for concave/rotated/multi-part/holed clip windows via
+        //    `i_overlay` `Difference` on high-precision curve discretizations (never bbox-only!).
+        let strictly_inside_clip = if let Some(rect) = clip_is_single_axis_rect {
+            bbox_contained_in(comp_bb, rect, eps_len)
+        } else if bbox_contained_in(comp_bb, clip_union_bb, eps_len) {
+            let local_clip_oriented: Vec<Vec<[f64; 2]>> = clip_oriented_world
+                .iter()
+                .map(|c| c.iter().map(|&[x, y]| [x - ox, y - oy]).collect())
+                .collect();
+            let all_nodes: Vec<&ContourNode> = unique.iter().collect();
+            let steps = compute_level_overlay_steps(&all_nodes);
+            let mut pb = MAX_OVERLAY_CONIC_POINTS;
+            let mut hi_polys: Option<Vec<Vec<[f64; 2]>>> = Some(Vec::with_capacity(unique.len()));
+            for n in &all_nodes {
+                if let Some((pts, _)) = materialize_contour_node_for_overlay(n, steps, &mut pb) {
+                    hi_polys.as_mut().unwrap().push(pts);
+                } else {
+                    hi_polys = None;
+                    break;
+                }
+            }
+            if let Some(polys) = hi_polys {
+                let diff = FloatOverlay::<[f64; 2], i64>::from_subj_and_clip(
+                    &polys,
+                    &local_clip_oriented,
+                )
+                .overlay(OverlayRule::Difference, FillRule::NonZero);
+                shapes_net_area_local(&diff).abs() <= eps_area
             } else {
-                OverlayRule::Union
+                false
+            }
+        } else {
+            false
+        };
+
+        if strictly_inside_clip {
+            let Some((c_net, c_gross, _, c_curved)) =
+                strictly_nested_net_and_gross_local(&comp_shifted, eps_len, eps_area)
+            else {
+                budget_exceeded = true;
+                break;
             };
-            net_shapes = FloatOverlay::<[f64; 2], i64>::from_subj_and_clip(&cur_net, &cur_clip)
-                .overlay(rule, FillRule::NonZero);
+            total_net += c_net;
+            total_gross += c_gross;
+            used_curve_approx |= c_curved || comp_source_approx;
+
+            if need_world_contours {
+                let mut pb = MAX_OVERLAY_CONIC_POINTS;
+                let mut c_gross_shapes: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
+                let mut c_net_shapes: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
+                for (d, level) in by_depth.iter().enumerate() {
+                    if level.is_empty() {
+                        continue;
+                    }
+                    let steps = compute_level_overlay_steps(level);
+                    let mut ccw_level = Vec::with_capacity(level.len());
+                    for n in level {
+                        let Some((pts, node_curved)) =
+                            materialize_contour_node_for_overlay(n, steps, &mut pb)
+                        else {
+                            budget_exceeded = true;
+                            break;
+                        };
+                        has_curved_world_contours |= node_curved;
+                        ccw_level.push(pts);
+                    }
+                    if budget_exceeded {
+                        break;
+                    }
+                    let level_shapes = FloatOverlay::<[f64; 2], i64>::from_subj(&ccw_level)
+                        .overlay(OverlayRule::Subject, FillRule::NonZero);
+                    if d == 0 {
+                        c_gross_shapes = level_shapes.clone();
+                        c_net_shapes = level_shapes;
+                    } else if !level_shapes.is_empty() {
+                        let cur_net = shapes_to_oriented_contours(&c_net_shapes, 0.0, 0.0);
+                        let cur_lvl = shapes_to_oriented_contours(&level_shapes, 0.0, 0.0);
+                        let rule = if d % 2 == 1 {
+                            OverlayRule::Difference
+                        } else {
+                            OverlayRule::Union
+                        };
+                        c_net_shapes =
+                            FloatOverlay::<[f64; 2], i64>::from_subj_and_clip(&cur_net, &cur_lvl)
+                                .overlay(rule, FillRule::NonZero);
+                    }
+                }
+                if budget_exceeded {
+                    break;
+                }
+                gross_contours_world.extend(shapes_to_oriented_contours(&c_gross_shapes, ox, oy));
+                net_contours_world.extend(shapes_to_oriented_contours(&c_net_shapes, ox, oy));
+            }
+        } else {
+            // Partially clipped by viewport boundary: discretize curves uniformly at
+            // `AREA_REL_ERROR = 8e-7` and propagate `used_curve_approx` directly from
+            // `materialize_contour_node_for_overlay`.
+            let local_clip_oriented: Vec<Vec<[f64; 2]>> = clip_oriented_world
+                .iter()
+                .map(|c| c.iter().map(|&[x, y]| [x - ox, y - oy]).collect())
+                .collect();
+            let mut pb = MAX_OVERLAY_CONIC_POINTS;
+            let mut gross_shapes: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
+            let mut net_shapes: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
+            let mut comp_used_curve = comp_source_approx;
+            for (d, level) in by_depth.iter().enumerate() {
+                if level.is_empty() {
+                    continue;
+                }
+                let steps = compute_level_overlay_steps(level);
+                let mut ccw_level = Vec::with_capacity(level.len());
+                for n in level {
+                    let Some((pts, node_approx)) =
+                        materialize_contour_node_for_overlay(n, steps, &mut pb)
+                    else {
+                        budget_exceeded = true;
+                        break;
+                    };
+                    comp_used_curve |= node_approx;
+                    ccw_level.push(pts);
+                }
+                if budget_exceeded {
+                    break;
+                }
+                let clipped_shapes = FloatOverlay::<[f64; 2], i64>::from_subj_and_clip(
+                    &ccw_level,
+                    &local_clip_oriented,
+                )
+                .overlay(OverlayRule::Intersect, FillRule::NonZero);
+                if d == 0 {
+                    gross_shapes = clipped_shapes.clone();
+                    net_shapes = clipped_shapes;
+                } else if !clipped_shapes.is_empty() {
+                    let cur_net = shapes_to_oriented_contours(&net_shapes, 0.0, 0.0);
+                    let cur_clip = shapes_to_oriented_contours(&clipped_shapes, 0.0, 0.0);
+                    let rule = if d % 2 == 1 {
+                        OverlayRule::Difference
+                    } else {
+                        OverlayRule::Union
+                    };
+                    net_shapes =
+                        FloatOverlay::<[f64; 2], i64>::from_subj_and_clip(&cur_net, &cur_clip)
+                            .overlay(rule, FillRule::NonZero);
+                }
+            }
+            if budget_exceeded {
+                break;
+            }
+            let c_gross = shapes_net_area_local(&gross_shapes).max(0.0);
+            let c_net = shapes_net_area_local(&net_shapes).max(0.0);
+            if c_gross > eps_area || c_net > eps_area {
+                total_gross += c_gross;
+                total_net += c_net;
+                used_curve_approx |= comp_used_curve;
+                if need_world_contours {
+                    has_curved_world_contours |= comp_used_curve;
+                    gross_contours_world
+                        .extend(shapes_to_oriented_contours(&gross_shapes, ox, oy));
+                    net_contours_world.extend(shapes_to_oriented_contours(&net_shapes, ox, oy));
+                }
+            }
         }
     }
-    let gross_area = shapes_net_area_local(&gross_shapes).max(0.0);
-    let net_area = shapes_net_area_local(&net_shapes).max(0.0);
-    let gross_contours_world = shapes_to_oriented_contours(&gross_shapes, ox, oy);
-    let net_contours_world = shapes_to_oriented_contours(&net_shapes, ox, oy);
+
+    if budget_exceeded {
+        return ClippedModelRegion {
+            gross_area: None,
+            net_area: None,
+            area_certainty: AreaCertainty::Partial,
+            gross_contours_world: Vec::new(),
+            net_contours_world: Vec::new(),
+            has_curved_world_contours: false,
+            degraded_reasons: vec!["conic_overlay_point_budget".to_string()],
+        };
+    }
+
     ClippedModelRegion {
-        gross_area: Some(gross_area),
-        net_area: Some(net_area),
+        gross_area: Some(total_gross),
+        net_area: Some(total_net),
         area_certainty: if used_curve_approx {
             AreaCertainty::Approximate
         } else {
@@ -11909,6 +12503,7 @@ fn compute_clipped_model_region(
         },
         gross_contours_world,
         net_contours_world,
+        has_curved_world_contours,
         degraded_reasons: Vec::new(),
     }
 }
@@ -12077,13 +12672,31 @@ pub fn compute_paperspace_measure_breakdown(
         );
 
     let mut viewport_entries: Vec<ViewportMeasureEntry> = Vec::with_capacity(active_vps.len());
-    let mut vp_clip_polys_with_frozen: Vec<(Vec<[f64; 2]>, HashSet<String>)> =
+    let mut vp_clip_polys_with_frozen: Vec<(Vec<[f64; 2]>, Vec<String>)> =
         Vec::with_capacity(active_vps.len());
     let mut vp_gross_contours_world: Vec<Vec<[f64; 2]>> = Vec::new();
     let mut vp_net_contours_world: Vec<Vec<[f64; 2]>> = Vec::new();
     let mut any_vp_noding_degraded = false;
+    let mut any_vp_curved_world_contours = false;
 
-    for vp in &active_vps {
+    // Precompute per-viewport frozen-layer sets & request-scoped prepared contour cache so
+    // multiple viewports and `model_visible_union` sharing identical visibility reuse a single
+    // open-segment stitching pass (zero unbounded cross-request caching).
+    let vp_frozen_sets: Vec<(HashSet<String>, Vec<String>)> = active_vps
+        .iter()
+        .map(|vp| {
+            let set = build_vp_frozen_set(doc, vp);
+            let mut key: Vec<String> = set.iter().cloned().collect();
+            key.sort();
+            (set, key)
+        })
+        .collect();
+    let all_same_frozen = vp_frozen_sets.windows(2).all(|w| w[0].1 == w[1].1);
+    let need_world_contours = !all_same_frozen && active_vps.len() > 1;
+    let mut prepared_cache: HashMap<Vec<String>, PreparedModelRegionContours> = HashMap::new();
+    let mut first_vp_raw: Option<(Option<f64>, Option<f64>, AreaCertainty)> = None;
+
+    for (vp_idx, vp) in active_vps.iter().enumerate() {
         let lambda = if vp.view_height.abs() > 1e-9 {
             (vp.height / vp.view_height).abs()
         } else {
@@ -12102,7 +12715,7 @@ pub fn compute_paperspace_measure_breakdown(
             .map(|&p| vp_paper_to_model(vp, p))
             .collect();
 
-        let vp_frozen = build_vp_frozen_set(doc, vp);
+        let (ref vp_frozen, ref frozen_key) = vp_frozen_sets[vp_idx];
         let mut frozen_names: Vec<String> = vp_frozen
             .iter()
             .map(|k| model_scene.layers.canonical_name(k).to_string())
@@ -12123,18 +12736,28 @@ pub fn compute_paperspace_measure_breakdown(
             vp_degraded.push("perspective_viewport".to_string());
         }
 
-        let vp_region = compute_clipped_model_region(
-            &model_scene,
-            layers_filter,
-            &vp_frozen,
+        let prepared = prepared_cache.entry(frozen_key.clone()).or_insert_with(|| {
+            prepare_model_region_contours(
+                &model_scene,
+                layers_filter,
+                vp_frozen,
+                include_nonplot_layers,
+            )
+        });
+        let vp_region = evaluate_clipped_model_region(
+            prepared,
             std::slice::from_ref(&clip_model),
-            include_nonplot_layers,
+            need_world_contours,
         );
         let (vp_gross_raw, vp_net_raw) = (vp_region.gross_area, vp_region.net_area);
         let vp_certainty = vp_region.area_certainty;
+        if vp_idx == 0 {
+            first_vp_raw = Some((vp_gross_raw, vp_net_raw, vp_certainty));
+        }
         if vp_gross_raw.is_none() || vp_net_raw.is_none() {
             any_vp_noding_degraded = true;
         }
+        any_vp_curved_world_contours |= vp_region.has_curved_world_contours;
         vp_gross_contours_world.extend(vp_region.gross_contours_world);
         vp_net_contours_world.extend(vp_region.net_contours_world);
         vp_degraded.extend(vp_region.degraded_reasons);
@@ -12176,7 +12799,7 @@ pub fn compute_paperspace_measure_breakdown(
             .iter()
             .map(|&[x, y]| [crate::round_sig12(x), crate::round_sig12(y)])
             .collect();
-        vp_clip_polys_with_frozen.push((clip_model, vp_frozen));
+        vp_clip_polys_with_frozen.push((clip_model, frozen_key.clone()));
 
         viewport_entries.push(ViewportMeasureEntry {
             handle: format!("{:X}", vp.common.handle.value()),
@@ -12210,65 +12833,60 @@ pub fn compute_paperspace_measure_breakdown(
             .iter()
             .fold(AreaCertainty::Exact, |acc, vp| acc.combine(vp.model.area_certainty));
         (None, None, worst_vp.combine(AreaCertainty::Partial))
+    } else if vp_clip_polys_with_frozen.len() == 1 {
+        first_vp_raw.unwrap_or((Some(0.0), Some(0.0), AreaCertainty::Exact))
+    } else if all_same_frozen {
+        let clips: Vec<Vec<[f64; 2]>> = vp_clip_polys_with_frozen
+            .iter()
+            .map(|(c, _)| c.clone())
+            .collect();
+        let prepared = &prepared_cache[&vp_clip_polys_with_frozen[0].1];
+        let reg = evaluate_clipped_model_region(prepared, &clips, false);
+        (reg.gross_area, reg.net_area, reg.area_certainty)
     } else {
-        let same_frozen = vp_clip_polys_with_frozen
-            .windows(2)
-            .all(|w| w[0].1 == w[1].1);
-        if same_frozen {
-            let clips: Vec<Vec<[f64; 2]>> = vp_clip_polys_with_frozen
-                .iter()
-                .map(|(c, _)| c.clone())
-                .collect();
-            let reg = compute_clipped_model_region(
-                &model_scene,
-                layers_filter,
-                &vp_clip_polys_with_frozen[0].1,
-                &clips,
-                include_nonplot_layers,
-            );
-            (reg.gross_area, reg.net_area, reg.area_certainty)
-        } else {
-            // Heterogeneous VPLAYER freezes across viewports: union the already-clipped
-            // oriented world contours across all viewports using a shared local centroid,
-            // guaranteeing zero double-counting even when different VPs freeze overlapping layers.
-            let union_oriented_area = |contours: &[Vec<[f64; 2]>]| -> f64 {
-                if contours.is_empty() {
-                    return 0.0;
-                }
-                let mut sx = 0.0_f64;
-                let mut sy = 0.0_f64;
-                let mut cnt = 0usize;
-                for c in contours {
-                    for &[x, y] in c {
-                        if x.is_finite() && y.is_finite() {
-                            sx += x;
-                            sy += y;
-                            cnt += 1;
-                        }
+        // Heterogeneous VPLAYER freezes across viewports: union the already-clipped
+        // oriented world contours across all viewports using a shared local centroid,
+        // guaranteeing zero double-counting even when different VPs freeze overlapping layers.
+        let union_oriented_area = |contours: &[Vec<[f64; 2]>]| -> f64 {
+            if contours.is_empty() {
+                return 0.0;
+            }
+            let mut sx = 0.0_f64;
+            let mut sy = 0.0_f64;
+            let mut cnt = 0usize;
+            for c in contours {
+                for &[x, y] in c {
+                    if x.is_finite() && y.is_finite() {
+                        sx += x;
+                        sy += y;
+                        cnt += 1;
                     }
                 }
-                if cnt == 0 {
-                    return 0.0;
-                }
-                let mx = sx / (cnt as f64);
-                let my = sy / (cnt as f64);
-                let shifted: Vec<Vec<[f64; 2]>> = contours
-                    .iter()
-                    .map(|c| c.iter().map(|&[x, y]| [x - mx, y - my]).collect())
-                    .collect();
-                let shapes = FloatOverlay::<[f64; 2], i64>::from_subj(&shifted)
-                    .overlay(OverlayRule::Subject, FillRule::NonZero);
-                shapes_net_area_local(&shapes).max(0.0)
-            };
-            let worst_vp = viewport_entries
+            }
+            if cnt == 0 {
+                return 0.0;
+            }
+            let mx = sx / (cnt as f64);
+            let my = sy / (cnt as f64);
+            let shifted: Vec<Vec<[f64; 2]>> = contours
                 .iter()
-                .fold(AreaCertainty::Exact, |acc, vp| acc.combine(vp.model.area_certainty));
-            (
-                Some(union_oriented_area(&vp_gross_contours_world)),
-                Some(union_oriented_area(&vp_net_contours_world)),
-                worst_vp,
-            )
+                .map(|c| c.iter().map(|&[x, y]| [x - mx, y - my]).collect())
+                .collect();
+            let shapes = FloatOverlay::<[f64; 2], i64>::from_subj(&shifted)
+                .overlay(OverlayRule::Subject, FillRule::NonZero);
+            shapes_net_area_local(&shapes).max(0.0)
+        };
+        let mut worst_vp = viewport_entries
+            .iter()
+            .fold(AreaCertainty::Exact, |acc, vp| acc.combine(vp.model.area_certainty));
+        if any_vp_curved_world_contours {
+            worst_vp = worst_vp.combine(AreaCertainty::Approximate);
         }
+        (
+            Some(union_oriented_area(&vp_gross_contours_world)),
+            Some(union_oriented_area(&vp_net_contours_world)),
+            worst_vp,
+        )
     };
 
     let union_gross = union_gross_raw.map(|a| crate::round_sig12(a * area_scale));

@@ -179,3 +179,14 @@ CLI、MCP 单图和多布局改为共用 `inspect_for_output`，图框检测借�
   - 新增自包含 MIT 架构治理套件 `tests/test_architecture_governance.py`，覆盖 19 组视口精度诚实性矩阵（`CIRCLE`/`LWPOLYLINE`/`ARC`/`RECT` × `full`/`half`/`twice`/`halves`/`overlap`）。
 - **实测分母与剩余缺口**：Rust 单测 `240/240`、架构与审查回归 `34/34` 全绿；19/19 视口精度诚实性检查全部通过。剩余缺口将在 A2（统一曲线/轮廓/视口几何内核与完整视口解析复用、明确相交 `ARC` 口径）、A3（局部图层精度隔离、混层来源结构化与原因枚举化）、A4（按需分层拼环与请求内复用）、A5（架构门禁与全量验收）逐阶段收敛。
 
+### A2 · 统一曲线、轮廓、拼环与视口计算内核
+
+- **共享几何准备内核（`scene_ir.rs`）**：
+  - 抽离 `collect_scene_input_degradations`、`collect_scene_area_inputs`（含显式 `AreaCollectScope`）、`poly_curve_bbox`、`area_contour_exact_bbox`、`materialize_contour_node_for_overlay` 与带世界/局部包围盒复核的 `deduplicate_area_contours_local`，让 ModelSpace 与 PaperSpace 视口彻底共享同一套可见性过滤、曲线保留、开放边 `src_arc` 保留与去重流程。
+  - 引入 `PreparedModelRegionContours` 与 `evaluate_clipped_model_region`：规范化合并 `clip_polys_model`（`OverlayRule::Subject, FillRule::NonZero`），对未切到边界的连通分量（单轴对齐矩形走解析 bbox O(1) 证书，凹裁剪窗/旋转视口/多视口并集/带孔裁剪窗走 `i_overlay` `Difference` 高精度差集校验，绝不盲信外包框）直接复用 ModelSpace 解析与布尔内核 `strictly_nested_net_and_gross_local`；对被视口边界实际裁剪的分量统一按 `AREA_REL_ERROR = 8e-7` 细化曲线并由离散化步骤直接返回 `used_curve_approx`（将半圆裁剪误差从 `-0.160561%` 收敛至 `< 1e-4`，且诚实标记 `approximate`）。
+  - PaperSpace `compute_paperspace_measure_breakdown` 按冻结层集合在请求内缓存 `PreparedModelRegionContours`，同冻结层多视口与 `model_visible_union` 共享单次拼环结果（单视口直接复用视口结果）；异构冻结层合并按需导出高精度世界轮廓并诚实传播曲线近似状态。
+- **明确的相交独立 `ARC` 语义契约（`reconstruct_full_co_conic_open_arcs`）**：
+  - 仅当同一 `(space, layer)` 下的开放 `ARC` 共享同一支撑圆锥（圆心与二次型 `U U^T + V V^T` 匹配）且角度区间无缝覆盖完整 `[0, 2π)` 时，无歧义还原为独立闭合解析圆锥轮廓（`ProjectedArc`），使 `CIRCLE`、`LWPOLYLINE` 与 4 条独立半圆 `ARC` 组成的两相交圆面积完全等价（均输出 `505.481393324`，`approximate`），且不填平任何内孔。
+  - 非完整圆的部分开放弧链（如 120° 相交透镜孔、D 形半圆+直线）与开放直线网不触发恢复，继续保持平面分区与内孔扣除语义。
+- **实测结果**：Rust 单测 `240/240`、架构与审查回归 `52/52`（含 L 形凹裁剪窗、圆环嵌岛、透镜孔与相交圆弧等价性）全绿；完整视口/双重复视口/互补双半圆视口并集均与 ModelSpace 逐位一致且保持 `exact`。
+

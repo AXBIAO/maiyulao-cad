@@ -156,3 +156,157 @@ def test_a1_viewport_certainty_never_falsely_claims_exact(
     assert is_honest(
         res["model_visible_union"], union_target
     ), f"{kind}_{variant} union dishonest: {res['model_visible_union']}"
+
+
+# ==============================================================================
+# A2: Unified Curve, Contour, Stitching & Viewport Kernel Gates
+# ==============================================================================
+
+
+@pytest.mark.parametrize("kind", ("C", "LW", "ARC", "RECT"))
+@pytest.mark.parametrize("variant", ("full", "twice", "halves"))
+def test_a2_full_duplicate_complementary_viewports_match_modelspace_exact(
+    tmp_path: Path, kind: str, variant: str
+) -> None:
+    """Unclipped full, duplicate (`twice`), and complementary (`halves` union) viewports must
+    match ModelSpace analytically (rel_tol=1e-8) and preserve `exact` certainty."""
+    p = _build_viewport_case(tmp_path, kind, variant)
+    m = _run_measure(p, "--layout", "Model")
+    ps = _run_measure(p, "--layout", "Layout1")
+    assert _close(
+        ps["model_visible_union"]["total_net_area"], m["total_net_area"]
+    ), f"{kind}_{variant}: union {ps['model_visible_union']} vs model {m['total_net_area']}"
+    assert ps["model_visible_union"]["area_certainty"] == "exact"
+    if variant in ("full", "twice"):
+        for vp in ps["viewports"]:
+            assert _close(vp["model"]["total_net_area"], m["total_net_area"])
+            assert vp["model"]["area_certainty"] == "exact"
+
+
+@pytest.mark.parametrize("kind", ("C", "LW", "ARC"))
+def test_a2_half_clipped_curve_viewports_high_precision_and_approximate(
+    tmp_path: Path, kind: str
+) -> None:
+    """Partially clipped curve viewports must use unified AREA_REL_ERROR tessellation (rel < 1e-4,
+    not 64-gon -0.16%) and honestly report `area_certainty == 'approximate'`."""
+    p = _build_viewport_case(tmp_path, kind, "half")
+    ps = _run_measure(p, "--layout", "Layout1")
+    target = 50.0 * math.pi
+    vp_m = ps["viewports"][0]["model"]
+    assert vp_m["area_certainty"] == "approximate"
+    assert math.isclose(vp_m["total_net_area"], target, rel_tol=1e-4, abs_tol=1e-5), (
+        f"{kind}_half precision drifted: {vp_m}"
+    )
+    assert ps["model_visible_union"]["area_certainty"] == "approximate"
+    assert math.isclose(
+        ps["model_visible_union"]["total_net_area"], target, rel_tol=1e-4, abs_tol=1e-5
+    )
+
+
+def test_a2_concave_clip_window_does_not_trust_bbox_only(tmp_path: Path) -> None:
+    """A square [0,10]x[0,10] whose bbox lies completely inside an L-shaped concave clip window's
+    bbox [0,12]x[0,12] MUST be clipped against the notch [5,12]x[5,12] (area = 75, NOT 100)."""
+    doc = ezdxf.new("R2010")
+    doc.header["$INSUNITS"] = 6
+    msp = doc.modelspace()
+    msp.add_lwpolyline([(0, 0), (10, 0), (10, 10), (0, 10)], close=True)
+
+    ps = doc.paperspace("Layout1")
+    # L-shaped clip polygon in paper space mapped 1:1 to model space centered at (6, 6)
+    vp = _add_viewport(ps, 2, (6.0, 6.0), (12.0, 12.0), (6.0, 6.0), 12.0)
+    clip = ps.add_lwpolyline(
+        [(0, 0), (12, 0), (12, 5), (5, 5), (5, 12), (0, 12)],
+        close=True,
+    )
+    vp.dxf.clipping_boundary_handle = clip.dxf.handle
+    vp.dxf.flags |= 0x10000  # non-rectangular clipping enabled
+
+    p = tmp_path / "concave_vp.dxf"
+    doc.saveas(str(p))
+    res = _run_measure(p, "--layout", "Layout1")
+    vp_m = res["viewports"][0]["model"]
+    assert math.isclose(vp_m["total_net_area"], 75.0, rel_tol=1e-6, abs_tol=1e-6), (
+        f"concave clip trusted bbox instead of exact polygon diff: {vp_m}"
+    )
+    assert vp_m["area_certainty"] == "exact"
+
+
+def test_a2_holed_and_island_curves_in_full_and_half_viewports(tmp_path: Path) -> None:
+    """Concentric outer R=10, hole R=6, island R=2:
+    - Full viewport: exact 68*pi
+    - Half viewport: high-precision approximate 34*pi"""
+    doc = ezdxf.new("R2010")
+    doc.header["$INSUNITS"] = 6
+    msp = doc.modelspace()
+    for r in (10.0, 6.0, 2.0):
+        msp.add_circle((0.0, 0.0), r)
+    ps = doc.paperspace("Layout1")
+    _add_viewport(ps, 2, (50.0, 50.0), (40.0, 40.0), (0.0, 0.0), 40.0)
+    p_full = tmp_path / "holed_island_full.dxf"
+    doc.saveas(str(p_full))
+    res_full = _run_measure(p_full, "--layout", "Layout1")
+    assert _close(res_full["viewports"][0]["model"]["total_net_area"], 68.0 * math.pi)
+    assert res_full["viewports"][0]["model"]["area_certainty"] == "exact"
+
+    doc2 = ezdxf.new("R2010")
+    doc2.header["$INSUNITS"] = 6
+    msp2 = doc2.modelspace()
+    for r in (10.0, 6.0, 2.0):
+        msp2.add_circle((0.0, 0.0), r)
+    ps2 = doc2.paperspace("Layout1")
+    _add_viewport(ps2, 2, (50.0, 50.0), (20.0, 40.0), (10.0, 0.0), 40.0)
+    p_half = tmp_path / "holed_island_half.dxf"
+    doc2.saveas(str(p_half))
+    res_half = _run_measure(p_half, "--layout", "Layout1")
+    vp_h = res_half["viewports"][0]["model"]
+    assert vp_h["area_certainty"] == "approximate"
+    assert math.isclose(vp_h["total_net_area"], 34.0 * math.pi, rel_tol=1e-4, abs_tol=1e-4), vp_h
+
+
+def test_a2_overlapping_arcs_equivalence_and_hole_preservation(tmp_path: Path) -> None:
+    """Explicit open-ARC semantics:
+    1. Same-layer co-conic full-360 open ARC pairs reconstruct exact circles, matching CIRCLE &
+       LWPOLYLINE on overlapping circles (`505.481393324`, `approximate`).
+    2. Reconstructed open-ARC circle inside a rectangle STILL subtracts as an inner hole.
+    3. Partial intersecting open ARCs (120-deg lens hole) do NOT trigger full-circle promotion and
+       STILL subtract as a planar lens hole inside an outer rectangle."""
+    target_union = 200.0 * math.pi - 200.0 * math.acos(0.5) + 5.0 * math.sqrt(300.0)
+    areas = {}
+    for kind in ("C", "LW", "ARC"):
+        p = _build_viewport_case(tmp_path, kind, "overlap")
+        m = _run_measure(p, "--layout", "Model")
+        areas[kind] = m["total_net_area"]
+        assert m["area_certainty"] == "approximate"
+        assert math.isclose(m["total_net_area"], target_union, rel_tol=1e-5, abs_tol=1e-4), (kind, m)
+    assert math.isclose(areas["C"], areas["LW"], rel_tol=1e-9, abs_tol=1e-9)
+    assert math.isclose(areas["C"], areas["ARC"], rel_tol=1e-9, abs_tol=1e-9)
+
+    # 2. Reconstructed full-ARC circle hole inside 40x40 square -> 1600 - 100*pi (exact)
+    doc_hole = ezdxf.new("R2010")
+    doc_hole.header["$INSUNITS"] = 6
+    msp_h = doc_hole.modelspace()
+    msp_h.add_lwpolyline([(-20, -20), (20, -20), (20, 20), (-20, 20)], close=True)
+    msp_h.add_arc((0, 0), 10.0, 0.0, 180.0)
+    msp_h.add_arc((0, 0), 10.0, 180.0, 360.0)
+    p_hole = tmp_path / "arc_circle_hole.dxf"
+    doc_hole.saveas(str(p_hole))
+    r_hole = _run_measure(p_hole, "--layout", "Model")
+    assert _close(r_hole["total_net_area"], 1600.0 - 100.0 * math.pi)
+    assert r_hole["area_certainty"] == "exact"
+
+    # 3. Non-full partial intersecting ARCs forming a lens hole inside 40x40 square
+    doc_lens = ezdxf.new("R2010")
+    doc_lens.header["$INSUNITS"] = 6
+    msp_l = doc_lens.modelspace()
+    msp_l.add_lwpolyline([(-20, -20), (20, -20), (20, 20), (-20, 20)], close=True)
+    # Two 120-degree arcs from centers (-5, 0) and (+5, 0) of radius 10 meeting at (0, +/-5*sqrt(3))
+    msp_l.add_arc((-5, 0), 10.0, -60.0, 60.0)
+    msp_l.add_arc((5, 0), 10.0, 120.0, 240.0)
+    p_lens = tmp_path / "arc_lens_hole.dxf"
+    doc_lens.saveas(str(p_lens))
+    r_lens = _run_measure(p_lens, "--layout", "Model")
+    lens_area = 2.0 * (100.0 * math.pi / 3.0 - 50.0 * math.sqrt(3.0) / 2.0)
+    assert math.isclose(r_lens["total_net_area"], 1600.0 - lens_area, rel_tol=1e-3, abs_tol=0.1), (
+        f"lens hole not subtracted properly: got {r_lens['total_net_area']} vs {1600.0 - lens_area}"
+    )
+
