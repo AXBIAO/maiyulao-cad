@@ -1800,6 +1800,9 @@ pub struct BlockInstanceRow {
 pub struct ClosedLoopRow {
     pub id: usize,
     pub layer: String,
+    pub layer_kind: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_layers: Vec<String>,
     pub area: f64,
     pub area_m2: Option<f64>,
     pub perimeter: f64,
@@ -6826,6 +6829,7 @@ struct StitchedCycleLocal {
     pts: Vec<[f64; 2]>,
     layer: String,
     is_mixed: bool,
+    source_layers: Vec<String>,
     used_approx: bool,
     exact_area: Option<f64>,
     exact_perim: Option<f64>,
@@ -7435,6 +7439,7 @@ struct EdgeCurveMeta {
 #[derive(Clone, Copy)]
 struct FaceEdgeStep {
     layer_id: u32,
+    edge_idx: u32,
     /// Signed Green's-theorem area correction in the direction of this half-edge.
     delta_area: f64,
     /// Exact edge length (`> 0` if curved, `0.0` if straight chord).
@@ -7487,11 +7492,13 @@ fn cmp_polar_dir(dx1: f64, dy1: f64, dx2: f64, dy2: f64) -> std::cmp::Ordering {
 
 /// Decompose a closed DCEL face walk into elementary simple cycles at any repeated
 /// (pinch / cut) vertices (`V6-11`), using O(1) reusable timestamp arrays (zero per-face hashing).
+#[allow(clippy::too_many_arguments)]
 fn decompose_face_at_pinch_vertices(
     node_ids: &[usize],
     edge_steps: &[FaceEdgeStep],
     nodes: &[[f64; 2]],
     layer_table: &[String],
+    coincident_edge_layers: &FxHashMap<usize, Vec<u32>>,
     v_layer_id: Option<u32>,
     eps_area: f64,
     seen_stamp: &mut [u32],
@@ -7542,6 +7549,31 @@ fn decompose_face_at_pinch_vertices(
             let lid_u32 = cyc_layer_id.unwrap_or(MIXED_LAYER_ID);
             let is_mixed = lid_u32 == MIXED_LAYER_ID;
             let lid = lid_u32 as usize;
+            let source_layers = if is_mixed {
+                let mut src_ids: Vec<u32> = Vec::new();
+                for st in sub_steps {
+                    if st.layer_id != MIXED_LAYER_ID {
+                        if !src_ids.contains(&st.layer_id) {
+                            src_ids.push(st.layer_id);
+                        }
+                    } else if let Some(list) = coincident_edge_layers.get(&(st.edge_idx as usize)) {
+                        for &cid in list {
+                            if cid != MIXED_LAYER_ID && !src_ids.contains(&cid) {
+                                src_ids.push(cid);
+                            }
+                        }
+                    }
+                }
+                let mut names: Vec<String> = src_ids
+                    .into_iter()
+                    .filter_map(|id| layer_table.get(id as usize).cloned())
+                    .collect();
+                names.sort();
+                names.dedup();
+                names
+            } else {
+                Vec::new()
+            };
             let curve_segments = if any_src_arc && !lost_curve_arc {
                 let mut segs = Vec::with_capacity(k);
                 for i in 0..k {
@@ -7562,6 +7594,7 @@ fn decompose_face_at_pinch_vertices(
                     .cloned()
                     .unwrap_or_else(|| "MIXED".to_string()),
                 is_mixed,
+                source_layers,
                 used_approx,
                 exact_area: has_curve.then_some(signed),
                 exact_perim: has_curve.then_some(sum_len),
@@ -7800,6 +7833,7 @@ fn extract_cycles_from_open_segments_local_with_limits(
     edge_index_map.reserve(m);
     let mut edge_pairs: Vec<(usize, usize)> = Vec::with_capacity(m);
     let mut edge_metas: Vec<EdgeCurveMeta> = Vec::with_capacity(m);
+    let mut coincident_edge_layers: FxHashMap<usize, Vec<u32>> = FxHashMap::default();
 
     for (i, seg) in noded.iter().enumerate() {
         let u = pt_node_id[i * 2];
@@ -7824,6 +7858,14 @@ fn extract_cycles_from_open_segments_local_with_limits(
         if let Some(&eid) = edge_index_map.get(&key) {
             let existing = &mut edge_metas[eid];
             if existing.layer_id != lid {
+                let prev_id = existing.layer_id;
+                let entry = coincident_edge_layers.entry(eid).or_default();
+                if prev_id != MIXED_LAYER_ID && !entry.contains(&prev_id) {
+                    entry.push(prev_id);
+                }
+                if !entry.contains(&lid) {
+                    entry.push(lid);
+                }
                 existing.layer_id = MIXED_LAYER_ID;
             }
             existing.is_approx |= seg.is_approx;
@@ -7875,6 +7917,7 @@ fn extract_cycles_from_open_segments_local_with_limits(
         he_dest.push(v);
         he_step.push(FaceEdgeStep {
             layer_id: em.layer_id,
+            edge_idx: eid as u32,
             delta_area: em.delta_area_uv,
             exact_len: em.exact_len,
             has_curve: em.has_curve,
@@ -7885,6 +7928,7 @@ fn extract_cycles_from_open_segments_local_with_limits(
         he_dest.push(u);
         he_step.push(FaceEdgeStep {
             layer_id: em.layer_id,
+            edge_idx: eid as u32,
             delta_area: -em.delta_area_uv,
             exact_len: em.exact_len,
             has_curve: em.has_curve,
@@ -8266,6 +8310,7 @@ fn extract_cycles_from_open_segments_local_with_limits(
                         &scratch_steps,
                         &nodes,
                         &layer_table,
+                        &coincident_edge_layers,
                         v_layer_id,
                         eps_area,
                         &mut seen_stamp,
@@ -8287,6 +8332,7 @@ fn extract_cycles_from_open_segments_local_with_limits(
                                 &scratch_steps,
                                 &nodes,
                                 &layer_table,
+                                &coincident_edge_layers,
                                 v_layer_id,
                                 eps_area,
                                 &mut seen_stamp,
@@ -8325,6 +8371,7 @@ fn extract_cycles_from_open_segments_local_with_limits(
                     &scratch_steps,
                     &nodes,
                     &layer_table,
+                    &coincident_edge_layers,
                     v_layer_id,
                     eps_area,
                     &mut seen_stamp,
@@ -8876,6 +8923,7 @@ pub(crate) struct LoopOverlaySummary {
     pub open_segments_processed: usize,
     pub stitched_open_cycles: usize,
     pub by_layer_net_area: HashMap<String, f64>,
+    pub by_layer_certainty: HashMap<String, AreaCertainty>,
     pub loops_incomplete: bool,
     pub degraded: bool,
     pub degraded_reasons: Vec<String>,
@@ -10404,13 +10452,18 @@ struct CollectedSceneAreaInputs {
 fn collect_scene_input_degradations(scene: &NormalizedScene) -> Vec<String> {
     let mut reasons = scene.spline_errors.clone();
     if scene.missing_xrefs_count > 0 {
-        reasons.push(format!("missing_xrefs({})", scene.missing_xrefs_count));
+        reasons.push(
+            crate::DegradedReasonKind::MissingXrefs.format_with_count(scene.missing_xrefs_count),
+        );
     }
     if scene.truncated {
         reasons.push("scene_entity_limit_truncated".to_string());
     }
     if scene.depth_truncated_count > 0 {
-        reasons.push(format!("block_depth_truncated({})", scene.depth_truncated_count));
+        reasons.push(
+            crate::DegradedReasonKind::SceneTruncated
+                .format_with_count(scene.depth_truncated_count),
+        );
     }
     reasons
 }
@@ -10883,6 +10936,7 @@ fn compute_closed_loops_with_all_opts_budgeted(
                     open_segments_processed: 0,
                     stitched_open_cycles: 0,
                     by_layer_net_area: HashMap::new(),
+                    by_layer_certainty: HashMap::new(),
                     loops_incomplete: true,
                     degraded: true,
                     degraded_reasons: vec![reason],
@@ -10922,6 +10976,7 @@ fn compute_closed_loops_with_all_opts_budgeted(
     let mut gap_snapped_count = 0usize;
     let gap_tol_applied = gap_tol_opt.filter(|gt| gt.is_finite() && *gt > 0.0);
     let mut by_layer_net_area: HashMap<String, f64> = HashMap::new();
+    let mut by_layer_used_approx: HashMap<String, bool> = HashMap::new();
     let mut degraded_reasons = collect_scene_input_degradations(scene);
     let mut any_incomplete = !degraded_reasons.is_empty();
     let mut any_area_degraded = any_incomplete;
@@ -11022,7 +11077,9 @@ fn compute_closed_loops_with_all_opts_budgeted(
                             .collect()
                     };
                 for (ly_key, ly_res) in layer_results {
-                    used_curve_approx |= ly_res.used_approx;
+                    if ly_res.used_approx || ly_res.gap_snapped > 0 {
+                        *by_layer_used_approx.entry(ly_key.clone()).or_insert(false) = true;
+                    }
                     for reason in ly_res.reasons {
                         any_incomplete = true;
                         any_area_degraded = true;
@@ -11041,6 +11098,12 @@ fn compute_closed_loops_with_all_opts_budgeted(
                         per_layer_stitched.push((ly_key, ly_res.stitched));
                     }
                 }
+            } else if open_by_layer.len() == 1 {
+                if let Some((only_ly, _)) = open_by_layer.into_iter().next() {
+                    if whole.used_approx || whole.gap_snapped > 0 {
+                        *by_layer_used_approx.entry(only_ly).or_insert(false) = true;
+                    }
+                }
             }
         }
 
@@ -11051,6 +11114,8 @@ fn compute_closed_loops_with_all_opts_budgeted(
         struct RawLoopWorld {
             pts_world: Vec<[f64; 2]>,
             layer: String,
+            is_mixed: bool,
+            source_layers: Vec<String>,
             src: &'static str,
             area_space: f64,
             perim_space: f64,
@@ -11107,6 +11172,9 @@ fn compute_closed_loops_with_all_opts_budgeted(
                     .unwrap_or_else(|| polyline_perimeter(&self_shifted, true));
                 if ci.src == "spline" || (ci.is_curved && exact_space_area.is_none()) {
                     used_curve_approx = true;
+                    *by_layer_used_approx
+                        .entry(ci.layer.to_ascii_lowercase())
+                        .or_insert(false) = true;
                 }
                 all_overlay_inputs.push((
                     ci.pts.clone(),
@@ -11128,6 +11196,8 @@ fn compute_closed_loops_with_all_opts_budgeted(
                 raw_loops.push(RawLoopWorld {
                     pts_world: ci.pts,
                     layer: ci.layer,
+                    is_mixed: false,
+                    source_layers: Vec::new(),
                     src: ci.src,
                     area_space,
                     perim_space,
@@ -11138,6 +11208,9 @@ fn compute_closed_loops_with_all_opts_budgeted(
                 // Preserve outer ring AND ALL intrinsic hole rings (`shape[1..]`).
                 if ci.is_curved {
                     used_curve_approx = true;
+                    *by_layer_used_approx
+                        .entry(ci.layer.to_ascii_lowercase())
+                        .or_insert(false) = true;
                 }
                 for shape in shapes {
                     if shape.is_empty() || shape[0].len() < 3 {
@@ -11184,6 +11257,8 @@ fn compute_closed_loops_with_all_opts_budgeted(
                         raw_loops.push(RawLoopWorld {
                             pts_world: outer_world,
                             layer: ci.layer.clone(),
+                            is_mixed: false,
+                            source_layers: Vec::new(),
                             src: ci.src,
                             area_space: shape_net_area,
                             perim_space: polyline_perimeter(outer_local, true),
@@ -11242,6 +11317,8 @@ fn compute_closed_loops_with_all_opts_budgeted(
                 raw_loops.push(RawLoopWorld {
                     pts_world,
                     layer: ly,
+                    is_mixed: cyc.is_mixed,
+                    source_layers: cyc.source_layers,
                     src: "stitched_segments",
                     area_space,
                     perim_space,
@@ -11304,6 +11381,9 @@ fn compute_closed_loops_with_all_opts_budgeted(
                 .is_some_and(|v| v.len() == all_overlay_inputs.len())
         {
             if let Some((ly_key, _)) = by_layer_inputs.into_iter().next() {
+                if overlay_curved {
+                    *by_layer_used_approx.entry(ly_key.clone()).or_insert(false) = true;
+                }
                 if world_net > 0.0 {
                     *by_layer_net_area.entry(ly_key).or_insert(0.0) += world_net;
                 }
@@ -11322,7 +11402,9 @@ fn compute_closed_loops_with_all_opts_budgeted(
                 .collect();
             for (ly_key, world_ly, partial, ly_curved) in layer_nets {
                 incomplete |= partial;
-                used_curve_approx |= ly_curved;
+                if ly_curved {
+                    *by_layer_used_approx.entry(ly_key.clone()).or_insert(false) = true;
+                }
                 if world_ly > 0.0 {
                     *by_layer_net_area.entry(ly_key).or_insert(0.0) += world_ly;
                 }
@@ -11335,7 +11417,9 @@ fn compute_closed_loops_with_all_opts_budgeted(
                 let (ly_net, _, _, partial, ly_curved) =
                     strictly_nested_net_and_gross_partitioned(&ly_contours);
                 incomplete |= partial;
-                used_curve_approx |= ly_curved;
+                if ly_curved {
+                    *by_layer_used_approx.entry(ly_key.clone()).or_insert(false) = true;
+                }
                 let world_ly = ly_net * inv_scale2;
                 if world_ly > 0.0 {
                     *by_layer_net_area.entry(ly_key).or_insert(0.0) += world_ly;
@@ -11410,6 +11494,12 @@ fn compute_closed_loops_with_all_opts_budgeted(
             rows.push(ClosedLoopRow {
                 id: 0,
                 layer: rl.layer,
+                layer_kind: if rl.is_mixed {
+                    "mixed".to_string()
+                } else {
+                    "single".to_string()
+                },
+                source_layers: rl.source_layers,
                 area,
                 area_m2: m2_factor.map(|f| area * f),
                 perimeter,
@@ -11441,6 +11531,7 @@ fn compute_closed_loops_with_all_opts_budgeted(
     if gap_snapped_count > 0 {
         used_curve_approx = true;
     }
+    let mut by_layer_certainty: HashMap<String, AreaCertainty> = HashMap::new();
     let (out_net, out_gross, out_net_lb, out_gross_lb, area_certainty) = if any_area_degraded {
         by_layer_net_area.clear();
         let certainty = if rows.is_empty() {
@@ -11448,8 +11539,21 @@ fn compute_closed_loops_with_all_opts_budgeted(
         } else {
             AreaCertainty::Partial
         };
+        for ly_key in by_layer_used_approx.into_keys() {
+            by_layer_certainty.insert(ly_key, certainty);
+        }
         (None, None, None, Some(total_gross_area), certainty)
     } else {
+        for (ly_key, approx) in by_layer_used_approx {
+            by_layer_certainty.insert(
+                ly_key,
+                if approx {
+                    AreaCertainty::Approximate
+                } else {
+                    AreaCertainty::Exact
+                },
+            );
+        }
         let certainty = if used_curve_approx {
             AreaCertainty::Approximate
         } else {
@@ -11482,6 +11586,7 @@ fn compute_closed_loops_with_all_opts_budgeted(
         open_segments_processed,
         stitched_open_cycles,
         by_layer_net_area,
+        by_layer_certainty,
         loops_incomplete: any_incomplete,
         degraded,
         degraded_reasons,

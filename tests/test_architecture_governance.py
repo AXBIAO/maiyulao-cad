@@ -310,3 +310,84 @@ def test_a2_overlapping_arcs_equivalence_and_hole_preservation(tmp_path: Path) -
         f"lens hole not subtracted properly: got {r_lens['total_net_area']} vs {1600.0 - lens_area}"
     )
 
+
+# ==============================================================================
+# A3: Per-Layer Certainty Isolation, Structured Loop Attribution & Diagnostics
+# ==============================================================================
+
+
+def test_a3_per_layer_certainty_isolation_and_global_missing_xref_override(tmp_path: Path) -> None:
+    """A3 gate:
+    1. A pure-line rectangle on layer A must stay `exact` even when distant layer B has
+       overlapping circles (`approximate`).
+    2. When an inserted XREF is missing (document completeness degradation), BOTH layers A and B
+       must clear `closed_area` and downgrade to `partial` with `area_m2_unavailable_reason == 'missing_xrefs'`."""
+    doc = ezdxf.new("R2010")
+    doc.header["$INSUNITS"] = 6
+    doc.layers.add("A")
+    doc.layers.add("B")
+    msp = doc.modelspace()
+    msp.add_lwpolyline([(0, 0), (10, 0), (10, 10), (0, 10)], close=True, dxfattribs={"layer": "A"})
+    msp.add_circle((500, 0), 10.0, dxfattribs={"layer": "B"})
+    msp.add_circle((510, 0), 10.0, dxfattribs={"layer": "B"})
+    p = tmp_path / "layers_local_cert.dxf"
+    doc.saveas(str(p))
+
+    full = _run_measure(p, "--layout", "Model")
+    only_a = _run_measure(p, "--layout", "Model", "--layer", "A")
+    row_a = next(r for r in full["by_layer"] if r["layer"] == "A")
+    row_b = next(r for r in full["by_layer"] if r["layer"] == "B")
+
+    assert full["area_certainty"] == "approximate"
+    assert only_a["area_certainty"] == "exact"
+    assert row_a["area_certainty"] == "exact", f"layer A polluted by distant B: {row_a}"
+    assert _close(row_a["closed_area"], only_a["total_net_area"])
+    assert row_b["area_certainty"] == "approximate"
+
+    # Now add a missing inserted XREF -> document-level completeness must override ALL layers.
+    doc.add_xref_def(filename="does_not_exist_a3.dxf", name="MISSING_XREF_A3")
+    msp.add_blockref("MISSING_XREF_A3", (0, 0))
+    p_xref = tmp_path / "layers_local_cert_missing_xref.dxf"
+    doc.saveas(str(p_xref))
+
+    full_x = _run_measure(p_xref, "--layout", "Model")
+    assert full_x["total_net_area"] is None
+    assert full_x["area_certainty"] == "partial"
+    assert full_x["area_m2_unavailable_reason"] == "missing_xrefs"
+    for r in full_x["by_layer"]:
+        assert r["closed_area"] is None
+        assert r["area_certainty"] == "partial"
+
+
+def test_a3_mixed_layer_name_vs_cross_layer_stitched_origin_disambiguation(tmp_path: Path) -> None:
+    """A3 gate: real layer literally named `MIXED` (4 lines) vs cross-layer A+B stitched loop
+    must expose distinct `layer_kind` (`single` vs `mixed`) and traceable `source_layers`."""
+    doc = ezdxf.new("R2010")
+    doc.header["$INSUNITS"] = 6
+    for ly in ("MIXED", "A", "B"):
+        doc.layers.add(ly)
+    msp = doc.modelspace()
+    # Real MIXED layer square [0,10]x[0,10]
+    for p0, p1 in [((0, 0), (10, 0)), ((10, 0), (10, 10)), ((10, 10), (0, 10)), ((0, 10), (0, 0))]:
+        msp.add_line(p0, p1, dxfattribs={"layer": "MIXED"})
+    # Cross-layer A+B square [100,110]x[0,10]
+    msp.add_line((100, 0), (110, 0), dxfattribs={"layer": "A"})
+    msp.add_line((110, 0), (110, 10), dxfattribs={"layer": "A"})
+    msp.add_line((110, 10), (100, 10), dxfattribs={"layer": "B"})
+    msp.add_line((100, 10), (100, 0), dxfattribs={"layer": "B"})
+    p = tmp_path / "same_source_a3.dxf"
+    doc.saveas(str(p))
+
+    res = _run_measure(p, "--layout", "Model", "--loops")
+    loops = res["loops"]
+    assert len(loops) == 2
+    by_kind = {lp["layer_kind"]: lp for lp in loops}
+    assert set(by_kind.keys()) == {"single", "mixed"}
+    assert by_kind["single"]["layer"] == "MIXED"
+    assert by_kind["single"]["source"] == "stitched_segments"
+    assert by_kind["single"].get("source_layers", []) == []
+    assert by_kind["mixed"]["layer"] == "MIXED"
+    assert by_kind["mixed"]["source"] == "stitched_segments"
+    assert by_kind["mixed"]["source_layers"] == ["A", "B"]
+
+

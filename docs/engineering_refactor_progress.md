@@ -190,3 +190,14 @@ CLI、MCP 单图和多布局改为共用 `inspect_for_output`，图框检测借�
   - 非完整圆的部分开放弧链（如 120° 相交透镜孔、D 形半圆+直线）与开放直线网不触发恢复，继续保持平面分区与内孔扣除语义。
 - **实测结果**：Rust 单测 `240/240`、架构与审查回归 `52/52`（含 L 形凹裁剪窗、圆环嵌岛、透镜孔与相交圆弧等价性）全绿；完整视口/双重复视口/互补双半圆视口并集均与 ModelSpace 逐位一致且保持 `exact`。
 
+### A3 · 统一结果归属、局部图层精度与结构化诊断
+
+- **局部图层精度隔离（`scene_ir.rs` / `measure_search.rs`）**：
+  - `LoopOverlaySummary` 新增 `by_layer_certainty: HashMap<String, AreaCertainty>`，每个图层独立追踪本层闭合轮廓、本层独立拼环与本层布尔计算产生的曲线近似状态，不再把单层近似状态倒灌污染至全局或其他纯直线图层。
+  - `measure_search.rs` 逐行消费 `by_layer_certainty`，仅在文档级完整性降级或净面积不可用（`out_net_area.is_none()`）时将全局降级状态 `combine` 下沉并清空全部图层面积。
+- **闭环来源结构化（`scene_ir.rs`）**：
+  - `ClosedLoopRow` 新增 `layer_kind`（`"single"` / `"mixed"`）与可选 `source_layers: Vec<String>`（跨层拼环时去重排序输出真实来源图层）；DCEL 稀疏维护跨层共边原始图层表 `coincident_edge_layers`（普通边零额外分配），彻底消除真实 `"MIXED"` 图层与跨层拼环的外部协议歧义。
+- **结构化诊断原因枚举（`dimensions_scale.rs` / `scene_ir.rs`）**：
+  - 引入 `DegradedScope` 与 `DegradedReasonKind` 强类型枚举及统一分类/优先级映射，集中驱动 `append_doc_degraded_reasons`、`append_scene_doc_degraded_reasons`、`has_doc_completeness_degradation`、`derive_area_m2_unavailable_reason` 与 `collect_scene_input_degradations`，取代散落的裸字符串判断。
+- **实测结果**：Rust 单测 `240/240`、架构与审查回归 `54/54` 全绿；外部架构验收套件 **29/29（`failed: 0`）全部通过**。
+

@@ -1567,6 +1567,130 @@ pub(crate) fn resolve_m_per_cad(
     )
 }
 
+/// Scope at which a degradation event applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DegradedScope {
+    Document,
+    Scene,
+    Viewport,
+}
+
+/// Structured machine-readable classification of degradation causes.
+/// Legacy string tags in `degraded_reasons` are formatted/classified solely through this enum so
+/// downstream consumers never depend on ad-hoc `starts_with`/`contains` checks scattered across files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DegradedReasonKind {
+    MissingXrefs,
+    XrefBlockedBySandbox,
+    DwgSkippedUnknownObjects,
+    MemoryBudgetExceeded,
+    DegradedSplineGeometry,
+    SceneTruncated,
+    LoopNodingBudgetExceeded,
+    NonPlanViewport,
+    PerspectiveViewport,
+    Other,
+}
+
+impl DegradedReasonKind {
+    pub(crate) fn classify(raw: &str) -> Self {
+        if raw.starts_with("missing_xrefs(") {
+            Self::MissingXrefs
+        } else if raw.starts_with("xref_blocked_by_sandbox(") {
+            Self::XrefBlockedBySandbox
+        } else if raw.starts_with("dwg_skipped_unknown_objects(") {
+            Self::DwgSkippedUnknownObjects
+        } else if raw.contains("ResourceLimitExceeded") {
+            Self::MemoryBudgetExceeded
+        } else if raw.contains("spline") {
+            Self::DegradedSplineGeometry
+        } else if raw.contains("scene_entity_limit_truncated")
+            || raw.contains("block_depth_truncated")
+        {
+            Self::SceneTruncated
+        } else if raw.contains("loop_noding_budget_exceeded")
+            || raw.contains("loop_cycle")
+            || raw.contains("conic_overlay_point_budget")
+            || raw.contains("viewport_model_loops_incomplete")
+        {
+            Self::LoopNodingBudgetExceeded
+        } else if raw == "non_plan_viewport" {
+            Self::NonPlanViewport
+        } else if raw == "perspective_viewport" {
+            Self::PerspectiveViewport
+        } else {
+            Self::Other
+        }
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn scope(self) -> DegradedScope {
+        match self {
+            Self::MissingXrefs | Self::XrefBlockedBySandbox | Self::DwgSkippedUnknownObjects => {
+                DegradedScope::Document
+            }
+            Self::NonPlanViewport | Self::PerspectiveViewport => DegradedScope::Viewport,
+            Self::MemoryBudgetExceeded
+            | Self::DegradedSplineGeometry
+            | Self::SceneTruncated
+            | Self::LoopNodingBudgetExceeded
+            | Self::Other => DegradedScope::Scene,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_doc_completeness(self) -> bool {
+        matches!(
+            self,
+            Self::MissingXrefs | Self::XrefBlockedBySandbox | Self::DwgSkippedUnknownObjects
+        )
+    }
+
+    #[inline]
+    pub(crate) fn m2_unavailable_code(self) -> Option<&'static str> {
+        match self {
+            Self::MissingXrefs => Some("missing_xrefs"),
+            Self::XrefBlockedBySandbox => Some("xref_blocked_by_sandbox"),
+            Self::DwgSkippedUnknownObjects => Some("dwg_skipped_unknown_objects"),
+            Self::MemoryBudgetExceeded => Some("memory_budget_exceeded"),
+            Self::DegradedSplineGeometry => Some("degraded_spline_geometry"),
+            Self::SceneTruncated => Some("scene_truncated"),
+            Self::LoopNodingBudgetExceeded => Some("loop_noding_budget_exceeded"),
+            Self::NonPlanViewport | Self::PerspectiveViewport | Self::Other => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn m2_priority(self) -> u8 {
+        match self {
+            Self::MissingXrefs => 0,
+            Self::XrefBlockedBySandbox => 1,
+            Self::DwgSkippedUnknownObjects => 2,
+            Self::MemoryBudgetExceeded => 3,
+            Self::DegradedSplineGeometry => 4,
+            Self::SceneTruncated => 5,
+            Self::LoopNodingBudgetExceeded => 6,
+            Self::NonPlanViewport | Self::PerspectiveViewport | Self::Other => 255,
+        }
+    }
+
+    pub(crate) fn format_with_count(self, count: usize) -> String {
+        match self {
+            Self::MissingXrefs => format!("missing_xrefs({count})"),
+            Self::XrefBlockedBySandbox => format!("xref_blocked_by_sandbox({count})"),
+            Self::DwgSkippedUnknownObjects => format!("dwg_skipped_unknown_objects({count})"),
+            Self::SceneTruncated => format!("block_depth_truncated({count})"),
+            Self::NonPlanViewport => "non_plan_viewport".to_string(),
+            Self::PerspectiveViewport => "perspective_viewport".to_string(),
+            Self::LoopNodingBudgetExceeded => "loop_noding_budget_exceeded".to_string(),
+            Self::MemoryBudgetExceeded => "ResourceLimitExceeded".to_string(),
+            Self::DegradedSplineGeometry => "degraded_spline_geometry".to_string(),
+            Self::Other => "degraded".to_string(),
+        }
+    }
+}
+
 /// Append canonical DWG failsafe-recovery and XREF sandbox-block degradation reasons (`P1-12`).
 pub(crate) fn append_doc_degraded_reasons(
     reasons: &mut Vec<String>,
@@ -1575,14 +1699,14 @@ pub(crate) fn append_doc_degraded_reasons(
 ) {
     let skipped_total = probe.skipped_records + probe.recovered_errors;
     if skipped_total > 0 {
-        let tag = format!("dwg_skipped_unknown_objects({skipped_total})");
+        let tag = DegradedReasonKind::DwgSkippedUnknownObjects.format_with_count(skipped_total);
         if !reasons.iter().any(|r| r == &tag) {
             reasons.push(tag);
         }
     }
     let blocked_xrefs = xref_status.iter().filter(|x| x.blocked_by_sandbox).count();
     if blocked_xrefs > 0 {
-        let tag = format!("xref_blocked_by_sandbox({blocked_xrefs})");
+        let tag = DegradedReasonKind::XrefBlockedBySandbox.format_with_count(blocked_xrefs);
         if !reasons.iter().any(|r| r == &tag) {
             reasons.push(tag);
         }
@@ -1600,7 +1724,7 @@ pub(crate) fn append_scene_doc_degraded_reasons(
 ) {
     let skipped_total = probe.skipped_records + probe.recovered_errors;
     if skipped_total > 0 {
-        let tag = format!("dwg_skipped_unknown_objects({skipped_total})");
+        let tag = DegradedReasonKind::DwgSkippedUnknownObjects.format_with_count(skipped_total);
         if !reasons.iter().any(|r| r == &tag) {
             reasons.push(tag);
         }
@@ -1615,7 +1739,7 @@ pub(crate) fn append_scene_doc_degraded_reasons(
         })
         .count();
     if blocked_active > 0 {
-        let tag = format!("xref_blocked_by_sandbox({blocked_active})");
+        let tag = DegradedReasonKind::XrefBlockedBySandbox.format_with_count(blocked_active);
         if !reasons.iter().any(|r| r == &tag) {
             reasons.push(tag);
         }
@@ -1626,64 +1750,25 @@ pub(crate) fn append_scene_doc_degraded_reasons(
 /// active sandbox-blocked XREFs, or active missing XREFs) that prevents certifying closed-loop
 /// net areas as `exact` or `approximate`.
 pub(crate) fn has_doc_completeness_degradation(reasons: &[String]) -> bool {
-    reasons.iter().any(|r| {
-        r.starts_with("dwg_skipped_unknown_objects(")
-            || r.starts_with("xref_blocked_by_sandbox(")
-            || r.starts_with("missing_xrefs(")
-    })
+    reasons
+        .iter()
+        .any(|r| DegradedReasonKind::classify(r).is_doc_completeness())
 }
 
-/// Derive a truthful `area_m2_unavailable_reason` from structured `degraded_reasons` when
+/// Derive a truthful `area_m2_unavailable_reason` from structured `DegradedReasonKind` when
 /// `total_net_area` is `None`. Never infers `"loop_noding_budget_exceeded"` merely from `None`.
 pub(crate) fn derive_area_m2_unavailable_reason(
     degraded_reasons: &[String],
     existing_reason: Option<String>,
 ) -> String {
-    if degraded_reasons
+    degraded_reasons
         .iter()
-        .any(|r| r.starts_with("missing_xrefs("))
-    {
-        return "missing_xrefs".to_string();
-    }
-    if degraded_reasons
-        .iter()
-        .any(|r| r.starts_with("xref_blocked_by_sandbox("))
-    {
-        return "xref_blocked_by_sandbox".to_string();
-    }
-    if degraded_reasons
-        .iter()
-        .any(|r| r.starts_with("dwg_skipped_unknown_objects("))
-    {
-        return "dwg_skipped_unknown_objects".to_string();
-    }
-    if degraded_reasons
-        .iter()
-        .any(|r| r.contains("ResourceLimitExceeded"))
-    {
-        return "memory_budget_exceeded".to_string();
-    }
-    if degraded_reasons
-        .iter()
-        .any(|r| r.contains("spline"))
-    {
-        return "degraded_spline_geometry".to_string();
-    }
-    if degraded_reasons
-        .iter()
-        .any(|r| r.contains("scene_entity_limit_truncated") || r.contains("block_depth_truncated"))
-    {
-        return "scene_truncated".to_string();
-    }
-    if degraded_reasons.iter().any(|r| {
-        r.contains("loop_noding_budget_exceeded")
-            || r.contains("loop_cycle")
-            || r.contains("conic_overlay_point_budget")
-            || r.contains("viewport_model_loops_incomplete")
-    }) {
-        return "loop_noding_budget_exceeded".to_string();
-    }
-    existing_reason.unwrap_or_else(|| "net_area_unavailable".to_string())
+        .map(|r| DegradedReasonKind::classify(r))
+        .filter_map(|k| k.m2_unavailable_code().map(|code| (k.m2_priority(), code)))
+        .min_by_key(|&(prio, _)| prio)
+        .map(|(_, code)| code.to_string())
+        .or(existing_reason)
+        .unwrap_or_else(|| "net_area_unavailable".to_string())
 }
 
 /// Unified `area_m2_confidence` label shared across `measure` and `measure --loops`.

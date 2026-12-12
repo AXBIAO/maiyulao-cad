@@ -431,17 +431,33 @@ pub fn stats_impl_with_all_opts(
         .collect();
     by_block.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.block.cmp(&b.block)));
 
-    let area_certainty_layer = loop_summary.area_certainty;
+    let default_layer_certainty = if loop_summary.total_net_area.is_none() {
+        loop_summary.area_certainty
+    } else {
+        crate::scene_ir::AreaCertainty::Exact
+    };
     let layer_areas_reliable = loop_summary.total_net_area.is_some();
     let mut by_layer: Vec<LayerStatRow> = ly_map
         .into_iter()
-        .map(|(layer, acc)| LayerStatRow {
-            layer,
-            entity_count: acc.entity_count,
-            total_length: round_sig12(acc.total_length * s_mult),
-            closed_area: layer_areas_reliable.then(|| round_sig12(acc.closed_area * area_scale)),
-            area_certainty: area_certainty_layer,
-            types: acc.types,
+        .map(|(layer, acc)| {
+            let ly_key = layer.to_ascii_lowercase();
+            let ly_cert = if layer_areas_reliable {
+                loop_summary
+                    .by_layer_certainty
+                    .get(&ly_key)
+                    .copied()
+                    .unwrap_or(default_layer_certainty)
+            } else {
+                loop_summary.area_certainty
+            };
+            LayerStatRow {
+                layer,
+                entity_count: acc.entity_count,
+                total_length: round_sig12(acc.total_length * s_mult),
+                closed_area: layer_areas_reliable.then(|| round_sig12(acc.closed_area * area_scale)),
+                area_certainty: ly_cert,
+                types: acc.types,
+            }
         })
         .collect();
     by_layer.sort_by(|a, b| {
@@ -575,11 +591,7 @@ pub fn stats_impl_with_all_opts(
         }
         for row in &mut by_layer {
             row.closed_area = None;
-            row.area_certainty = out_area_certainty;
-        }
-    } else {
-        for row in &mut by_layer {
-            row.area_certainty = out_area_certainty;
+            row.area_certainty = row.area_certainty.combine(out_area_certainty);
         }
     }
 
