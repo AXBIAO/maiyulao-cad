@@ -169,3 +169,13 @@ CLI、MCP 单图和多布局改为共用 `inspect_for_output`，图框检测借�
 6. **P1 · 显式单位置信度与缺外参不可用原因统一口径（`dimensions_scale.rs` / `measure_search.rs` / `scene_ir.rs`）**：
    - 抽离共享 `area_m2_confidence_label` 与 `derive_area_m2_unavailable_reason`，统一 `measure`、`measure --loops` 与视口面积的置信度与不可用原因推导：显式 `--unit` 覆盖后 `measure --loops` 同步输出 `area_m2_confidence = "verified"`，缺外参场景如实报告 `"missing_xrefs"` 而非误报 `"loop_noding_budget_exceeded"`。
 
+## 2026-12-12 架构治理（几何内核统一与中间层瘦身 · A1–A5）
+
+### A1 · 建立架构回归基线与修复视口曲线精度误报
+
+- **首个偏差与根因**：`compute_clipped_model_region`（`scene_ir.rs`）仅按实体名、`projected_arc` 和 `seg_curvatures` 判断曲线近似，遗漏 `SceneEntity::curve_segments`（闭合 `bulge` `LWPOLYLINE`）与拼接环近似标记，导致 5 组圆弧多段线视口（`full`/`half`/`twice`/`halves`/`overlap`）经 64 边形离散化后产生 `-0.160561%` / `-0.132617%` 误差却仍声称 `area_certainty = "exact"`。
+- **修复与回归锁死**：
+  - `compute_clipped_model_region` 补齐 `curve_segments`、拼接环 `used_approx`/`curve_segments` 及多边形面积偏离解析面积时的强制 `used_curve_approx = true` 传播。
+  - 新增自包含 MIT 架构治理套件 `tests/test_architecture_governance.py`，覆盖 19 组视口精度诚实性矩阵（`CIRCLE`/`LWPOLYLINE`/`ARC`/`RECT` × `full`/`half`/`twice`/`halves`/`overlap`）。
+- **实测分母与剩余缺口**：Rust 单测 `240/240`、架构与审查回归 `34/34` 全绿；19/19 视口精度诚实性检查全部通过。剩余缺口将在 A2（统一曲线/轮廓/视口几何内核与完整视口解析复用、明确相交 `ARC` 口径）、A3（局部图层精度隔离、混层来源结构化与原因枚举化）、A4（按需分层拼环与请求内复用）、A5（架构门禁与全量验收）逐阶段收敛。
+

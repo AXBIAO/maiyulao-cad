@@ -11616,6 +11616,7 @@ fn compute_clipped_model_region(
         }
         if matches!(ent.etype.as_str(), "CIRCLE" | "ELLIPSE" | "SPLINE" | "ARC")
             || ent.projected_arc.is_some()
+            || ent.curve_segments.is_some()
             || !ent.seg_curvatures.is_empty()
         {
             used_curve_approx = true;
@@ -11793,6 +11794,9 @@ fn compute_clipped_model_region(
         }
     }
     for cyc in stitched_local {
+        if cyc.used_approx || cyc.curve_segments.is_some() {
+            used_curve_approx = true;
+        }
         if cyc.pts.len() >= 3 {
             all_contours.push((cyc.pts, cyc.exact_area));
         }
@@ -11810,6 +11814,9 @@ fn compute_clipped_model_region(
         let curved_analytic = exact_opt
             .filter(|a| a.is_finite() && *a > eps_area)
             .filter(|a| poly_area > eps_area && (*a - poly_area).abs() / *a > 1e-7);
+        if curved_analytic.is_some() {
+            used_curve_approx = true;
+        }
         let eff_area = curved_analytic.unwrap_or(poly_area);
         if !eff_area.is_finite() || eff_area <= eps_area {
             continue;
