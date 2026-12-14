@@ -1,0 +1,573 @@
+#![cfg(feature = "cli")]
+//! CLI 与原生 MCP 服务对拍、tools/list 各 profile 工具集、JSON-RPC 通知语义 —— CLI / MCP 黑盒测试
+//! MCP 会话只发纯 JSON 行（UTF-8、无 BOM、换行分隔），一次一个请求并按 id 匹配响应
+//! （已知缺陷：非 JSON 首行或 BOM 前缀会被当作 Content-Length 头块而挂起会话，单条非 UTF-8 消息会终止
+//! 整个会话，作业队列满时 reader 线程阻塞）；工具数以实测 tools/list 为准，
+//! 不断言帮助文本，也不断言 profile 对 tools/call 的限制（当前 profile 只影响 tools/list，帮助文本中的
+//! 工具数与实际不符）；
+//! 不使用 --context / --save-context（--save-context 在参数校验之前就写入 .maiyulao-context.toml，
+//! 失败的命令也会留下这一副作用）。
+//! 输出中嵌入的暂存绝对路径（如 audit 的 health.file）两侧都以 <tmp> 占位后再比较，不比较绝对路径本身。
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+const BIN: &str = env!("CARGO_BIN_EXE_maiyulao-cad");
+
+/// 环境封闭：清除所有 CADPEEK_* / MAIYULAO_* 变量（如 CADPEEK_MCP_WORKERS / CADPEEK_XREF_ROOT）；
+/// CLI 与 MCP 子进程都经此创建
+fn hermetic_cmd() -> Command {
+    let mut cmd = Command::new(BIN);
+    for (key, _) in std::env::vars_os() {
+        let k = key.to_string_lossy();
+        if k.starts_with("CADPEEK_") || k.starts_with("MAIYULAO_") {
+            cmd.env_remove(&key);
+        }
+    }
+    cmd
+}
+
+/// 测试临时目录：根部放一个空的 .git 目录。CLI 与 MCP 会从图纸所在目录逐级向上查找
+/// .maiyulao-context.toml，遇到含 .git 的目录即停止；没有这个边界时，系统临时目录的祖先
+/// 目录（如 /tmp）里的规则包会被加载，改写或打断测试结果。
+fn hermetic_tempdir() -> tempfile::TempDir {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    std::fs::create_dir(tmp.path().join(".git")).expect("create .git discovery boundary");
+    tmp
+}
+
+fn public_fixture(rel: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/public_dwgs")
+        .join(rel)
+}
+
+/// 先复制进 TempDir 再以绝对路径调用（输入保护：除 annotate 外，写文件的命令不检查输出路径是否就是
+/// 输入文件，误用时会静默覆盖源图纸）；CLI 与 MCP 两侧读同一副本路径
+fn stage(tmp: &Path, rel: &str) -> PathBuf {
+    let dst = tmp.join(rel);
+    std::fs::copy(public_fixture(rel), &dst).unwrap_or_else(|e| panic!("stage {rel}: {e}"));
+    dst
+}
+
+fn path_str(p: &Path) -> &str {
+    p.to_str().expect("utf-8 path")
+}
+
+/// 把 JSON 文本中嵌入的暂存目录绝对路径替换为 <tmp>（按 JSON 转义后的形式匹配）
+fn mask_tmp(json_text: &str, tmp: &Path) -> String {
+    let quoted = serde_json::to_string(path_str(tmp)).expect("serialize tmp path");
+    json_text.replace(&quoted[1..quoted.len() - 1], "<tmp>")
+}
+
+/// 运行 CLI 并断言成功退出，返回 <tmp> 占位后的 stdout 文本
+fn cli_stdout(args: &[&str], tmp: &Path) -> String {
+    let out = hermetic_cmd()
+        .args(args)
+        .output()
+        .expect("spawn maiyulao-cad");
+    assert!(
+        out.status.success(),
+        "maiyulao-cad {args:?} failed with {:?}: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout)
+        .unwrap_or_else(|e| panic!("stdout of {args:?} is not UTF-8: {e}"));
+    mask_tmp(&text, tmp)
+}
+
+fn parse_json(tag: &str, text: &str) -> Value {
+    serde_json::from_str(text).unwrap_or_else(|e| panic!("{tag}: output is not JSON: {e}"))
+}
+
+/// 默认 / core profile 的 7 个正交核心工具（tools/list 顺序）
+const CORE: [&str; 7] = [
+    "cad_inspect",
+    "cad_query",
+    "cad_measure",
+    "cad_render",
+    "cad_audit",
+    "cad_diff",
+    "cad_annotate",
+];
+/// full profile 在 CORE 之后追加的 legacy 工具
+const FULL_EXTRA: [&str; 10] = [
+    "cad_search",
+    "cad_stats",
+    "cad_loops",
+    "cad_crop",
+    "cad_svg",
+    "cad_pdf",
+    "cad_frames",
+    "cad_health",
+    "cad_tile",
+    "cad_batch",
+];
+/// aec profile 在 CORE 之后追加的领域工具
+const AEC_EXTRA: [&str; 3] = ["cad_axes", "cad_cross_check", "cad_overlay_check"];
+/// mcad profile 在 CORE 之后追加的领域工具
+const MCAD_EXTRA: [&str; 1] = ["cad_pmi"];
+
+/// MCP cad_audit 独有的 max_anomalies 截断元数据（默认上限 150，见 src/mcp_stdio.rs 的
+/// DEFAULT_AUDIT_MAX_ANOMALIES）；CLI 单布局 audit 不截断 dim_anomalies，也不输出这两个键。
+/// 对拍时先断言其取值（total == CLI dim_anomalies 长度、truncated == false），再从 MCP 一侧去掉
+const MCP_AUDIT_EXTRA: [&str; 2] = ["dim_anomalies_total", "dim_anomalies_truncated"];
+
+/// MCP 读取与退出等待的存活性上限（存活性检查，非性能断言）：
+/// 实测最慢 tools/call 0.504 s（map-of-uae cad_audit，debug 构建），120 s ≥ 100×
+const LIVENESS: Duration = Duration::from_secs(120);
+
+/// 唯一允许发送与期望的协议版本。当前服务端会原样回显任意 2024-/2025-/2026- 开头的版本串，
+/// 只有固定发送该值，断言响应 == 该值才对当前回显行为与修复后的版本协商都成立
+const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+
+/// `maiyulao-cad mcp [--profile p]` 子进程：stdin 逐行写 JSON-RPC，stdout 由读线程逐行送入 mpsc
+struct McpSession {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    lines: Receiver<std::io::Result<String>>,
+    reader: Option<JoinHandle<()>>,
+}
+
+impl McpSession {
+    fn spawn(profile: Option<&str>) -> Self {
+        let mut cmd = hermetic_cmd();
+        cmd.arg("mcp");
+        if let Some(p) = profile {
+            cmd.args(["--profile", p]);
+        }
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn maiyulao-cad mcp");
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().expect("piped stdout");
+        let (tx, lines) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let failed = line.is_err();
+                if tx.send(line).is_err() || failed {
+                    break;
+                }
+            }
+        });
+        McpSession {
+            child,
+            stdin,
+            lines,
+            reader: Some(reader),
+        }
+    }
+
+    /// 写一行纯 JSON（UTF-8、无 BOM、换行分隔）
+    fn send(&mut self, msg: &Value) {
+        let stdin = self.stdin.as_mut().expect("MCP stdin is open");
+        writeln!(stdin, "{msg}").expect("write MCP request");
+        stdin.flush().expect("flush MCP request");
+    }
+
+    /// 读取下一行输出；recv_timeout 只作存活性守卫
+    fn recv(&self) -> Value {
+        let line = match self.lines.recv_timeout(LIVENESS) {
+            Ok(line) => line.expect("MCP stdout line is UTF-8"),
+            Err(RecvTimeoutError::Timeout) => {
+                panic!("MCP server sent no line within {LIVENESS:?} (存活性检查，非性能断言)")
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                panic!("MCP server closed stdout before responding")
+            }
+        };
+        serde_json::from_str(&line)
+            .unwrap_or_else(|e| panic!("MCP output line is not JSON ({e}): {line}"))
+    }
+
+    /// 一次一个请求：发送后读取下一行，其 id 必须与请求一致
+    fn call(&mut self, req: Value) -> Value {
+        self.send(&req);
+        let resp = self.recv();
+        assert_eq!(
+            resp["id"], req["id"],
+            "MCP response id does not match {} request",
+            req["method"]
+        );
+        resp
+    }
+
+    /// 唯一的 initialize 入口（3 个测试函数都经此发送 initialize），固定发送 MCP_PROTOCOL_VERSION
+    fn initialize(&mut self, id: Value) -> Value {
+        self.call(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": {"name": "cli_mcp_parity", "version": "0"}
+            }
+        }))
+    }
+
+    /// tools/call：断言 isError == false 且 content[0].type == "text"，返回 content[0].text
+    fn call_tool(&mut self, id: u64, name: &str, arguments: Value) -> String {
+        let resp = self.call(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}
+        }));
+        let content = &resp["result"]["content"][0];
+        assert_eq!(
+            resp["result"]["isError"], false,
+            "{name} failed: text={} error={}",
+            content["text"], resp["error"]
+        );
+        assert_eq!(content["type"], "text", "{name}: content[0] is not text");
+        content["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{name}: content[0].text is not a string"))
+            .to_owned()
+    }
+
+    /// 关闭 stdin（EOF）→ try_wait 轮询等待退出（存活性上限 LIVENESS）→ 断言退出码 0 → 返回剩余输出行
+    fn finish(mut self) -> Vec<String> {
+        drop(self.stdin.take());
+        let deadline = Instant::now() + LIVENESS;
+        let status = loop {
+            if let Some(status) = self.child.try_wait().expect("try_wait maiyulao-cad mcp") {
+                break status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "MCP server still running {LIVENESS:?} after stdin EOF (存活性检查，非性能断言)"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(status.success(), "MCP server exited with {status}");
+        let mut rest = Vec::new();
+        loop {
+            match self.lines.recv_timeout(LIVENESS) {
+                Ok(line) => rest.push(line.expect("MCP stdout line is UTF-8")),
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {
+                    panic!("MCP stdout still open {LIVENESS:?} after exit (存活性检查，非性能断言)")
+                }
+            }
+        }
+        self.reader
+            .take()
+            .expect("reader thread handle")
+            .join()
+            .expect("MCP reader thread panicked");
+        rest
+    }
+}
+
+/// 测试中途 panic 时也回收 MCP 子进程（不留僵尸 / 后台进程）。drop 中不能再 panic，故忽略结果；
+/// finish() 之后子进程已回收，此时 kill / wait 均为无操作
+impl Drop for McpSession {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// 按键序递归比较：对象先比较键的顺序与集合，数组先比较长度，再逐项递归；返回首个差异路径
+fn first_diff(path: &str, a: &Value, b: &Value) -> Option<String> {
+    match (a, b) {
+        (Value::Object(x), Value::Object(y)) => {
+            let kx: Vec<&String> = x.keys().collect();
+            let ky: Vec<&String> = y.keys().collect();
+            if kx != ky {
+                return Some(format!("{path}: key order/set differs: {kx:?} vs {ky:?}"));
+            }
+            x.iter()
+                .find_map(|(k, v)| first_diff(&format!("{path}.{k}"), v, &y[k]))
+        }
+        (Value::Array(x), Value::Array(y)) => {
+            if x.len() != y.len() {
+                return Some(format!("{path}: array length {} vs {}", x.len(), y.len()));
+            }
+            x.iter()
+                .zip(y)
+                .enumerate()
+                .find_map(|(i, (p, q))| first_diff(&format!("{path}[{i}]"), p, q))
+        }
+        _ => (a != b).then(|| format!("{path}: {a} != {b}")),
+    }
+}
+
+/// 去掉指定键并保持其余键的顺序（不用 Map::remove：preserve_order 下它等价 swap_remove，会打乱键序）
+fn without_keys(v: Value, keys: &[&str]) -> Value {
+    match v {
+        Value::Object(m) => Value::Object(
+            m.into_iter()
+                .filter(|(k, _)| !keys.contains(&k.as_str()))
+                .collect(),
+        ),
+        other => panic!("expected a JSON object, got {other}"),
+    }
+}
+
+/// audit 对拍：先断言 MCP 独有的截断键与 CLI 相符（total == CLI dim_anomalies 长度、未截断），再去掉它们
+fn without_audit_truncation_keys(tag: &str, cli: &Value, mcp: Value) -> Value {
+    let cli_len = cli["dim_anomalies"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{tag}: CLI dim_anomalies is not an array"))
+        .len();
+    assert_eq!(
+        mcp["dim_anomalies_total"].as_u64(),
+        Some(cli_len as u64),
+        "{tag}: MCP dim_anomalies_total vs CLI dim_anomalies length"
+    );
+    assert_eq!(
+        mcp["dim_anomalies_truncated"].as_bool(),
+        Some(false),
+        "{tag}: MCP dim_anomalies_truncated"
+    );
+    without_keys(mcp, &MCP_AUDIT_EXTRA)
+}
+
+const DXF_HEAD: &str = "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n\
+0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n70\n1\n0\nLAYER\n2\n0\n70\n0\n62\n7\n6\nCONTINUOUS\n0\nENDTAB\n0\nENDSEC\n\
+0\nSECTION\n2\nENTITIES\n";
+const DXF_TAIL: &str = "0\nENDSEC\n0\nEOF\n";
+
+/// 水平线性尺寸（70=0、50=0°）：尺寸界线原点 (0, y)、(len, y)，测量值 = len；
+/// text 为 Some 时以组码 1 覆写尺寸文字（不含 "<>"，即显式覆写）
+fn linear_dim(y: f64, len: f64, text: Option<&str>) -> String {
+    let text = text.map_or(String::new(), |t| format!("1\n{t}\n"));
+    format!(
+        "0\nDIMENSION\n8\n0\n70\n0\n{text}10\n{len:.1}\n20\n{:.1}\n11\n{:.1}\n21\n{:.1}\n\
+13\n0.0\n23\n{y:.1}\n14\n{len:.1}\n24\n{y:.1}\n50\n0.0\n",
+        y + 10.0,
+        len / 2.0,
+        y + 12.0
+    )
+}
+
+/// 尺寸异常合成图：4 个未覆写的尺寸（测量值 100/200/300/400，推断比例 1:1）+ 3 个覆写文字与测量值不符的
+/// 尺寸（"200" 对 100、"75" 对 50 为数值比例不符，"XY" 对 80 为非数值文字）；实测 audit 给出 3 条
+/// dim_anomalies（debug 构建）
+fn write_dim_override_dxf(dir: &Path) -> PathBuf {
+    let mut ents: String = [100.0, 200.0, 300.0, 400.0]
+        .into_iter()
+        .enumerate()
+        .map(|(i, len)| linear_dim(50.0 * i as f64, len, None))
+        .collect();
+    for (i, (len, text)) in [(100.0, "200"), (50.0, "75"), (80.0, "XY")].into_iter().enumerate() {
+        ents.push_str(&linear_dim(200.0 + 50.0 * i as f64, len, Some(text)));
+    }
+    let p = dir.join("dim_overrides.dxf");
+    std::fs::write(&p, format!("{DXF_HEAD}{ents}{DXF_TAIL}")).expect("write dim_overrides.dxf");
+    p
+}
+
+/// 对拍样本：title_block-iso（Model）、lineweights（PaperSpace 'Letter Size'）、map-of-uae（Model）。
+/// 连跑 5 次 CLI 输出稳定（已知缺陷：smart bbox 主簇、sub_views 连通分量、标题栏线段簇与网格表格单元索引
+/// 在得分并列时依赖 HashMap 迭代顺序，输出可能跨进程变化；所选样本不触发）；
+/// 无 WIPEOUT 遮挡图框（已知缺陷：CLI 与 MCP 的 inspect 图框检测实现已分叉，遮挡图框时两侧结果不同）
+const PARITY_SAMPLES: [&str; 3] = ["title_block-iso.dwg", "lineweights.dwg", "map-of-uae.dwg"];
+
+/// 默认参数下 CLI `--json` 与 MCP tools/call 的 inspect / measure / loops / query / audit 输出
+/// 逐键一致（含键序；inspect 取 CLI 的 .inspect；audit 先断言 MCP 独有的两个截断键与 CLI 相符，再忽略它们）；
+/// 同一 CLI 命令连跑两次 stdout 字节一致（键序确定）。CLI 为 pretty JSON、MCP 为紧凑 JSON，故比较解析后的值。
+/// 公开样本都没有尺寸异常，另用 dim_anomalies 非空的合成图只对拍 audit，并以 max_anomalies = 1 验证 MCP 截断
+#[test]
+fn cli_and_mcp_core_tools_agree() {
+    // 键序比较的前提：serde_json 启用 preserve_order。本包 Cargo.toml 未显式声明该特性，目前由依赖开启：
+    // 本包启用 acadrust 的 export 特性，它以 preserve_order 引入 serde_json，经 Cargo 特性合并对整个构建生效
+    // （生产 CLI / MCP 输出中经 serde_json::Value 构造的对象键序同样取决于它）。未启用时对象按键名排序，
+    // first_diff 的键序检查会退化为键集合比较
+    let probe: Value = serde_json::from_str(r#"{"b":0,"a":0}"#).expect("probe JSON");
+    let probe_keys: Vec<&str> = probe
+        .as_object()
+        .expect("probe is a JSON object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        probe_keys,
+        ["b", "a"],
+        "serde_json preserve_order is not enabled: key-order comparison would be vacuous"
+    );
+    let tmp = hermetic_tempdir();
+    // (用例, CLI 子命令, CLI 额外参数, MCP 工具, MCP 额外参数)
+    let cases: [(&str, &str, &[&str], &str, Option<(&str, Value)>); 6] = [
+        ("inspect", "inspect", &[], "cad_inspect", None),
+        ("measure", "measure", &[], "cad_measure", None),
+        ("loops", "measure", &["--loops"], "cad_measure", Some(("loops", json!(true)))),
+        ("query", "query", &[], "cad_query", None),
+        ("query_text", "query", &["--text", "A"], "cad_query", Some(("text", json!("A")))),
+        ("audit", "audit", &[], "cad_audit", None),
+    ];
+    for sample in PARITY_SAMPLES {
+        let staged = stage(tmp.path(), sample);
+        let file = path_str(&staged);
+        let mut session = McpSession::spawn(Some("core"));
+        session.initialize(json!(0));
+        for (id, (case, sub, flags, tool, extra)) in (1u64..).zip(&cases) {
+            let tag = format!("{sample} {case}");
+            let args = [&[*sub, file][..], flags, &["--json"]].concat();
+            let first = cli_stdout(&args, tmp.path());
+            let second = cli_stdout(&args, tmp.path());
+            assert!(
+                first == second,
+                "{tag}: CLI stdout differs between two identical runs (first differing byte {:?})",
+                first.bytes().zip(second.bytes()).position(|(p, q)| p != q)
+            );
+            let parsed = parse_json(&tag, &first);
+            let cli = if *case == "inspect" {
+                parsed
+                    .get("inspect")
+                    .cloned()
+                    .unwrap_or_else(|| panic!("{tag}: CLI JSON has no .inspect"))
+            } else {
+                parsed
+            };
+
+            let mut arguments = json!({"file": file});
+            if let Some((key, value)) = extra {
+                arguments[*key] = value.clone();
+            }
+            let text = session.call_tool(id, tool, arguments);
+            let mut mcp = parse_json(&tag, &mask_tmp(&text, tmp.path()));
+            if *case == "audit" {
+                mcp = without_audit_truncation_keys(&tag, &cli, mcp);
+            }
+            if let Some(diff) = first_diff("$", &cli, &mcp) {
+                panic!("CLI/MCP mismatch for {tag}: {diff}");
+            }
+        }
+        let rest = session.finish();
+        assert!(rest.is_empty(), "{sample}: {} unexpected extra MCP output lines", rest.len());
+    }
+
+    // 合成图：公开样本都没有尺寸异常，这里让 dim_anomalies 非空，只对拍 audit（不涉及 inspect 图框检测）
+    let dims = write_dim_override_dxf(tmp.path());
+    let file = path_str(&dims);
+    let tag = "dim_overrides.dxf audit";
+    let args = ["audit", file, "--json"];
+    let first = cli_stdout(&args, tmp.path());
+    let second = cli_stdout(&args, tmp.path());
+    assert!(
+        first == second,
+        "{tag}: CLI stdout differs between two identical runs (first differing byte {:?})",
+        first.bytes().zip(second.bytes()).position(|(p, q)| p != q)
+    );
+    let cli = parse_json(tag, &first);
+    let cli_dims = cli["dim_anomalies"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{tag}: CLI dim_anomalies is not an array"));
+    assert!(
+        cli_dims.len() >= 2,
+        "{tag}: need >= 2 dim_anomalies so that max_anomalies = 1 truncates, got {}",
+        cli_dims.len()
+    );
+    let mut session = McpSession::spawn(Some("core"));
+    session.initialize(json!(0));
+    let text = session.call_tool(1, "cad_audit", json!({"file": file}));
+    let mcp = without_audit_truncation_keys(tag, &cli, parse_json(tag, &mask_tmp(&text, tmp.path())));
+    if let Some(diff) = first_diff("$", &cli, &mcp) {
+        panic!("CLI/MCP mismatch for {tag}: {diff}");
+    }
+    // MCP 截断路径：max_anomalies = 1 只保留首项；total 仍为全量长度，truncated 为 true
+    let text = session.call_tool(2, "cad_audit", json!({"file": file, "max_anomalies": 1}));
+    let cut = parse_json(tag, &mask_tmp(&text, tmp.path()));
+    assert_eq!(
+        cut["dim_anomalies_total"].as_u64(),
+        Some(cli_dims.len() as u64),
+        "{tag} max_anomalies=1: dim_anomalies_total"
+    );
+    assert_eq!(
+        cut["dim_anomalies_truncated"].as_bool(),
+        Some(true),
+        "{tag} max_anomalies=1: dim_anomalies_truncated"
+    );
+    let kept = cut["dim_anomalies"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{tag} max_anomalies=1: dim_anomalies is not an array"));
+    assert_eq!(kept.len(), 1, "{tag} max_anomalies=1: dim_anomalies length");
+    if let Some(diff) = first_diff("$.dim_anomalies[0]", &cli_dims[0], &kept[0]) {
+        panic!("{tag} max_anomalies=1: kept anomaly differs from the CLI's first: {diff}");
+    }
+    let rest = session.finish();
+    assert!(rest.is_empty(), "{tag}: {} unexpected extra MCP output lines", rest.len());
+}
+
+/// `mcp [--profile p]` 的 tools/list 以实测为准 —— 默认与 core 7、full 17、aec 10、mcad 8，
+/// 名称与顺序为 CORE + 各 profile 追加工具；initialize 回 MCP_PROTOCOL_VERSION 与 serverInfo.name；
+/// 关闭 stdin 后退出码 0 且无多余输出
+#[test]
+fn mcp_tools_list_counts_per_profile() {
+    let profiles: [(Option<&str>, usize, &[&str]); 5] = [
+        (None, 7, &[]),
+        (Some("core"), 7, &[]),
+        (Some("full"), 17, &FULL_EXTRA),
+        (Some("aec"), 10, &AEC_EXTRA),
+        (Some("mcad"), 8, &MCAD_EXTRA),
+    ];
+    for (profile, count, extra) in profiles {
+        let label = profile.unwrap_or("<default>");
+        let mut session = McpSession::spawn(profile);
+        let init = session.initialize(json!(1));
+        assert_eq!(
+            init["result"]["protocolVersion"], MCP_PROTOCOL_VERSION,
+            "{label}: initialize protocolVersion"
+        );
+        assert_eq!(
+            init["result"]["serverInfo"]["name"], "maiyulao-cad",
+            "{label}: initialize serverInfo.name"
+        );
+        let list = session.call(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}));
+        let names: Vec<&str> = list["result"]["tools"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{label}: tools/list result.tools is not an array"))
+            .iter()
+            .map(|t| {
+                t["name"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{label}: tool without string name: {t}"))
+            })
+            .collect();
+        assert_eq!(names.len(), count, "{label}: tools/list count");
+        let expected: Vec<&str> = CORE.iter().chain(extra).copied().collect();
+        assert_eq!(names, expected, "{label}: tools/list names");
+        let rest = session.finish();
+        assert!(rest.is_empty(), "{label}: unexpected extra MCP output: {rest:?}");
+    }
+}
+
+/// notifications/initialized 与无 id 的 tools/call 都不回响应、也不执行；
+/// 同参（仅输出路径不同）带 id 的 tools/call 为正对照：会执行并创建输出
+#[test]
+fn mcp_notification_not_answered_nor_executed() {
+    let tmp = hermetic_tempdir();
+    let staged = stage(tmp.path(), "title_block-iso.dwg");
+    let file = path_str(&staged);
+    let notif = tmp.path().join("notif.jpg");
+    let withid = tmp.path().join("withid.jpg");
+
+    let mut session = McpSession::spawn(Some("core"));
+    session.initialize(json!(1));
+    session.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    session.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "tools/call",
+        "params": {"name": "cad_render", "arguments": {"file": file, "out": path_str(&notif)}}
+    }));
+    // 两条通知都不回响应：下一行必须是 ping 的响应
+    let pong = session.call(json!({"jsonrpc": "2.0", "id": "p1", "method": "ping"}));
+    assert_eq!(pong, json!({"jsonrpc": "2.0", "id": "p1", "result": {}}));
+    session.call_tool(7, "cad_render", json!({"file": file, "out": path_str(&withid)}));
+    let rest = session.finish();
+    assert!(rest.is_empty(), "a notification was answered: {rest:?}");
+    assert!(!notif.exists(), "id-less tools/call was executed: notif.jpg exists");
+    assert!(withid.exists(), "positive control: tools/call id 7 did not create withid.jpg");
+}
