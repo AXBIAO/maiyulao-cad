@@ -14,13 +14,16 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from collections import defaultdict
 import json
+import math
 import subprocess
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import PUBLIC_DIR, REPO, cad_bin, dxf_for  # noqa: E402
+import common
+from common import PUBLIC_DIR, cad_bin, dxf_for  # noqa: E402
 from face_diff import analyze_drawing  # noqa: E402
 
 SNAPSHOT_PATH = PUBLIC_DIR / "public_snapshot.json"
@@ -46,7 +49,10 @@ TRACKED_FIELDS = (
 
 def _run_json(bin_path: str, *args: str) -> dict:
     proc = subprocess.run([bin_path, *args], capture_output=True, text=True, timeout=60, check=True)
-    return json.loads(proc.stdout)
+    value = json.loads(proc.stdout)
+    if not common.valid_payload(args[0], value):
+        raise ValueError(f"invalid {args[0]} response")
+    return value
 
 
 def collect_entry(bin_path: str, dwg: Path) -> tuple[dict, dict]:
@@ -69,11 +75,11 @@ def collect_entry(bin_path: str, dwg: Path) -> tuple[dict, dict]:
         "title_block_title": (ins.get("title_block") or {}).get("drawing_title"),
         "has_geodata": ins.get("geodata") is not None,
         "xref_resolved": ins.get("xref_resolved", 0),
-        "total_net_area": round(float(meas.get("total_net_area") or 0.0), 3),
-        "total_linear_length": round(float(meas.get("total_linear_length") or 0.0), 3),
+        "total_net_area": round(common.quantity(meas, "total_net_area"), 3),
+        "total_linear_length": round(common.quantity(meas, "total_linear_length"), 3),
         "audit_total_dims": aud.get("total_dims", 0),
         "drawing_regime": aud.get("drawing_regime"),
-        "total_gross_area": round(float(meas.get("total_gross_area") or 0.0), 3),
+        "total_gross_area": round(common.quantity(meas, "total_gross_area"), 3),
     }
     meta = {
         "measure_active_layout": meas.get("active_layout"),
@@ -87,19 +93,83 @@ def collect_entry(bin_path: str, dwg: Path) -> tuple[dict, dict]:
     return entry, meta
 
 
+def _solid_lengths(binary, drawing):
+    args = (str(drawing), "--layout", "Model", "--no-rotate", "--json")
+    measured = _run_json(binary, "measure", *args)
+    data = _run_json(binary, "query", *args, "--type", "3DSOLID", "--limit", "0")
+    rows = data["entities"]
+    if (data["truncated"] or not rows or len(rows) != data["total"]
+            or data["degraded"] or measured["degraded"]):
+        raise ValueError(f"incomplete solid comparison for {drawing.name}")
+    groups = defaultdict(list)
+    for row in rows:
+        if row["etype"] != "3DSOLID":
+            raise ValueError("unexpected entity in solid query")
+        groups[row["handle_hex"], tuple(row.get("insert_handle_path", []))].append(
+            common.quantity(row, "length"))
+    return common.quantity(measured, "total_linear_length"), {
+        key: math.fsum(values) for key, values in groups.items()
+    }
+
+
+def _solid_delta(before, after):
+    old, a = before
+    new, b = after
+    if not a or a.keys() != b.keys():
+        raise ValueError("solid instance set changed")
+    delta = math.fsum(b[k] - a[k] for k in a)
+    if not math.isclose(new - old, delta, abs_tol=1e-4, rel_tol=1e-9):
+        raise ValueError("length delta outside solid projection")
+    changed = sum(not math.isclose(a[k], b[k], abs_tol=1e-9) for k in a)
+    if not changed or math.isclose(old, new):
+        raise ValueError("no measurable projection change")
+    return {"before": round(old, 3), "after": round(new, 3),
+            "projection_delta": round(delta, 6), "changed_instances": changed}
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--bin", default=cad_bin(), help="Path to maiyulao-cad release binary")
-    ap.add_argument("--write", action="store_true", help="Overwrite public_snapshot.json in place")
-    ap.add_argument("--check", action="store_true", help="Print diff without writing")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--write", action="store_true", help="Overwrite public_snapshot.json in place")
+    mode.add_argument("--check", action="store_true", help="Fail on differences without writing")
+    ap.add_argument("--solid-baseline", help="Previous CLI for a projection-only length update")
+    ap.add_argument("--drawing", action="append", help="Public fixture path for --solid-baseline")
     args = ap.parse_args()
 
     old_snap = json.loads(SNAPSHOT_PATH.read_text(encoding="utf-8"))
     old_by_file = {e["file"]: e for e in old_snap.get("files", [])}
     dwgs = sorted(PUBLIC_DIR.rglob("*.dwg"))
 
+    actual = {p.relative_to(PUBLIC_DIR).as_posix() for p in dwgs}
+    if (len(actual) != 15 or old_snap.get("count") != len(actual)
+            or len(old_snap["files"]) != len(actual) or set(old_by_file) != actual):
+        raise ValueError("snapshot and public fixture manifests do not match")
+    if args.solid_baseline or args.drawing:
+        if not args.solid_baseline or not args.drawing or not set(args.drawing) <= actual:
+            ap.error("--solid-baseline requires explicit public --drawing names")
+        changes = []
+        for rel in sorted(set(args.drawing)):
+            drawing = PUBLIC_DIR / rel
+            proof = _solid_delta(_solid_lengths(args.solid_baseline, drawing),
+                                 _solid_lengths(args.bin, drawing))
+            entry = old_by_file[rel]
+            proof["prior_snapshot"] = entry["total_linear_length"]
+            if proof["after"] == proof["prior_snapshot"]:
+                continue
+            changes.append(rel)
+            print(rel, proof)
+            entry["total_linear_length"] = proof["after"]
+            evidence = old_snap["field_update_evidence"][rel]
+            if "solid_projection" in evidence:
+                evidence.setdefault("solid_projection_history", []).append(evidence["solid_projection"])
+            evidence["solid_projection"] = proof
+        if args.write and changes:
+            SNAPSHOT_PATH.write_text(json.dumps(old_snap, indent=2, ensure_ascii=False) + "\n",
+                                     encoding="utf-8")
+        return int(args.check and bool(changes))
     new_entries: list[dict] = []
-    evidence: dict[str, dict] = {}
+    evidence = dict(old_snap.get("field_update_evidence", {}))
     changed_summary: list[str] = []
 
     for dwg in dwgs:
@@ -110,7 +180,7 @@ def main() -> int:
 
         # Compute independent face-by-face oracle evidence when cached ODA DXF is available
         fd = None
-        if dxf_for(str(dwg)).is_file():
+        if args.write and dxf_for(str(dwg)).is_file():
             fd = analyze_drawing(args.bin, dwg)
 
         changed_fields: dict[str, object] = {}
@@ -147,7 +217,7 @@ def main() -> int:
                 rec["top_extra_regions"] = fd["top_extra_regions"][:3]
             if meta["excluded_nonplot_layers"]:
                 rec["excluded_nonplot_layers"] = meta["excluded_nonplot_layers"]
-            evidence[rel] = rec
+            evidence[rel] = {**evidence.get(rel, {}), **rec}
 
     out_snap = {
         "snapshot_kind": "regression_change_detection_not_ground_truth",
@@ -170,7 +240,7 @@ def main() -> int:
         print(f"Wrote {SNAPSHOT_PATH} ({len(new_entries)} files, {len(evidence)} script-generated evidence entries)")
     else:
         print(f"[dry-run] {len(changed_summary)} file(s) changed; re-run with --write to update {SNAPSHOT_PATH}")
-    return 0
+    return int(args.check and bool(changed_summary))
 
 
 if __name__ == "__main__":

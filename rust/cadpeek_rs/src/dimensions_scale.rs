@@ -781,16 +781,7 @@ pub(crate) fn push_geom_anchors_for_entity(
 }
 
 pub(crate) fn point_to_segment_dist(px: f64, py: f64, a: [f64; 2], b: [f64; 2]) -> f64 {
-    let dx = b[0] - a[0];
-    let dy = b[1] - a[1];
-    let len2 = dx * dx + dy * dy;
-    if len2 <= 1e-18 {
-        return (px - a[0]).hypot(py - a[1]);
-    }
-    let t = (((px - a[0]) * dx + (py - a[1]) * dy) / len2).clamp(0.0, 1.0);
-    let qx = a[0] + t * dx;
-    let qy = a[1] + t * dy;
-    (px - qx).hypot(py - qy)
+    crate::dist_pt_seg([px, py], a, b)
 }
 
 pub(crate) fn bind_dim_targets_rs(
@@ -1587,6 +1578,7 @@ pub(crate) enum DegradedReasonKind {
     DegradedSplineGeometry,
     SceneTruncated,
     LoopNodingBudgetExceeded,
+    ConicOverlayPointBudget,
     NonPlanViewport,
     PerspectiveViewport,
     Other,
@@ -1606,11 +1598,13 @@ impl DegradedReasonKind {
             Self::DegradedSplineGeometry
         } else if raw.contains("scene_entity_limit_truncated")
             || raw.contains("block_depth_truncated")
+            || raw.starts_with("block_cycle_refs(")
         {
             Self::SceneTruncated
+        } else if raw.contains("conic_overlay_point_budget") {
+            Self::ConicOverlayPointBudget
         } else if raw.contains("loop_noding_budget_exceeded")
             || raw.contains("loop_cycle")
-            || raw.contains("conic_overlay_point_budget")
             || raw.contains("viewport_model_loops_incomplete")
         {
             Self::LoopNodingBudgetExceeded
@@ -1635,6 +1629,7 @@ impl DegradedReasonKind {
             | Self::DegradedSplineGeometry
             | Self::SceneTruncated
             | Self::LoopNodingBudgetExceeded
+            | Self::ConicOverlayPointBudget
             | Self::Other => DegradedScope::Scene,
         }
     }
@@ -1657,6 +1652,7 @@ impl DegradedReasonKind {
             Self::DegradedSplineGeometry => Some("degraded_spline_geometry"),
             Self::SceneTruncated => Some("scene_truncated"),
             Self::LoopNodingBudgetExceeded => Some("loop_noding_budget_exceeded"),
+            Self::ConicOverlayPointBudget => Some("conic_overlay_point_budget"),
             Self::NonPlanViewport | Self::PerspectiveViewport | Self::Other => None,
         }
     }
@@ -1671,6 +1667,7 @@ impl DegradedReasonKind {
             Self::DegradedSplineGeometry => 4,
             Self::SceneTruncated => 5,
             Self::LoopNodingBudgetExceeded => 6,
+            Self::ConicOverlayPointBudget => 7,
             Self::NonPlanViewport | Self::PerspectiveViewport | Self::Other => 255,
         }
     }
@@ -1684,6 +1681,7 @@ impl DegradedReasonKind {
             Self::NonPlanViewport => "non_plan_viewport".to_string(),
             Self::PerspectiveViewport => "perspective_viewport".to_string(),
             Self::LoopNodingBudgetExceeded => "loop_noding_budget_exceeded".to_string(),
+            Self::ConicOverlayPointBudget => "conic_overlay_point_budget".to_string(),
             Self::MemoryBudgetExceeded => "ResourceLimitExceeded".to_string(),
             Self::DegradedSplineGeometry => "degraded_spline_geometry".to_string(),
             Self::Other => "degraded".to_string(),
@@ -1719,25 +1717,23 @@ pub(crate) fn append_doc_degraded_reasons(
 pub(crate) fn append_scene_doc_degraded_reasons(
     reasons: &mut Vec<String>,
     probe: &ProbeInfo,
-    xref_status: &[fidelity_ext::XrefStatusItem],
-    active_missing_xref_blocks: &[String],
+    blocked_active: usize,
+    model_space: bool,
 ) {
-    let skipped_total = probe.skipped_records + probe.recovered_errors;
+    // The preserved view metadata does not change the stored model geometry.
+    // Paper views and write-back retain the full recovery warning.
+    let recovered = if model_space && probe.preserved_auxiliary_records == Some(probe.recovered_errors) {
+        0
+    } else {
+        probe.recovered_errors
+    };
+    let skipped_total = probe.skipped_records + recovered;
     if skipped_total > 0 {
         let tag = DegradedReasonKind::DwgSkippedUnknownObjects.format_with_count(skipped_total);
         if !reasons.iter().any(|r| r == &tag) {
             reasons.push(tag);
         }
     }
-    let blocked_active = xref_status
-        .iter()
-        .filter(|x| {
-            x.blocked_by_sandbox
-                && active_missing_xref_blocks
-                    .iter()
-                    .any(|b| b.eq_ignore_ascii_case(&x.block_name))
-        })
-        .count();
     if blocked_active > 0 {
         let tag = DegradedReasonKind::XrefBlockedBySandbox.format_with_count(blocked_active);
         if !reasons.iter().any(|r| r == &tag) {
@@ -2494,7 +2490,10 @@ pub struct StatsOutput {
     pub total_visible_entities: usize,
     pub total_inserts: usize,
     pub total_linear_length: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub xclip: Option<serde_json::Value>,
     pub total_closed_area: Option<f64>,
+    pub net_area_error: crate::scene_ir::NetAreaError,
     pub total_net_area: Option<f64>,
     pub total_gross_area: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2553,6 +2552,9 @@ pub struct StatsOutput {
     pub gap_tol_applied: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gap_snapped_count: Option<usize>,
+    pub clustered_loop_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub touching_hole_candidate_count: Option<std::num::NonZeroUsize>,
 }
 
 // ---------------------------------------------------------------------------

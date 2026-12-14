@@ -165,10 +165,12 @@ def test_public_15_dwgs_writeback_matrix_and_source_hash_integrity(tmp_path: Pat
 
     # Known upstream format boundaries (honestly flagged & refused under strict lossless)
     expected_dxf_loss = {
+        "sample_AC1014.dwg": "entity_attributes(2:",
         "title_block-iso.dwg": "xdata_dangling_handle_zeroed",
         "new-office-layout-with-xref.dwg": "objects(1)",
     }
     expected_dwg_loss = {
+        "sample_AC1018.dwg": "entity_attributes(2:",
         "sample_AC1014.dwg": "objects(",
         "sample_AC1015.dwg": "objects(",
     }
@@ -214,6 +216,15 @@ def test_public_15_dwgs_writeback_matrix_and_source_hash_integrity(tmp_path: Pat
             assert rc_w != 0, f"{dwg.name} expected DWG strict refusal, got {js_w}"
             assert (js_w or {}).get("error_code") == "LOSSY_DWG_WRITE_REFUSED", js_w
             assert token in ((js_w or {}).get("error") or (js_w or {}).get("message") or "")
+            assert not out_dwg.exists()
+            if dwg.name == "sample_AC1018.dwg":
+                rc_opt, opt, _ = _run_cli(
+                    "annotate", str(src), "-o", str(out_dwg), "--note", "0,0,MATRIX",
+                    "--allow-lossy-dwg", "--json",
+                )
+                assert rc_opt == 0 and out_dwg.is_file()
+                assert opt["degraded"] is True
+                assert any(token in warning for warning in opt["write_warnings"])
         else:
             assert rc_w == 0, f"{dwg.name} DWG failed: {err_w} {js_w}"
             assert js_w is not None and js_w["degraded"] is False, f"{dwg.name}: {js_w}"

@@ -285,6 +285,7 @@ fn inspect_with_rows(
     #[allow(clippy::too_many_arguments)]
     fn extract_table_entity(
         doc: &CadDocument,
+        decode_ctx: &decode_ctx::DocDecodeCtx,
         e: &EntityType,
         tb: &acadrust::entities::Table,
         ly: &str,
@@ -328,7 +329,6 @@ fn inspect_with_rows(
             }
         };
 
-        let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
         let mut cell_count = 0usize;
         let mut blk_texts: Vec<(f64, f64, String)> = Vec::new();
         if !tb.block_name.is_empty() {
@@ -577,7 +577,7 @@ fn inspect_with_rows(
         parent_mat: [f64; 6],
         parent_layer: &str,
         parent_aci: u16,
-        clips: &[(Vec<[f64; 2]>, bool)],
+        clips: &[crate::scene_ir::ActiveClip],
         do_rot: bool,
         cos_a: f64,
         sin_a: f64,
@@ -604,13 +604,10 @@ fn inspect_with_rows(
         let r2 = |v: f64| (v * 100.0).round() / 100.0;
         let sc = affine_scale_est(parent_mat);
         let in_clip = |wx: f64, wy: f64| -> bool {
-            clips
-                .iter()
-                .all(|(poly, inv)| crate::scene_ir::XClipIndex::point_passes_poly(poly, *inv, wx, wy))
+            clips.iter().all(|clip| clip.passes(wx, wy))
         };
         stack.push(bname.to_string());
-        let ordered_handles = sort_index.ordered_handles(br.handle, &br.entity_handles);
-        for h in ordered_handles {
+        for &h in sort_index.handle_view(br.handle, &br.entity_handles).iter() {
             if crate::mcp_stdio::request_cancelled() {
                 break;
             }
@@ -856,6 +853,7 @@ fn inspect_with_rows(
                 EntityType::Table(tb) => {
                     extract_table_entity(
                         doc,
+                        decode_ctx,
                         be,
                         tb,
                         &ly,
@@ -961,14 +959,8 @@ fn inspect_with_rows(
                         }
                     }
                     let sub_bp = cad_kernel::block_base_point(doc, &sub.block_name);
-                    let mut next_clips: Vec<(Vec<[f64; 2]>, bool)> = clips.to_vec();
-                    if let Some(sub_poly) = xclip_index.world_polygon_for_insert(
-                        sub,
-                        (sub_bp.x, sub_bp.y),
-                        parent_mat,
-                    ) {
-                        next_clips.push(sub_poly);
-                    }
+                    let local_clip = xclip_index.get(sub);
+                    let mut next_clips = clips.to_vec();
                     let (cells, _) = cad_kernel::expand_insert_cells_se3(
                         sub,
                         sub_bp,
@@ -977,6 +969,12 @@ fn inspect_with_rows(
                     );
                     for cell in cells.into_iter().take(2500) {
                         let next_mat = affine_mul(parent_mat, cell.mat2d());
+                        if let Some(clip) = local_clip {
+                            next_clips.truncate(clips.len());
+                            next_clips.push(crate::scene_ir::ActiveClip::new(
+                                clip.placed(|x, y| affine_apply(next_mat, x, y)), clip.inverted,
+                            ));
+                        }
                         collect_block_annotations(
                             doc,
                             decode_ctx,
@@ -1057,8 +1055,8 @@ fn inspect_with_rows(
 
     let r2 = |v: f64| (v * 100.0).round() / 100.0;
     let mut blk_stack: Vec<String> = Vec::new();
-    let ordered_ents = sort_index.ordered_entities(br_h, &ents);
-    for &e in &ordered_ents {
+    let ordered_ents = sort_index.entity_view(br_h, ents.as_slice().into());
+    for &e in ordered_ents.iter() {
         crate::cache_version::check_cancelled()?;
         // AutoCAD protocol (`V6-06`): turning OFF/freezing a PaperSpace VIEWPORT's layer hides
         // ONLY the viewport frame border — ModelSpace contents projected through the viewport
@@ -1094,10 +1092,10 @@ fn inspect_with_rows(
                         [vp.center.x + 0.5 * vp.width, vp.center.y + 0.5 * vp.height],
                         [vp.center.x - 0.5 * vp.width, vp.center.y + 0.5 * vp.height],
                     ];
-                    let mut vp_clips: Vec<(Vec<[f64; 2]>, bool)> = vec![(rect_poly, false)];
+                    let mut vp_clips = vec![crate::scene_ir::ActiveClip::new(rect_poly, false)];
                     if let Some(poly) = crate::scene_ir::extract_vp_clip_polygon_paper(doc, vp) {
                         if poly.len() >= 3 {
-                            vp_clips.push((poly, false));
+                            vp_clips.push(crate::scene_ir::ActiveClip::new(poly, false));
                         }
                     }
                     let vp_tag = format!("{raw_layout}:VP{}", vp.id);
@@ -1307,6 +1305,7 @@ fn inspect_with_rows(
             EntityType::Table(tb) => {
                 extract_table_entity(
                     doc,
+                    &decode_ctx,
                     e,
                     tb,
                     &ly,
@@ -1395,10 +1394,7 @@ fn inspect_with_rows(
                     }
                 }
                 let bp = cad_kernel::block_base_point(doc, &ins.block_name);
-                let top_clips: Vec<(Vec<[f64; 2]>, bool)> = xclip_index
-                    .world_polygon_for_insert(ins, (bp.x, bp.y), [1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
-                    .into_iter()
-                    .collect();
+                let local_clip = xclip_index.get(ins);
                 let (cells, _) = cad_kernel::expand_insert_cells_se3(
                     ins,
                     bp,
@@ -1407,6 +1403,9 @@ fn inspect_with_rows(
                 );
                 for cell in cells.into_iter().take(2500) {
                     let mat = cell.mat2d();
+                    let top_clips = local_clip.map(|clip| crate::scene_ir::ActiveClip::new(
+                        clip.placed(|x, y| cell.mat4.apply_xy(x, y)), clip.inverted,
+                    ));
                     collect_block_annotations(
                         doc,
                         &decode_ctx,
@@ -1421,7 +1420,7 @@ fn inspect_with_rows(
                         mat,
                         &ly,
                         aci,
-                        &top_clips,
+                        top_clips.as_slice(),
                         do_rot,
                         cos_a,
                         sin_a,
@@ -2173,6 +2172,7 @@ fn inspect_with_rows(
                     EntityType::Table(tb) => {
                         extract_table_entity(
                             doc,
+                            &decode_ctx,
                             pe,
                             tb,
                             &ply,
@@ -2225,14 +2225,7 @@ fn inspect_with_rows(
                             }
                         }
                         let bp = cad_kernel::block_base_point(doc, &ins.block_name);
-                        let ps_clips: Vec<(Vec<[f64; 2]>, bool)> = xclip_index
-                            .world_polygon_for_insert(
-                                ins,
-                                (bp.x, bp.y),
-                                [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-                            )
-                            .into_iter()
-                            .collect();
+                        let local_clip = xclip_index.get(ins);
                         let (cells, _) = cad_kernel::expand_insert_cells_se3(
                             ins,
                             bp,
@@ -2241,6 +2234,9 @@ fn inspect_with_rows(
                         );
                         for cell in cells.into_iter().take(2500) {
                             let mat = cell.mat2d();
+                            let ps_clips = local_clip.map(|clip| crate::scene_ir::ActiveClip::new(
+                                clip.placed(|x, y| cell.mat4.apply_xy(x, y)), clip.inverted,
+                            ));
                             collect_block_annotations(
                                 doc,
                                 &decode_ctx,
@@ -2255,7 +2251,7 @@ fn inspect_with_rows(
                                 mat,
                                 &ply,
                                 paci,
-                                &ps_clips,
+                                ps_clips.as_slice(),
                                 false,
                                 1.0,
                                 0.0,
@@ -2470,11 +2466,14 @@ fn inspect_with_rows(
     let shx_reg = &decode_ctx.shx_registry;
     let mut missing_shx_seen: HashSet<String> = HashSet::new();
     let mut missing_shx_fonts: Vec<String> = Vec::new();
-    for ts in doc.text_styles.iter() {
-        let ts_key = ts.name.to_ascii_lowercase();
-        if !referenced_styles.is_empty() && !referenced_styles.contains(&ts_key) {
-            continue;
-        }
+    // With no direct text, dimensions, inserts and viewports can still reference styles.
+    let check_all_styles = referenced_styles.is_empty() && entity_types.keys().any(|kind| {
+        !matches!(kind.as_str(), "LINE" | "ARC" | "CIRCLE" | "ELLIPSE" | "SPLINE"
+            | "POINT" | "LWPOLYLINE" | "POLYLINE" | "SOLID" | "3DFACE")
+    });
+    for ts in doc.text_styles.iter().filter(|ts| {
+        check_all_styles || referenced_styles.contains(&ts.name.to_ascii_lowercase())
+    }) {
         for (fname, is_big) in [(&ts.font_file, false), (&ts.big_font_file, true)] {
             let trimmed = fname.trim();
             if trimmed.is_empty() {
@@ -3294,6 +3293,13 @@ pub(crate) fn is_stitchable_text_etype(etype: &str) -> bool {
 }
 
 pub(crate) fn collect_stitched_numeric_tokens(texts: &[TextItem]) -> (Vec<bool>, Vec<TextItem>) {
+    collect_stitched_with(texts, |item, _| item)
+}
+
+pub(crate) fn collect_stitched_with<T>(
+    texts: &[TextItem],
+    mut emit: impl FnMut(TextItem, &[usize]) -> T,
+) -> (Vec<bool>, Vec<T>) {
     let mut single_indices: Vec<usize> = texts
         .iter()
         .enumerate()
@@ -3305,7 +3311,7 @@ pub(crate) fn collect_stitched_numeric_tokens(texts: &[TextItem]) -> (Vec<bool>,
         })
         .collect();
     let mut consumed = vec![false; texts.len()];
-    let mut added: Vec<TextItem> = Vec::new();
+    let mut added = Vec::new();
     if single_indices.len() < 3 {
         return (consumed, added);
     }
@@ -3498,7 +3504,7 @@ pub(crate) fn collect_stitched_numeric_tokens(texts: &[TextItem]) -> (Vec<bool>,
             ]),
             (a, b) => a.or(b),
         };
-        added.push(TextItem {
+        added.push(emit(TextItem {
             x: first.x,
             y: first.y,
             cx: 0.5 * (first.cx + last.cx),
@@ -3510,7 +3516,7 @@ pub(crate) fn collect_stitched_numeric_tokens(texts: &[TextItem]) -> (Vec<bool>,
             height: r2(first.height),
             handle: first.handle.clone(),
             visual_bbox: stitched_vb,
-        });
+        }, &front));
     }
     (consumed, added)
 }

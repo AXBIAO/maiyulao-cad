@@ -61,6 +61,28 @@ def _make_unitless_room_dxf(path: Path) -> None:
     doc.saveas(path)
 
 
+@pytest.mark.parametrize("axes", [False, True])
+def test_query_text_page_preserves_alias_and_context(tmp_path: Path, axes: bool) -> None:
+    path = tmp_path / "query.dxf"
+    _make_unitless_room_dxf(path)
+    args = ["query", str(path), "--json", "--layout", "Model", "--text", "ROOM",
+            "--context", '{"base_unit":"mm"}', "--limit", "1"]
+    if axes:
+        args.append("--with-axes")
+    first = _run_cli(*args)
+    assert first["context_applied"]["context"]["base_unit"] == "mm"
+    assert first["query"] == "ROOM"
+    assert first["hit_count"] == first["returned_hits"] == first["returned"] == 1
+    assert first["hits"][0]["handle"] == first["entities"][0]["handle"]
+    assert first["hits"][0]["text"] == "ROOM 101"
+    if not axes:
+        assert first["hits"] == first["entities"]
+    empty = _run_cli(*args, "--offset", "1")
+    assert empty["hit_count"] == 1 and empty["returned_hits"] == 0
+    assert empty["hits"] == empty["entities"] == []
+    assert empty["snapshot_version"] == first["snapshot_version"]
+
+
 def test_1_unitless_measure_elicitation_save_context_and_autodiscovery(tmp_path: Path) -> None:
     dxf = tmp_path / "unitless_room.dxf"
     _make_unitless_room_dxf(dxf)

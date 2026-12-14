@@ -93,17 +93,9 @@ impl SvgViewport {
     }
 
     fn clip_rect_for(&self, clips: &[ClipRegion], clip_id: Option<u32>) -> Option<(f64, f64, f64, f64)> {
-        let mut cur = clip_id;
         let mut acc: Option<(f64, f64, f64, f64)> = None;
-        let mut guard = 0usize;
-        while let Some(id) = cur {
-            if guard >= 16 {
-                break;
-            }
-            guard += 1;
-            let Some(reg) = clips.get(id as usize) else {
-                break;
-            };
+        for id in crate::rich_ir::clip_chain(clips, clip_id) {
+            let reg = &clips[id as usize];
             if !reg.inverted && reg.polygon_world.len() >= 3 {
                 let (mut x0, mut y0, mut x1, mut y1) =
                     (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
@@ -126,7 +118,6 @@ impl SvgViewport {
                     });
                 }
             }
-            cur = reg.parent_clip;
         }
         acc
     }
@@ -1015,35 +1006,20 @@ impl<'a> SvgEmitter<'a> {
             .map(|p| self.vp.to_px_f64(p[0], p[1]))
             .filter(|&(x, y)| x.is_finite() && y.is_finite())
             .collect();
-        let (runs, keep_closed) = crate::render::clip_polyline_f64(&raw_pts, closed, clip_rect);
-        if runs.is_empty() {
-            return;
-        }
         let wf = self.vp.width as f64;
         let hf = self.vp.height as f64;
-        let hex = fmt_hex(rgb);
-        let sw = (self.base_stroke_w * lw_mul).max(0.45);
-        let dash_attr = Self::fmt_dash_attr(dash);
-        let op_attr = if alpha_u8 < 255 {
-            format!(" stroke-opacity=\"{:.2}\"", (alpha_u8 as f32) / 255.0)
-        } else {
-            String::new()
-        };
-        let clip_attr = self.clip_attr(clip_id, None);
-        let style_attrs = format!(
-            " stroke=\"{hex}\" stroke-width=\"{}\"{dash_attr}{op_attr}{clip_attr}",
-            fmt_coord(sw as f64)
-        );
         let mut any_emitted = false;
         let mut run_d = String::new();
-        for run in runs {
-            let mut px_pts: Vec<(f64, f64)> = Vec::with_capacity(run.len());
+        let mut px_pts: Vec<(f64, f64)> = Vec::new();
+        crate::render::for_each_clipped_run(&raw_pts, closed, clip_rect, |run, keep_closed| {
+            px_pts.clear();
+            px_pts.reserve(run.len());
             let mut min_x = f64::INFINITY;
             let mut min_y = f64::INFINITY;
             let mut max_x = f64::NEG_INFINITY;
             let mut max_y = f64::NEG_INFINITY;
             let dedup_dist = if self.mega_guard { 0.25 } else { 0.05 };
-            for (px, py) in run {
+            for &(px, py) in run {
                 min_x = min_x.min(px);
                 min_y = min_y.min(py);
                 max_x = max_x.max(px);
@@ -1056,22 +1032,35 @@ impl<'a> SvgEmitter<'a> {
                 px_pts.push((px, py));
             }
             if px_pts.len() < 2 {
-                continue;
+                return;
             }
             if (self.mega_guard || self.subpixel_cull)
                 && (max_x - min_x) < 0.25
                 && (max_y - min_y) < 0.25
             {
-                continue;
+                return;
             }
             if max_x < -32.0 || min_x > wf + 32.0 || max_y < -32.0 || min_y > hf + 32.0 {
-                continue;
+                return;
             }
             if push_compact_svg_subpath(&mut run_d, &px_pts, keep_closed) {
                 any_emitted = true;
             }
-        }
+        });
         if any_emitted {
+            let hex = fmt_hex(rgb);
+            let sw = (self.base_stroke_w * lw_mul).max(0.45);
+            let dash_attr = Self::fmt_dash_attr(dash);
+            let op_attr = if alpha_u8 < 255 {
+                format!(" stroke-opacity=\"{:.2}\"", (alpha_u8 as f32) / 255.0)
+            } else {
+                String::new()
+            };
+            let clip_attr = self.clip_attr(clip_id, None);
+            let style_attrs = format!(
+                " stroke=\"{hex}\" stroke-width=\"{}\"{dash_attr}{op_attr}{clip_attr}",
+                fmt_coord(sw as f64)
+            );
             self.push_stroked_subpath(layer, style_attrs, &run_d);
             self.elements_written += 1;
         }
@@ -1204,7 +1193,7 @@ impl<'a> SvgEmitter<'a> {
             }
             let mut kept: Vec<(f64, f64)> = Vec::with_capacity(clipped.len());
             let dedup_dist = if self.mega_guard { 0.25 } else { 0.05 };
-            for (px, py) in clipped {
+            for &(px, py) in clipped.iter() {
                 g_min_x = g_min_x.min(px);
                 g_min_y = g_min_y.min(py);
                 g_max_x = g_max_x.max(px);
@@ -1281,9 +1270,6 @@ impl<'a> SvgEmitter<'a> {
         }
         let wf = self.vp.width as f64;
         let hf = self.vp.height as f64;
-        if bx < -500.0 || bx > wf + 500.0 || by < -250.0 || by > hf + 250.0 {
-            return;
-        }
         let eff_rot_deg = self.vp.screen_text_rot_rad(rot_rad).to_degrees();
         let anchor = if align_x >= 0.75 {
             "end"
@@ -1323,6 +1309,15 @@ impl<'a> SvgEmitter<'a> {
         let clip_attr = self.clip_attr(clip_id, None);
         let advance = crate::rich_ir::text_layout::line_advance_em(self.font, &expanded_text)
             * px_h * f64::from(crate::rich_ir::text_layout::horizontal_scale(width_factor));
+        let Some(page) = tiny_skia::Rect::from_xywh(0., 0., wf as f32, hf as f32) else {
+            return;
+        };
+        if crate::rich_ir::text_layout::run_bounds(
+            (bx as f32, by as f32), advance as f32, px_h as f32, (align_x, align_y),
+            if eff_rot_deg.abs() > 0.5 { eff_rot_deg as f32 } else { 0. }, 2. * px_h as f32,
+        ).and_then(|r| r.intersect(&page)).is_none() {
+            return;
+        }
         let length = if advance > 0.0 && advance.is_finite() {
             format!(" textLength=\"{}\" lengthAdjust=\"spacingAndGlyphs\"", fmt_coord(advance))
         } else {

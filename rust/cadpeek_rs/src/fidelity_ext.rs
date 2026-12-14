@@ -316,13 +316,13 @@ fn resolve_external_path_inner(
     parent_path: &Path,
     policy: &XrefSandboxPolicy,
     ext_ok: fn(&Path) -> bool,
-) -> Option<PathBuf> {
+) -> Result<PathBuf, &'static str> {
     if matches!(policy, XrefSandboxPolicy::Disabled) {
-        return None;
+        return Err("disabled");
     }
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
-        return None;
+        return Err("empty_decoded_path");
     }
     let normalized = trimmed.replace('\\', "/");
 
@@ -330,7 +330,7 @@ fn resolve_external_path_inner(
     if matches!(policy, XrefSandboxPolicy::AllowLocal) {
         let direct = Path::new(&normalized);
         if let Some(valid) = validate_candidate_with_ext(direct, policy, ext_ok) {
-            return Some(valid);
+            return Ok(valid);
         }
     }
 
@@ -339,7 +339,7 @@ fn resolve_external_path_inner(
     // Block explicit `..` parent traversal escaping the sandbox root (`V6-15`) without leaking target existence.
     if let XrefSandboxPolicy::StrictDir(ref root) = policy {
         if is_path_traversal_outside_root(&normalized, &parent_dir, root) {
-            return None;
+            return Err("sandbox_traversal");
         }
     }
 
@@ -347,22 +347,27 @@ fn resolve_external_path_inner(
     if !normalized.starts_with('/') && !is_windows_absolute(&normalized) {
         let rel = parent_dir.join(&normalized);
         if let Some(valid) = validate_candidate_with_ext(&rel, policy, ext_ok) {
-            return Some(valid);
+            return Ok(valid);
         }
     }
 
+    let missed = if matches!(policy, XrefSandboxPolicy::StrictDir(_)) && normalized.starts_with('/') {
+        "sandbox_absolute"
+    } else {
+        "unresolved"
+    };
     // Extract basename robustly even for Windows drive/UNC paths on POSIX.
     let basename = normalized
         .rsplit('/')
-        .find(|seg| !seg.is_empty())?;
+        .find(|seg| !seg.is_empty()).ok_or(missed)?;
     if basename == "." || basename == ".." {
-        return None;
+        return Err(missed);
     }
 
     // (3) Basename in parent directory (with case-insensitive fallback).
     if let Some(found) = find_file_in_dir(&parent_dir, basename) {
         if let Some(valid) = validate_candidate_with_ext(&found, policy, ext_ok) {
-            return Some(valid);
+            return Ok(valid);
         }
     }
 
@@ -372,7 +377,7 @@ fn resolve_external_path_inner(
         let sub_dir = parent_dir.join(sub);
         if let Some(found) = find_file_in_dir(&sub_dir, basename) {
             if let Some(valid) = validate_candidate_with_ext(&found, policy, ext_ok) {
-                return Some(valid);
+                return Ok(valid);
             }
         }
     }
@@ -386,13 +391,13 @@ fn resolve_external_path_inner(
         for path in subdirs.into_iter().take(64) {
             if let Some(found) = find_file_in_dir(&path, basename) {
                 if let Some(valid) = validate_candidate_with_ext(&found, policy, ext_ok) {
-                    return Some(valid);
+                    return Ok(valid);
                 }
             }
         }
     }
 
-    None
+    Err(missed)
 }
 
 /// Resolve an XREF path stored in a DWG/DXF `BlockRecord` against `parent_path`
@@ -402,7 +407,7 @@ pub fn resolve_xref_path_with_policy(
     parent_path: &Path,
     policy: &XrefSandboxPolicy,
 ) -> Option<PathBuf> {
-    resolve_external_path_inner(raw_path, parent_path, policy, is_allowed_xref_extension)
+    resolve_external_path_inner(raw_path, parent_path, policy, is_allowed_xref_extension).ok()
 }
 
 /// Resolve an XREF path stored in a DWG/DXF `BlockRecord` against `parent_path`,
@@ -416,30 +421,25 @@ pub fn resolve_xref_path(raw_path: &str, parent_path: &Path) -> Option<PathBuf> 
 /// and restricting allowed extensions to raster image formats (rejecting system files like `/etc/passwd`).
 pub fn resolve_external_image_path(raw_path: &str, parent_path: &Path) -> Option<PathBuf> {
     let policy = current_xref_sandbox_policy(parent_path);
-    resolve_external_path_inner(raw_path, parent_path, &policy, is_allowed_image_extension)
+    resolve_external_path_inner(raw_path, parent_path, &policy, is_allowed_image_extension).ok()
 }
 
 /// Report resolved vs missing vs sandbox-blocked XREFs for all external-reference block records in `doc`.
 pub fn collect_xref_status_rs(doc: &CadDocument, parent_path: &Path) -> Vec<XrefStatusItem> {
     let policy = current_xref_sandbox_policy(parent_path);
-    let parent_dir = parent_search_dir(parent_path);
     let mut items = Vec::new();
     for br in doc.block_records.iter() {
         let is_xref = br.flags.is_xref || br.flags.is_xref_overlay || !br.xref_path.trim().is_empty();
         if !is_xref {
             continue;
         }
-        let resolved = resolve_xref_path_with_policy(&br.xref_path, parent_path, &policy);
-        let normalized = br.xref_path.trim().replace('\\', "/");
-        let blocked_by_sandbox = resolved.is_none()
-            && match &policy {
-                XrefSandboxPolicy::StrictDir(root) => {
-                    is_path_traversal_outside_root(&normalized, &parent_dir, root)
-                        || (normalized.starts_with('/') && !normalized.is_empty())
-                }
-                XrefSandboxPolicy::Disabled => !normalized.is_empty(),
-                XrefSandboxPolicy::AllowLocal => false,
-            };
+        let lookup = resolve_external_path_inner(&br.xref_path, parent_path, &policy, is_allowed_xref_extension);
+        let blocked_by_sandbox = match lookup {
+            Err("disabled") => !br.xref_path.trim().is_empty(),
+            Err("sandbox_traversal" | "sandbox_absolute") => true,
+            _ => false,
+        };
+        let resolved = lookup.ok();
         crate::cad_trace!(
             "xref.sandbox",
             "block" => &br.name,
@@ -470,7 +470,7 @@ pub fn resolve_xrefs_rs(
     max_depth: usize,
 ) -> Vec<ResolvedXref> {
     let policy = current_xref_sandbox_policy(parent_path);
-    resolve_xrefs_tracked(doc, parent_path, max_depth, &policy, None)
+    resolve_xrefs_tracked(doc, parent_path, max_depth, &policy, None, None)
 }
 
 /// Keep resolution decisions (including missing files) separate from file contents.
@@ -565,14 +565,37 @@ impl XrefDependencies {
     }
 }
 
+// Only retained during the layout walk. A shared file can be reached through
+// different ancestors, so a canonical file name alone cannot identify a cycle.
+#[derive(Default)]
+pub(crate) struct XrefFailures {
+    skipped: Option<&'static str>,
+    local: HashMap<String, &'static str>,
+    children: HashMap<String, Self>,
+}
+
+impl XrefFailures {
+    pub(crate) fn reason(&self, name: &str) -> Option<&'static str> {
+        self.skipped.or_else(|| self.local.get(name).copied())
+    }
+
+    pub(crate) fn child(&self, name: &str) -> Option<&Self> {
+        self.children.get(name)
+    }
+}
+
 pub(crate) fn resolve_xrefs_tracked(
     doc: &CadDocument,
     parent_path: &Path,
     max_depth: usize,
     policy: &XrefSandboxPolicy,
     dependencies: Option<&mut XrefDependencies>,
+    failures: Option<&mut XrefFailures>,
 ) -> Vec<ResolvedXref> {
     if max_depth == 0 || matches!(policy, XrefSandboxPolicy::Disabled) {
+        if let Some(f) = failures {
+            f.skipped = Some(if max_depth == 0 { "depth_limit" } else { "disabled" });
+        }
         return Vec::new();
     }
     let mut active_stack = HashSet::new();
@@ -589,6 +612,7 @@ pub(crate) fn resolve_xrefs_tracked(
         &mut active_stack,
         &mut cache,
         dependencies,
+        failures,
     )
 }
 
@@ -602,8 +626,12 @@ fn resolve_xrefs_inner(
     active_stack: &mut HashSet<PathBuf>,
     cache: &mut HashMap<PathBuf, CachedXrefDoc>,
     mut dependencies: Option<&mut XrefDependencies>,
+    mut failures: Option<&mut XrefFailures>,
 ) -> Vec<ResolvedXref> {
     if depth >= max_depth {
+        if let Some(f) = failures {
+            f.skipped = Some("depth_limit");
+        }
         return Vec::new();
     }
 
@@ -612,30 +640,44 @@ fn resolve_xrefs_inner(
         if crate::mcp_stdio::request_cancelled() {
             break;
         }
+        let mut record = |reason| {
+            if let Some(f) = failures.as_deref_mut() {
+                f.local.insert(br.name.to_ascii_lowercase(), reason);
+            }
+        };
         if br.xref_path.trim().is_empty() {
+            if br.flags.is_xref || br.flags.is_xref_overlay {
+                record("empty_decoded_path");
+            }
             continue;
         }
         // AutoCAD protocol: Overlay XREFs are never loaded transitively at depth > 0.
         if depth > 0 && br.flags.is_xref_overlay {
+            record("nested_overlay");
             continue;
         }
-        let target = resolve_xref_path_with_policy(&br.xref_path, parent_path, policy)
-            .map(|p| canonicalize_best_effort(&p));
+        let lookup = resolve_external_path_inner(&br.xref_path, parent_path, policy, is_allowed_xref_extension);
+        let target = lookup.map(|p| canonicalize_best_effort(&p));
         if let Some(deps) = dependencies.as_deref_mut() {
-            deps.paths.push((parent_path.to_owned(), br.xref_path.clone(), target.clone()));
+            deps.paths.push((parent_path.to_owned(), br.xref_path.clone(), target.as_ref().ok().cloned()));
         }
-        let Some(canon) = target else {
-            crate::cad_trace!(
-                "xref.sandbox",
-                "block" => &br.name,
-                "raw_path" => &br.xref_path,
-                "found" => false,
-                "depth" => depth,
-                "is_overlay" => br.flags.is_xref_overlay
-            );
-            continue;
+        let canon = match target {
+            Ok(canon) => canon,
+            Err(reason) => {
+                record(reason);
+                crate::cad_trace!(
+                    "xref.sandbox",
+                    "block" => &br.name,
+                    "raw_path" => &br.xref_path,
+                    "found" => false,
+                    "depth" => depth,
+                    "is_overlay" => br.flags.is_xref_overlay
+                );
+                continue;
+            }
         };
         if active_stack.contains(&canon) {
+            record("cycle");
             continue;
         }
 
@@ -649,6 +691,7 @@ fn resolve_xrefs_inner(
                 }
             }
             let Ok((child_doc, _probe)) = load_cad_doc(&canon) else {
+                record("load_failed");
                 if let Some(deps) = dependencies.as_deref_mut() {
                     deps.incomplete = true;
                 }
@@ -666,6 +709,7 @@ fn resolve_xrefs_inner(
         };
 
         active_stack.insert(canon.clone());
+        let mut child_failures = failures.as_ref().map(|_| XrefFailures::default());
         let children = resolve_xrefs_inner(
             &cached.doc,
             &canon,
@@ -675,8 +719,14 @@ fn resolve_xrefs_inner(
             active_stack,
             cache,
             dependencies.as_deref_mut(),
+            child_failures.as_mut(),
         );
         active_stack.remove(&canon);
+        if let (Some(parent), Some(child)) = (failures.as_deref_mut(), child_failures) {
+            if child.skipped.is_some() || !child.local.is_empty() || !child.children.is_empty() {
+                parent.children.insert(br.name.to_ascii_lowercase(), child);
+            }
+        }
 
         resolved_list.push(ResolvedXref {
             block_name: br.name.clone(),
@@ -908,6 +958,19 @@ pub struct ProxyFallback {
     pub placeholder_label: Option<String>,
 }
 
+/// Borrow a complete byte-aligned record. Keep acadrust's ordering and
+/// bit handling for split, padded, sparse or unaligned data.
+pub(crate) fn proxy_bytes(payload: &acadrust::objects::ProxyPayload) -> std::borrow::Cow<'_, [u8]> {
+    if let [record] = payload.records.as_slice() {
+        if record.bit_offset == 0 && record.bit_count == payload.bit_count
+            && record.data.len().checked_mul(8) == Some(payload.bit_count as usize)
+        {
+            return std::borrow::Cow::Borrowed(&record.data);
+        }
+    }
+    std::borrow::Cow::Owned(payload.data())
+}
+
 /// Extract 2D geometry and text from `EntityType::Extended` (including `ACAD_PROXY_ENTITY`
 /// AcGi proxy graphics streams and structured extended variants) and `EntityType::Unknown`.
 ///
@@ -953,7 +1016,7 @@ pub fn extract_proxy_fallback_with_ctx(
     // 1. Decode AcGi binary proxy graphics directly via `acadrust::entities::proxy_graphics::CheckedProxyGraphics`.
     if let EntityType::Extended(ext) = e {
         if let ExtendedEntityData::Proxy(proxy) = &ext.data {
-            let proxy_bytes = proxy.graphics.data();
+            let proxy_bytes = proxy_bytes(&proxy.graphics);
             if !proxy_bytes.is_empty() {
                 parse_acgi_proxy_stream_with_ctx(&proxy_bytes, ctx, &mut polylines, &mut texts, &mut bounds);
             }
@@ -1146,7 +1209,7 @@ fn extract_from_dxf_codes(
     bounds: &mut Option<((f64, f64), (f64, f64))>,
 ) {
     // Check for inline hex proxy graphics (group 310) if not already decoded into ProxyPayload.
-    let mut hex_bytes = Vec::new();
+    let mut hex_bytes = Some(Vec::new());
     let mut primary_pts: Vec<(f64, f64)> = Vec::new();
     let mut secondary_pts: Vec<(f64, f64)> = Vec::new();
     let mut cur_x10: Option<f64> = None;
@@ -1157,14 +1220,15 @@ fn extract_from_dxf_codes(
     for (code, val) in codes {
         match *code {
             310 => {
-                let s = val.trim();
-                let bytes = s.as_bytes();
-                let mut i = 0;
-                while i + 1 < bytes.len() {
-                    if let Ok(b) = u8::from_str_radix(&s[i..i + 2], 16) {
-                        hex_bytes.push(b);
+                if let Some(bytes) = hex_bytes.as_mut() {
+                    let chunk = val.trim().as_bytes();
+                    let offset = bytes.len();
+                    bytes.resize(offset + chunk.len() / 2, 0);
+                    // A damaged chunk invalidates offsets throughout the binary stream.
+                    if hex::decode_to_slice(chunk, &mut bytes[offset..]).is_err() {
+                        crate::cad_trace!("proxy.invalid_graphics", "reason"=>"invalid_hex_chunk");
+                        hex_bytes = None;
                     }
-                    i += 2;
                 }
             }
             10 => cur_x10 = val.trim().parse::<f64>().ok().filter(|v| v.is_finite()),
@@ -1202,23 +1266,22 @@ fn extract_from_dxf_codes(
         }
     }
 
-    if !hex_bytes.is_empty() {
+    if let Some(hex_bytes) = hex_bytes.filter(|b| !b.is_empty()) {
         parse_acgi_proxy_stream_with_ctx(&hex_bytes, ctx, polylines, texts, bounds);
         if !polylines.is_empty() || !texts.is_empty() {
             return;
         }
     }
 
-    if primary_pts.len() >= 2 {
-        polylines.push(primary_pts.clone());
-    } else if primary_pts.len() == 1 && !secondary_pts.is_empty() {
-        polylines.push(vec![primary_pts[0], secondary_pts[0]]);
-    }
-
     if let Some(txt) = pending_text {
         if let Some(&(x, y)) = primary_pts.first().or_else(|| secondary_pts.first()) {
             texts.push((x, y, text_height, txt));
         }
+    }
+    if primary_pts.len() >= 2 {
+        polylines.push(primary_pts);
+    } else if primary_pts.len() == 1 && !secondary_pts.is_empty() {
+        polylines.push(vec![primary_pts[0], secondary_pts[0]]);
     }
 }
 
@@ -1861,6 +1924,56 @@ mod tests {
     }
 
     #[test]
+    fn proxy_stream_borrows_only_complete_records() {
+        use std::borrow::Cow;
+        let bytes = [0x9a, 0xbc, 0xde, 0xf0];
+        let mut payload = ProxyPayload::from_bytes(&bytes);
+        assert!(matches!(proxy_bytes(&payload), Cow::Borrowed(_)));
+        assert_eq!(proxy_bytes(&payload).as_ref(), payload.data());
+        let partial = ProxyPayload::from_bits(&bytes, 27);
+        assert!(matches!(proxy_bytes(&partial), Cow::Owned(_)));
+        assert_eq!(proxy_bytes(&partial).as_ref(), partial.data());
+        let mut tail = payload.records[0].clone();
+        tail.sequence += 1;
+        tail.bit_offset = 16;
+        tail.bit_count = 16;
+        tail.data = bytes[2..].to_vec();
+        payload.records[0].bit_count = 16;
+        payload.records[0].data.truncate(2);
+        payload.records.insert(0, tail);
+        assert!(matches!(proxy_bytes(&payload), Cow::Owned(_)));
+        assert_eq!(proxy_bytes(&payload).as_ref(), bytes);
+    }
+
+    #[test]
+    fn proxy_hex_chunks_are_atomic_and_preserve_coordinate_fallback() {
+        let mut polygon = 3u32.to_le_bytes().to_vec();
+        for (x, y) in [(0., 0.), (10., 0.), (5., 10.)] {
+            push_vec3(&mut polygon, x, y, 0.);
+        }
+        let stream = build_acgi_stream(&[(7, polygon)]);
+        let encoded: String = stream.iter().map(|b| format!("{b:02x}")).collect();
+        let (first, last) = encoded.split_at(28);
+        for bad in ["", "f", "gg", "\u{4e00}0", "0\u{00e9}a"] {
+            let codes = [
+                (310, first.to_uppercase()), (310, bad.to_owned()), (310, last.to_owned()),
+                (10, "21".into()), (20, "34".into()), (10, "23".into()), (20, "35".into()),
+                (1, "anchor".into()),
+            ];
+            let (mut lines, mut texts, mut bounds) = (vec![], vec![], None);
+            extract_from_dxf_codes(&codes, &DocDecodeCtx::default_western(),
+                &mut lines, &mut texts, &mut bounds);
+            if bad.is_empty() {
+                assert_eq!(&lines[0][..3], &[(0., 0.), (10., 0.), (5., 10.)]);
+                assert!(texts.is_empty());
+            } else {
+                assert_eq!(lines, [vec![(21., 34.), (23., 35.)]]);
+                assert_eq!(texts, [(21., 34., 2.5, "anchor".into())]);
+            }
+        }
+    }
+
+    #[test]
     fn test_acgi_proxy_stream_decoding_and_placeholder() {
         // Record 1: Extents (0,0)-(100,50)
         let mut ext_payload = Vec::new();
@@ -1942,6 +2055,17 @@ mod tests {
         assert_eq!(fb.polylines[2].len(), 4); // closed shell triangle
         assert_eq!(fb.texts, vec![(12.0, 34.0, 3.5, "TARCH_DOOR".to_string())]);
         assert_eq!(fb.bounds, Some(((0.0, 0.0), (100.0, 50.0))));
+
+        let mut doc = acadrust::CadDocument::new();
+        doc.add_entity(proxy_ent).unwrap();
+        let scene = crate::scene_ir::build_normalized_scene_with_opts(
+            &doc, None, "Model", false, &[],
+        ).unwrap();
+        let parts: Vec<_> = scene.entities.iter()
+            .filter(|e| e.etype == "ACAD_PROXY_ENTITY")
+            .map(|e| e.sub_id.as_deref())
+            .collect();
+        assert_eq!(parts, [Some("p00000000"), Some("p00000001"), Some("p00000002")]);
 
         // Stream with only Extents -> honest placeholder [PROXY: TDbWall]
         let extents_only = build_acgi_stream(&[(1, ext_payload)]);

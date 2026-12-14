@@ -316,8 +316,14 @@ impl Mat4 {
     pub fn project_circle(
         &self, center: Vector3, radius: f64, normal: Vector3, start: f64, end: f64,
     ) -> Option<ProjectedArc> {
+        self.place_circle(center, radius, normal, start, end)?.xy()
+    }
+
+    pub fn place_circle(
+        &self, center: Vector3, radius: f64, normal: Vector3, start: f64, end: f64,
+    ) -> Option<PlacedConic> {
         let m = self.mul(&Self::from_ocs_arbitrary_axis(normal));
-        m.project_axes(center, Vector3::new(radius.abs(), 0.0, 0.0),
+        m.place_axes(center, Vector3::new(radius.abs(), 0.0, 0.0),
             Vector3::new(0.0, radius.abs(), 0.0), start, end)
     }
 
@@ -325,33 +331,54 @@ impl Mat4 {
         &self, center: Vector3, major: Vector3, ratio: f64, normal: Vector3,
         start: f64, end: f64,
     ) -> Option<(f64, f64, f64, f64)> {
-        self.project_ellipse_axes(center, major, ratio, normal, start, end)?.bbox()
+        self.place_ellipse_axes(center, major, ratio, normal, start, end)?.xy()?.bbox()
     }
 
     pub fn project_ellipse(&self, el: &acadrust::entities::Ellipse) -> Option<ProjectedArc> {
-        self.project_ellipse_axes(el.center, el.major_axis, el.minor_axis_ratio,
-            el.normal, el.start_parameter, el.end_parameter)
+        self.place_ellipse_axes(el.center, el.major_axis, el.minor_axis_ratio,
+            el.normal, el.start_parameter, el.end_parameter)?.xy()
     }
 
     /// DXF ellipse center and major axis are already in WCS.
-    fn project_ellipse_axes(
+    pub fn place_ellipse_axes(
         &self, center: Vector3, major: Vector3, ratio: f64, normal: Vector3,
         start: f64, end: f64,
-    ) -> Option<ProjectedArc> {
+    ) -> Option<PlacedConic> {
         let minor = normal.normalize().cross(&major) * ratio.abs();
         if major.length() == 0.0 || minor.length() == 0.0 {
             return None;
         }
-        self.project_axes(center, major, minor, start, end)
+        self.place_axes(center, major, minor, start, end)
     }
 
-    fn project_axes(&self, center: Vector3, major: Vector3, minor: Vector3, start: f64, end: f64)
-        -> Option<ProjectedArc>
+    fn place_axes(&self, center: Vector3, major: Vector3, minor: Vector3, start: f64, end: f64)
+        -> Option<PlacedConic>
     {
         let c = self.transform_point(center);
         let u = self.transform_vector(major);
         let v = self.transform_vector(minor);
         let sweep = positive_sweep(start, end)?;
+        Some(PlacedConic { center: c, u, v, start, sweep })
+    }
+}
+
+/// Both projections share the very same placed axes, including edge-on arcs.
+#[derive(Clone, Copy, Debug)]
+pub struct PlacedConic {
+    pub center: Vector3,
+    pub u: Vector3,
+    pub v: Vector3,
+    pub start: f64,
+    pub sweep: f64,
+}
+
+impl PlacedConic {
+    pub fn point(&self, t: f64) -> Vector3 {
+        self.center + self.u * t.cos() + self.v * t.sin()
+    }
+
+    pub fn xy(self) -> Option<ProjectedArc> {
+        let Self { center: c, u, v, start, sweep } = self;
         [c.x, c.y, u.x, u.y, v.x, v.y].iter().all(|n| n.is_finite()).then_some(ProjectedArc {
             center: (c.x, c.y), u: (u.x, u.y), v: (v.x, v.y), start, sweep,
         })
@@ -359,7 +386,7 @@ impl Mat4 {
 }
 
 /// Projected parametric ellipse, including non-orthogonal axes after a shear.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ProjectedArc {
     pub center: (f64, f64),
     pub u: (f64, f64),

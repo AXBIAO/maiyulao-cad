@@ -530,7 +530,8 @@ pub(crate) fn generate_hatch_pattern_segments(
     wcs_bbox: (f64, f64, f64, f64),
     px_per_unit: f64,
     max_segs: usize,
-) -> Option<Vec<((f64, f64), (f64, f64))>> {
+    world: &crate::transform::Mat4,
+) -> Option<Vec<([f64; 2], [f64; 2])>> {
     let (xmin, ymin, xmax, ymax) = wcs_bbox;
     if !xmin.is_finite() || !ymin.is_finite() || !xmax.is_finite() || !ymax.is_finite() {
         return None;
@@ -633,30 +634,25 @@ pub(crate) fn generate_hatch_pattern_segments(
     .ok()?;
 
     let dot_half = (0.575 / px_per_unit).max(5e-7);
-    let mut segs: Vec<((f64, f64), (f64, f64))> = Vec::with_capacity(parts.len().min(max_segs));
+    let mut segs = Vec::with_capacity(parts.len().min(max_segs));
     for part in parts {
         if segs.len() >= max_segs {
             break;
         }
-        match part {
-            acadrust::EntityType::Line(ln) => {
-                if ln.start.x.is_finite()
-                    && ln.start.y.is_finite()
-                    && ln.end.x.is_finite()
-                    && ln.end.y.is_finite()
-                {
-                    segs.push(((ln.start.x, ln.start.y), (ln.end.x, ln.end.y)));
-                }
-            }
+        let (a, b) = match part {
+            acadrust::EntityType::Line(ln) => (
+                world.apply_xyz_xy(ln.start.x, ln.start.y, ln.start.z),
+                world.apply_xyz_xy(ln.end.x, ln.end.y, ln.end.z),
+            ),
             acadrust::EntityType::Point(pt) => {
-                if pt.location.x.is_finite() && pt.location.y.is_finite() {
-                    segs.push((
-                        (pt.location.x - dot_half, pt.location.y),
-                        (pt.location.x + dot_half, pt.location.y),
-                    ));
-                }
+                let p = pt.location;
+                let (x, y) = world.apply_xyz_xy(p.x, p.y, p.z);
+                ((x - dot_half, y), (x + dot_half, y))
             }
-            _ => {}
+            _ => continue,
+        };
+        if [a.0, a.1, b.0, b.1].iter().all(|v| v.is_finite()) {
+            segs.push((a.into(), b.into()));
         }
     }
 

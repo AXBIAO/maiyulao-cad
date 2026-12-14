@@ -234,9 +234,26 @@
             44637.62
           ]
         }
+      ],
+      "solid_projection": {
+        "before": 16057235.541,
+        "after": 15426429.377,
+        "projection_delta": -630806.164201,
+        "changed_instances": 153,
+        "prior_snapshot": 16057235.541
+      },
+      "solid_projection_history": [
+        {
+          "before": 16167905.656,
+          "after": 16057235.541,
+          "projection_delta": -110670.114778,
+          "changed_instances": 51,
+          "prior_snapshot": 16158261.776
+        }
       ]
     },
     "lineweights.dwg": {
+      "length_evidence": "Visible plottable linework in the independent DXF sums to 162.5. The non-plot Vport boundary contributes 37 only when included.",
       "measure_layout": "Model",
       "layout_selection_reason": "measure_defaults_to_model_space",
       "active_layout_per_tilemode": "Letter Size",
@@ -516,7 +533,14 @@
             7.44
           ]
         }
-      ]
+      ],
+      "solid_projection": {
+        "before": 6847.861,
+        "after": 6782.745,
+        "projection_delta": -65.115438,
+        "changed_instances": 2,
+        "prior_snapshot": 6847.818
+      }
     },
     "sample_AC1015.dwg": {
       "measure_layout": "Model",
@@ -592,7 +616,14 @@
             7.44
           ]
         }
-      ]
+      ],
+      "solid_projection": {
+        "before": 6847.861,
+        "after": 6782.745,
+        "projection_delta": -65.115438,
+        "changed_instances": 2,
+        "prior_snapshot": 6847.818
+      }
     },
     "sample_AC1018.dwg": {
       "measure_layout": "Model",
@@ -668,7 +699,14 @@
             7.44
           ]
         }
-      ]
+      ],
+      "solid_projection": {
+        "before": 6847.861,
+        "after": 6782.745,
+        "projection_delta": -65.115438,
+        "changed_instances": 2,
+        "prior_snapshot": 6847.818
+      }
     },
     "title_block-iso.dwg": {
       "measure_layout": "Model",
@@ -953,7 +991,7 @@
       "has_geodata": false,
       "xref_resolved": 0,
       "total_net_area": 1933731579.51,
-      "total_linear_length": 16158261.776,
+      "total_linear_length": 15426429.377,
       "audit_total_dims": 28,
       "drawing_regime": "scaled_detail",
       "total_gross_area": 2116652686.95
@@ -972,7 +1010,7 @@
       "has_geodata": false,
       "xref_resolved": 0,
       "total_net_area": 20.453,
-      "total_linear_length": 199.5,
+      "total_linear_length": 162.5,
       "audit_total_dims": 0,
       "drawing_regime": "scaled_detail",
       "total_gross_area": 20.453
@@ -1009,11 +1047,11 @@
       "title_block_title": null,
       "has_geodata": false,
       "xref_resolved": 0,
-      "total_net_area": 579.451,
+      "total_net_area": 580.121,
       "total_linear_length": 656.69,
       "audit_total_dims": 17,
       "drawing_regime": "multi_scale_detail",
-      "total_gross_area": 603.68
+      "total_gross_area": 604.34
     },
     {
       "file": "plot_screening_and_fill_patterns.dwg",
@@ -1048,7 +1086,7 @@
       "has_geodata": false,
       "xref_resolved": 0,
       "total_net_area": 468138.651,
-      "total_linear_length": 6847.818,
+      "total_linear_length": 6782.745,
       "audit_total_dims": 11,
       "drawing_regime": "scaled_detail",
       "total_gross_area": 468553.041
@@ -1067,7 +1105,7 @@
       "has_geodata": false,
       "xref_resolved": 0,
       "total_net_area": 468138.651,
-      "total_linear_length": 6847.818,
+      "total_linear_length": 6782.745,
       "audit_total_dims": 11,
       "drawing_regime": "scaled_detail",
       "total_gross_area": 468553.041
@@ -1086,7 +1124,7 @@
       "has_geodata": false,
       "xref_resolved": 0,
       "total_net_area": 468138.651,
-      "total_linear_length": 6847.818,
+      "total_linear_length": 6782.745,
       "audit_total_dims": 11,
       "drawing_regime": "scaled_detail",
       "total_gross_area": 468553.041

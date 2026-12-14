@@ -99,6 +99,16 @@ pub fn active_project_context() -> Option<cad_plugin_api::ProjectContext> {
     ACTIVE_RULE_PACK.with(|slot| slot.borrow().as_ref().map(|p| p.context.clone()))
 }
 
+/// Use confirmed project units first without copying the project's rule maps.
+pub(crate) fn model_unit_mm(insunits: i16) -> Option<f64> {
+    ACTIVE_RULE_PACK.with(|slot| {
+        slot.borrow().as_ref()
+            .and_then(|p| p.context.unit_conversion())
+            .map(|u| u.len_to_m * 1000.)
+            .or_else(|| crate::DrawingScaleContext::insunits_scale_to_mm(insunits))
+    })
+}
+
 /// Evaluate active `[semantic_layers]` rules against an entity's raw layer + visual style.
 pub fn resolve_active_semantic_layer(
     raw_layer: &str,
@@ -375,6 +385,32 @@ pub fn resolve_audit_domain<'a>(explicit_domain: &'a str, pack: &RulePack) -> &'
     explicit_domain
 }
 
+/// CLI and MCP use the same evidence for units and rule-pack context.
+pub fn finalize_measure_json(
+    val: &mut Value,
+    file: &str,
+    unit_from_context: bool,
+    source_file: Option<&Path>,
+    pack: &RulePack,
+) -> Result<(), String> {
+    let cached = crate::load_cad_doc_cached(file)?;
+    let snap = summary_inputs(val);
+    let obj = val.as_object_mut().ok_or("missing measure summary")?;
+    mark_measure_context_verified(obj, unit_from_context);
+    if unit_from_context {
+        if let Some(layouts) = obj.get_mut("layouts_data").and_then(Value::as_array_mut) {
+            for layout in layouts.iter_mut().filter_map(Value::as_object_mut) {
+                mark_measure_context_verified(layout, true);
+            }
+        }
+    }
+    attach_measure_native_enrichments(obj, &cached.doc);
+    attach_elicitation_and_context(
+        obj, VerbKind::Measure, &cached.doc, Some(&snap), None, source_file, pack, None,
+    );
+    Ok(())
+}
+
 /// Copy only signals consumed by build_scene_summary_view, never entity, text or layout arrays.
 pub fn summary_inputs(value: &Value) -> Value {
     let mut signals = Map::new();
@@ -608,12 +644,11 @@ fn compute_open_gap_histogram(
     if segs.len() < 2 {
         return Vec::new();
     }
-    let scale = if unit_to_mm.is_finite() && unit_to_mm > 0.0 {
-        unit_to_mm
-    } else {
-        1.0
-    };
-    let q_eps = (0.04 / scale).max(1e-5);
+    if !unit_to_mm.is_finite() || unit_to_mm <= 0.0 {
+        return Vec::new();
+    }
+    let scale = unit_to_mm;
+    let q_eps = 0.04 / scale;
     let q_key = |p: [f64; 2]| -> (i64, i64) {
         ((p[0] / q_eps).round() as i64, (p[1] / q_eps).round() as i64)
     };
@@ -636,7 +671,7 @@ fn compute_open_gap_histogram(
         let dx = b[0] - a[0];
         let dy = b[1] - a[1];
         let len = dx.hypot(dy);
-        if len <= 1e-6 {
+        if !len.is_finite() || len <= 0. {
             continue;
         }
         let u = [dx / len, dy / len];
@@ -771,6 +806,18 @@ pub fn build_scene_summary_view(
     primary_json: Option<&Value>,
     frames_brief_opt: Option<Vec<FrameSummaryBrief>>,
 ) -> SceneSummaryView {
+    scene_summary(doc, primary_json, frames_brief_opt, None)
+}
+
+fn scene_summary(
+    doc: &CadDocument,
+    primary_json: Option<&Value>,
+    frames_brief_opt: Option<Vec<FrameSummaryBrief>>,
+    questions: Option<VerbKind>,
+) -> SceneSummaryView {
+    // Only measurement and audit need domain scores and gap distributions.
+    // None requests the full plugin view, including stroke recognition.
+    let need_domain = matches!(questions, None | Some(VerbKind::Measure | VerbKind::Audit));
     let sheet_bbox = primary_json
         .and_then(extract_bbox_from_value)
         .or_else(|| compute_doc_quick_bbox(doc));
@@ -778,10 +825,22 @@ pub fn build_scene_summary_view(
     let insunits = doc.header.insertion_units;
     let mut layer_distribution: BTreeMap<String, usize> = BTreeMap::new();
     let mut text_heights: Vec<f64> = Vec::new();
-    let mut zero_style_counts: BTreeMap<(i16, i32, String), usize> = BTreeMap::new();
-    let mut zero_style_segs: BTreeMap<(i16, i32, String), Vec<([f64; 2], [f64; 2])>> =
-        BTreeMap::new();
-    let mut open_segs: Vec<([f64; 2], [f64; 2])> = Vec::new();
+    #[derive(Default)]
+    struct StyleSamples {
+        count: usize,
+        segments: Vec<([f64; 2], [f64; 2])>,
+    }
+    type Styles = BTreeMap<(i16, i32, String), StyleSamples>;
+    struct OpenSamples {
+        count: usize,
+        // The traversal budget also applies when the consumer needs no geometry.
+        segments: Option<Vec<([f64; 2], [f64; 2])>>,
+    }
+    let mut styles = Styles::new();
+    let gap_unit = model_unit_mm(insunits);
+    let mut open = OpenSamples {
+        count: 0, segments: (need_domain && gap_unit.is_some()).then(Vec::new),
+    };
     let mut anonymous_block_frequency: BTreeMap<String, AnonymousBlockStat> = BTreeMap::new();
     let mut text_count = 0usize;
     let mut dim_count = 0usize;
@@ -823,9 +882,8 @@ pub fn build_scene_summary_view(
         visited_blocks: &mut HashSet<String>,
         layer_distribution: &mut BTreeMap<String, usize>,
         text_heights: &mut Vec<f64>,
-        zero_style_counts: &mut BTreeMap<(i16, i32, String), usize>,
-        zero_style_segs: &mut BTreeMap<(i16, i32, String), Vec<([f64; 2], [f64; 2])>>,
-        open_segs: &mut Vec<([f64; 2], [f64; 2])>,
+        styles: &mut Styles,
+        open: &mut OpenSamples,
         anonymous_block_frequency: &mut BTreeMap<String, AnonymousBlockStat>,
         text_count: &mut usize,
         dim_count: &mut usize,
@@ -872,63 +930,63 @@ pub fn build_scene_summary_view(
 
         if depth == 0 {
             *layer_distribution.entry(layer_name.clone()).or_insert(0) += 1;
-            if let Some(ref zk) = zero_key {
-                *zero_style_counts.entry(zk.clone()).or_insert(0) += 1;
-            }
-        } else if !cad_kernel::is_insert(ent) {
-            if let Some(ref zk) = zero_key {
-                *zero_style_counts.entry(zk.clone()).or_insert(0) += 1;
-            }
         }
+        let mut style = zero_key.filter(|_| depth == 0 || !cad_kernel::is_insert(ent))
+            .map(|key| {
+                let samples = styles.entry(key).or_default();
+                samples.count += 1;
+                samples
+            });
 
         let mut push_seg = |a: [f64; 2], b: [f64; 2], is_open: bool| {
             if !(a[0].is_finite() && a[1].is_finite() && b[0].is_finite() && b[1].is_finite()) {
                 return;
             }
-            if (b[0] - a[0]).hypot(b[1] - a[1]) <= 1e-6 {
+            if a == b {
                 return;
             }
-            if is_open && open_segs.len() < MAX_COLLECT_SEGS {
-                open_segs.push((a, b));
+            if is_open && open.count < MAX_COLLECT_SEGS {
+                open.count += 1;
+                if let Some(segments) = &mut open.segments {
+                    segments.push((a, b));
+                }
             }
-            if let Some(ref zk) = zero_key {
-                let vec = zero_style_segs.entry(zk.clone()).or_default();
-                if vec.len() < 4000 {
-                    vec.push((a, b));
+            if let Some(samples) = &mut style {
+                if samples.segments.len() < 4000 {
+                    samples.segments.push((a, b));
                 }
             }
         };
+
+        fn polyline(
+            mut points: impl ExactSizeIterator<Item = [f64; 2]>,
+            closed: bool,
+            mut emit: impl FnMut([f64; 2], [f64; 2], bool),
+        ) {
+            let close_edge = closed && points.len() >= 3;
+            let Some(first) = points.next() else { return };
+            let mut prev = first;
+            for point in points {
+                emit(prev, point, !closed);
+                prev = point;
+            }
+            if close_edge {
+                emit(prev, first, false);
+            }
+        }
 
         match ent {
             EntityType::Line(l) => {
                 push_seg(xform(l.start.x, l.start.y), xform(l.end.x, l.end.y), true);
             }
-            EntityType::LwPolyline(pl) => {
-                let pts: Vec<[f64; 2]> = pl
-                    .vertices
-                    .iter()
-                    .map(|v| xform(v.location.x, v.location.y))
-                    .collect();
-                for w in pts.windows(2) {
-                    push_seg(w[0], w[1], !pl.is_closed);
-                }
-                if pl.is_closed && pts.len() >= 3 {
-                    push_seg(*pts.last().unwrap(), pts[0], false);
-                }
-            }
-            EntityType::Polyline2D(pl) => {
-                let pts: Vec<[f64; 2]> = pl
-                    .vertices
-                    .iter()
-                    .map(|v| xform(v.location.x, v.location.y))
-                    .collect();
-                for w in pts.windows(2) {
-                    push_seg(w[0], w[1], !pl.is_closed());
-                }
-                if pl.is_closed() && pts.len() >= 3 {
-                    push_seg(*pts.last().unwrap(), pts[0], false);
-                }
-            }
+            EntityType::LwPolyline(pl) => polyline(
+                pl.vertices.iter().map(|v| xform(v.location.x, v.location.y)),
+                pl.is_closed, push_seg,
+            ),
+            EntityType::Polyline2D(pl) => polyline(
+                pl.vertices.iter().map(|v| xform(v.location.x, v.location.y)),
+                pl.is_closed(), push_seg,
+            ),
             EntityType::Text(t) => {
                 if !t.value.trim().is_empty() {
                     *text_count += 1;
@@ -1000,7 +1058,7 @@ pub fn build_scene_summary_view(
                         entry.count += 1;
                     }
                 }
-                if depth < MAX_REC_DEPTH && open_segs.len() < MAX_COLLECT_SEGS {
+                if depth < MAX_REC_DEPTH && open.count < MAX_COLLECT_SEGS {
                     cad_kernel::walk_insert_entities_rec(
                         doc,
                         ins,
@@ -1011,7 +1069,7 @@ pub fn build_scene_summary_view(
                         64,
                         visited_blocks,
                         &mut |sub, child_mat, eff_parent, next_depth, active_visited| {
-                            if open_segs.len() < MAX_COLLECT_SEGS {
+                            if open.count < MAX_COLLECT_SEGS {
                                 visit_entity_rec(
                                     doc,
                                     sub,
@@ -1021,9 +1079,8 @@ pub fn build_scene_summary_view(
                                     active_visited,
                                     layer_distribution,
                                     text_heights,
-                                    zero_style_counts,
-                                    zero_style_segs,
-                                    open_segs,
+                                    styles,
+                                    open,
                                     anonymous_block_frequency,
                                     text_count,
                                     dim_count,
@@ -1051,9 +1108,8 @@ pub fn build_scene_summary_view(
             &mut visited_blocks,
             &mut layer_distribution,
             &mut text_heights,
-            &mut zero_style_counts,
-            &mut zero_style_segs,
-            &mut open_segs,
+            &mut styles,
+            &mut open,
             &mut anonymous_block_frequency,
             &mut text_count,
             &mut dim_count,
@@ -1076,15 +1132,12 @@ pub fn build_scene_summary_view(
         .unwrap_or(1000.0);
     let eff_med_h = median_text_height.unwrap_or(sheet_diag * 0.005).max(1.0);
 
-    let mut zero_layer_style_histogram: Vec<ZeroLayerStyleCluster> = zero_style_counts
+    let mut zero_layer_style_histogram: Vec<ZeroLayerStyleCluster> = styles
         .into_iter()
-        .map(|((aci_color, lw_100, linetype), entity_count)| {
-            let segs = zero_style_segs
-                .get(&(aci_color, lw_100, linetype.clone()))
-                .map(|v| v.as_slice())
-                .unwrap_or(&[]);
+        .map(|((aci_color, lw_100, linetype), samples)| {
+            let entity_count = samples.count;
             let (parallel_pair_ratio, long_line_ratio) =
-                compute_cluster_segment_ratios(segs, sheet_diag, eff_med_h);
+                compute_cluster_segment_ratios(&samples.segments, sheet_diag, eff_med_h);
             ZeroLayerStyleCluster {
                 aci_color,
                 lineweight_bucket_mm: (lw_100 as f64) / 100.0,
@@ -1169,25 +1222,10 @@ pub fn build_scene_summary_view(
         }
     });
 
-    let unit_to_mm = match insunits {
-        1 => 25.4,
-        2 => 304.8,
-        4 => 1.0,
-        5 => 10.0,
-        6 => 1000.0,
-        _ => match calibrated_unit_hint
-            .as_deref()
-            .map(|s| s.to_ascii_lowercase())
-            .as_deref()
-        {
-            Some("m" | "meter" | "meters") => 1000.0,
-            Some("cm" | "centimeter" | "centimeters") => 10.0,
-            Some("in" | "inch" | "inches") => 25.4,
-            Some("ft" | "foot" | "feet") => 304.8,
-            _ => 1.0,
-        },
-    };
-    let gap_histogram = compute_open_gap_histogram(&open_segs, unit_to_mm);
+    // Inferred unit hints are for the user's calibration question only.
+    let gap_histogram = open.segments.as_deref().zip(gap_unit)
+        .map(|(segments, scale)| compute_open_gap_histogram(segments, scale))
+        .unwrap_or_default();
 
     let frames_brief: Vec<FrameSummaryBrief> = if let Some(fb) = frames_brief_opt {
         fb
@@ -1232,17 +1270,6 @@ pub fn build_scene_summary_view(
     };
 
     let detected_frame_count = frames_brief.len();
-
-    let stroke_cluster_count = if text_count <= 3 {
-        let diag = detect_exploded_stroke_text(doc, &StrokeOcrConfig::default());
-        if diag.exploded_stroke_text_detected {
-            diag.candidate_text_rois.len()
-        } else {
-            0
-        }
-    } else {
-        0
-    };
 
     let enabler_reg = default_enabler_registry();
     let custom_classes: Vec<String> = doc
@@ -1395,12 +1422,17 @@ pub fn build_scene_summary_view(
         frames_brief,
         headerless_titleblock_cells,
         text_count,
-        stroke_cluster_count,
+        stroke_cluster_count: if questions.is_none() && text_count <= 3 {
+            detect_exploded_stroke_text(doc, &StrokeOcrConfig::default()).candidate_text_rois.len()
+        } else {
+            0
+        },
         domain_scores: BTreeMap::new(),
         custom_classes,
     };
-    let analyzers = crate::domains::default_domain_analyzer_registry();
-    view.domain_scores = analyzers.score_all(&view);
+    if need_domain {
+        view.domain_scores = crate::domains::default_domain_analyzer_registry().score_all(&view);
+    }
     view
 }
 
@@ -1413,7 +1445,7 @@ pub fn evaluate_elicitation(
     frames_brief: Option<Vec<FrameSummaryBrief>>,
     pack: &RulePack,
 ) -> Option<ElicitationEnvelope> {
-    let summary = build_scene_summary_view(doc, primary_json, frames_brief);
+    let summary = scene_summary(doc, primary_json, frames_brief, Some(verb));
     diagnose_scene_ambiguities_with_pack(verb, &summary, pack)
         .filter(|env| !env.questions.is_empty())
 }
@@ -1778,6 +1810,31 @@ pub(crate) fn directory_graph_summary(graph: ProjectGraph, failed: usize) -> Val
     })
 }
 
+/// Read the unmodified response, then append only the extra fields. Query pages
+/// can contain every entity in the drawing, so never clone them for diagnostics.
+pub fn enrich_response(
+    value: &mut Value,
+    verb: VerbKind,
+    doc: &CadDocument,
+    instances: bool,
+    source_file: Option<&Path>,
+    pack: &RulePack,
+) {
+    if !value.is_object() {
+        return;
+    }
+    let mut extra = Map::new();
+    if instances {
+        attach_query_instances_dynamic_blocks(&mut extra, doc);
+    }
+    attach_elicitation_and_context(
+        &mut extra, verb, doc, Some(value), None, source_file, pack, None,
+    );
+    if let Some(obj) = value.as_object_mut() {
+        obj.extend(extra);
+    }
+}
+
 /// Attach top-level `"dynamic_blocks"` to `query --instances` JSON when dynamic blocks exist.
 /// Never touches the 15-key schema of elements inside `entities`.
 pub fn attach_query_instances_dynamic_blocks(obj: &mut Map<String, Value>, doc: &CadDocument) {
@@ -2064,6 +2121,71 @@ mod tests {
     #[test]
     fn test_cli_mcp_flag_parity_from_bridge() {
         cad_plugin_api::verify_cli_mcp_flag_parity().expect("CLI/MCP CommandSpec parity");
+    }
+
+    #[test]
+    fn question_summaries_match_full_plugin_view_for_all_verbs() {
+        use acadrust::entities::Line;
+        use acadrust::types::Color;
+
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 0;
+        for i in 0..13 {
+            let x = 50. + f64::from(i) * 5.5;
+            for (a, b, c, d) in [
+                (x, 120., x, 125.), (x, 125., x + 3.5, 125.),
+                (x, 122.5, x + 2.8, 122.5), (x, 120., x + 3.5, 120.),
+            ] {
+                let mut line = Line::from_coords(a, b, 0., c, d, 0.);
+                line.common.color = Color::from_index(1 + i % 2);
+                doc.add_entity(EntityType::Line(line)).unwrap();
+            }
+        }
+        let primary = json!({"missing_shx_fonts":["unavailable.shx"],
+            "frames":[{"bbox":[0,0,10,10]}, {"bbox":[12,0,22,10]}]});
+        let pack = RulePack::default();
+        let full = build_scene_summary_view(&doc, Some(&primary), None);
+        assert_eq!(full.stroke_cluster_count, 1);
+        assert_eq!(full.zero_layer_style_histogram.len(), 2);
+        assert!(!full.domain_scores.is_empty());
+        for verb in [VerbKind::Inspect, VerbKind::Query, VerbKind::Measure, VerbKind::Render,
+                     VerbKind::Audit, VerbKind::Diff, VerbKind::Annotate] {
+            let view = scene_summary(&doc, Some(&primary), None, Some(verb));
+            assert_eq!(view.stroke_cluster_count, 0);
+            if matches!(verb, VerbKind::Measure | VerbKind::Audit) {
+                assert_eq!(view.gap_histogram, full.gap_histogram);
+                assert_eq!(view.domain_scores, full.domain_scores);
+            } else {
+                assert!(view.gap_histogram.is_empty() && view.domain_scores.is_empty());
+            }
+            let expected = diagnose_scene_ambiguities_with_pack(verb, &full, &pack);
+            assert!(expected.is_some(), "{verb:?}");
+            assert_eq!(evaluate_elicitation(verb, &doc, Some(&primary), None, &pack),
+                       expected, "{verb:?}");
+        }
+    }
+
+    #[test]
+    fn gap_buckets_keep_physical_size_and_reject_unverified_hints() {
+        use acadrust::entities::Line;
+        for code in (1..=24).chain([0, -1, 25]) {
+            let mut doc = CadDocument::new();
+            doc.header.insertion_units = code;
+            let factor = crate::DrawingScaleContext::insunits_scale_to_mm(code);
+            let scale = factor.unwrap_or(1.);
+            for (a, b) in [(-3000., 0.), (0.8, 3000.), (3900., 8000.)] {
+                let line = Line::from_coords(a / scale, 0., 0., b / scale, 0., 0.);
+                doc.add_entity(EntityType::Line(line)).unwrap();
+            }
+            let primary = serde_json::json!({"calibrated_scale":{"inferred_unit":"mm"}});
+            let view = build_scene_summary_view(&doc, Some(&primary), None);
+            let gaps: Vec<_> = view.gap_histogram.iter().map(|b| (b.gap_min, b.count)).collect();
+            if factor.is_some() {
+                assert_eq!(gaps, [(0.05, 1), (600., 1)], "unit {code}");
+            } else {
+                assert!(gaps.is_empty(), "unit {code}");
+            }
+        }
     }
 
     #[test]

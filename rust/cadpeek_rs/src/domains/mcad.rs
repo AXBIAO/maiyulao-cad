@@ -739,7 +739,7 @@ struct ExtractedDimInfo {
     handle: String,
     raw_text: String,
     dim_kind: &'static str, // "linear" | "diameter" | "radius" | "chamfer" | "angular"
-    nominal_mm: f64,
+    nominal_mm: Option<f64>,
     shorter_leg_mm: Option<f64>,
     ang_leg1: Option<([f64; 2], [f64; 2])>,
     ang_leg2: Option<([f64; 2], [f64; 2])>,
@@ -972,8 +972,8 @@ fn detect_stroked_roughness(
             );
             long_tree.locate_in_envelope_intersecting(env).any(|nb| {
                 let ls = &strokes[nb.data];
-                let d1 = crate::domains::arrow_attr::dist_pt_seg_pub(s.a, ls.a, ls.b);
-                let d2 = crate::domains::arrow_attr::dist_pt_seg_pub(s.b, ls.a, ls.b);
+                let d1 = crate::dist_pt_seg(s.a, ls.a, ls.b);
+                let d2 = crate::dist_pt_seg(s.b, ls.a, ls.b);
                 d1 <= tol || d2 <= tol
             })
         })
@@ -1100,9 +1100,9 @@ fn detect_stroked_roughness(
                 let d_sa = (sc.a[0] - p_short[0]).hypot(sc.a[1] - p_short[1]);
                 let d_sb = (sc.b[0] - p_short[0]).hypot(sc.b[1] - p_short[1]);
                 if d_sa <= shelf_snap {
-                    crate::domains::arrow_attr::dist_pt_seg_pub(sc.b, v_tip, p_long) <= shelf_snap
+                    crate::dist_pt_seg(sc.b, v_tip, p_long) <= shelf_snap
                 } else if d_sb <= shelf_snap {
-                    crate::domains::arrow_attr::dist_pt_seg_pub(sc.a, v_tip, p_long) <= shelf_snap
+                    crate::dist_pt_seg(sc.a, v_tip, p_long) <= shelf_snap
                 } else {
                     false
                 }
@@ -1262,8 +1262,7 @@ pub fn extract_pmi_from_doc(
     let mut extracted_dims: Vec<ExtractedDimInfo> = Vec::new();
     let mut proxy_entities_decoded: usize = 0;
 
-    let insunits_to_mm = crate::DrawingScaleContext::insunits_scale_to_mm(doc.header.insertion_units)
-        .unwrap_or(1.0);
+    let insunits_to_mm = crate::v7_bridge::model_unit_mm(doc.header.insertion_units);
 
     #[allow(clippy::too_many_arguments)]
     fn visit_mcad_entity(
@@ -1276,7 +1275,7 @@ pub fn extract_pmi_from_doc(
         do_rot: bool,
         cos_a: f64,
         sin_a: f64,
-        insunits_to_mm: f64,
+        insunits_to_mm: Option<f64>,
         depth: usize,
         stack: &mut Vec<String>,
         geom_meta: &mut Vec<(&'static str, String, [f64; 2])>,
@@ -1398,6 +1397,12 @@ pub fn extract_pmi_from_doc(
                 if chamfer_override_sz.is_some() {
                     dim_kind = "chamfer";
                 }
+                let shorter_leg = |a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]| {
+                    let scale = insunits_to_mm?;
+                    let l1 = (b[0] - a[0]).hypot(b[1] - a[1]) * scale;
+                    let l2 = (d[0] - c[0]).hypot(d[1] - c[1]) * scale;
+                    (l1 > 1e-6 && l2 > 1e-6).then_some(l1.min(l2))
+                };
                 let (shorter_leg_mm, ang_leg1, ang_leg2) = match d.as_ref() {
                     Dimension::Angular2Ln(ang) => {
                         let p1a = xform_raw(ang.first_point.x, ang.first_point.y);
@@ -1411,26 +1416,14 @@ pub fn extract_pmi_from_doc(
                             ang.base.definition_point
                         };
                         let p2b = xform_raw(def_p.x, def_p.y);
-                        let len1 = (p1b[0] - p1a[0]).hypot(p1b[1] - p1a[1]) * insunits_to_mm;
-                        let len2 = (p2b[0] - p2a[0]).hypot(p2b[1] - p2a[1]) * insunits_to_mm;
-                        let sl = if len1 > 1e-6 && len2 > 1e-6 {
-                            Some(len1.min(len2))
-                        } else {
-                            None
-                        };
+                        let sl = shorter_leg(p1a, p1b, p2a, p2b);
                         (sl, Some((p1a, p1b)), Some((p2a, p2b)))
                     }
                     Dimension::Angular3Pt(ang) => {
                         let v = xform_raw(ang.angle_vertex.x, ang.angle_vertex.y);
                         let p1 = xform_raw(ang.first_point.x, ang.first_point.y);
                         let p2 = xform_raw(ang.second_point.x, ang.second_point.y);
-                        let len1 = (p1[0] - v[0]).hypot(p1[1] - v[1]) * insunits_to_mm;
-                        let len2 = (p2[0] - v[0]).hypot(p2[1] - v[1]) * insunits_to_mm;
-                        let sl = if len1 > 1e-6 && len2 > 1e-6 {
-                            Some(len1.min(len2))
-                        } else {
-                            None
-                        };
+                        let sl = shorter_leg(v, p1, v, p2);
                         (sl, Some((v, p1)), Some((v, p2)))
                     }
                     _ => (None, None, None),
@@ -1444,7 +1437,7 @@ pub fn extract_pmi_from_doc(
                             && eff.measured_cad <= 4000.0
                             && eff.shown_numeric > 4000.0));
                 let nominal_val = if let Some(csz) = chamfer_override_sz {
-                    csz / insunits_to_mm.max(1e-9)
+                    csz
                 } else if is_ezdxf_bogus_lfac {
                     eff.measured_cad
                 } else if eff.shown_numeric.is_finite() && eff.shown_numeric > 0.0 {
@@ -1460,9 +1453,11 @@ pub fn extract_pmi_from_doc(
                 }
                 if nominal_val.is_finite() && nominal_val > 0.0 {
                     let nominal_mm = if dim_kind == "angular" {
-                        nominal_val
+                        Some(nominal_val)
+                    } else if dim_kind == "chamfer" {
+                        insunits_to_mm.map(|_| nominal_val)
                     } else {
-                        nominal_val * insunits_to_mm
+                        insunits_to_mm.map(|scale| nominal_val * scale)
                     };
                     let trimmed = txt.trim();
                     let is_ref = trimmed.starts_with('(') && trimmed.ends_with(')');
@@ -1479,7 +1474,7 @@ pub fn extract_pmi_from_doc(
                             txt
                         },
                         dim_kind,
-                        nominal_mm: r4(nominal_mm),
+                        nominal_mm: nominal_mm.filter(|v| v.is_finite()).map(r4),
                         shorter_leg_mm,
                         ang_leg1,
                         ang_leg2,
@@ -2005,6 +2000,7 @@ pub fn extract_pmi_from_doc(
             continue;
         }
         let resolve_leg_mm = |leg: Option<([f64; 2], [f64; 2])>| -> Option<f64> {
+            let insunits_to_mm = insunits_to_mm?;
             let (pa, pb) = leg?;
             let dx = pb[0] - pa[0];
             let dy = pb[1] - pa[1];
@@ -2026,8 +2022,8 @@ pub fn extract_pmi_from_doc(
                         continue;
                     }
                     let tol = (0.02 * sl).clamp(0.01, 0.25);
-                    if crate::domains::arrow_attr::dist_pt_seg_pub(pa, s.a, s.b) <= tol
-                        && crate::domains::arrow_attr::dist_pt_seg_pub(pb, s.a, s.b) <= tol
+                    if crate::dist_pt_seg(pa, s.a, s.b) <= tol
+                        && crate::dist_pt_seg(pb, s.a, s.b) <= tol
                     {
                         best_seg_len = best_seg_len.max(sl);
                     }
@@ -2074,15 +2070,16 @@ pub fn extract_pmi_from_doc(
     if let Some(ref spec) = general_tolerance_spec {
         let cls_ch = spec.linear_class.chars().next().unwrap_or('m');
         for d in &extracted_dims {
+            let Some(nominal_mm) = d.nominal_mm else { continue };
             if d.is_reference || d.has_iso286_fit || d.explicit_tol.is_some() || d.is_thread {
                 continue;
             }
             let sym_opt = match d.dim_kind {
-                "radius" | "chamfer" => lookup_gbt1804_chamfer_radius_tol_mm(d.nominal_mm, cls_ch),
+                "radius" | "chamfer" => lookup_gbt1804_chamfer_radius_tol_mm(nominal_mm, cls_ch),
                 "angular" => d
                     .shorter_leg_mm
                     .and_then(|leg_mm| lookup_gbt1804_angular_tol_deg(leg_mm, cls_ch)),
-                _ => lookup_gbt1804_linear_tol_mm(d.nominal_mm, cls_ch),
+                _ => lookup_gbt1804_linear_tol_mm(nominal_mm, cls_ch),
             };
             if let Some(sym) = sym_opt {
                 let sym_r = r4(sym);
@@ -2090,13 +2087,13 @@ pub fn extract_pmi_from_doc(
                     handle: d.handle.clone(),
                     raw_text: d.raw_text.clone(),
                     dim_kind: d.dim_kind,
-                    nominal_mm: d.nominal_mm,
+                    nominal_mm,
                     standard_class: spec.designation.clone(),
                     sym_tol_mm: sym_r,
                     upper_dev_mm: sym_r,
                     lower_dev_mm: r4(-sym_r),
-                    min_limit_mm: r4(d.nominal_mm - sym_r),
-                    max_limit_mm: r4(d.nominal_mm + sym_r),
+                    min_limit_mm: r4(nominal_mm - sym_r),
+                    max_limit_mm: r4(nominal_mm + sym_r),
                     xy: d.xy,
                     layer: d.layer.clone(),
                 });
@@ -2247,12 +2244,12 @@ pub fn extract_pmi_from_doc(
         {
             continue;
         }
-        let (up, lo, mn, mx, tw) = match d.explicit_tol {
-            Some((u, l)) => (
+        let (up, lo, mn, mx, tw) = match d.explicit_tol.zip(d.nominal_mm) {
+            Some(((u, l), nominal)) => (
                 Some(u),
                 Some(l),
-                Some(r4(d.nominal_mm + l)),
-                Some(r4(d.nominal_mm + u)),
+                Some(r4(nominal + l)),
+                Some(r4(nominal + u)),
                 Some((u - l).abs()),
             ),
             None => (None, None, None, None, None),
@@ -2261,7 +2258,7 @@ pub fn extract_pmi_from_doc(
             balloon_no: 0,
             category: "dimension",
             raw_callout: d.raw_text.clone(),
-            nominal: Some(d.nominal_mm),
+            nominal: d.nominal_mm,
             upper_dev: up,
             lower_dev: lo,
             min_limit: mn,
@@ -2594,6 +2591,12 @@ mod tests {
         .unwrap();
 
         let pmi = extract_pmi_from_doc(&doc, "mcad_full.dxf", "Model", false).unwrap();
+        doc.header.insertion_units = 0;
+        let unknown = extract_pmi_from_doc(&doc, "unitless.dxf", "Model", false).unwrap();
+        assert!(unknown.general_toleranced_dims.is_empty());
+        let raw = unknown.balloons.iter().find(|b| b.category == "dimension").unwrap();
+        assert!(raw.nominal.is_none() && raw.min_limit.is_none() && raw.max_limit.is_none());
+        assert!(!raw.raw_callout.is_empty());
         assert_eq!(pmi.roughness_count, 1, "roughness={:?}", pmi.roughness);
         assert_eq!(pmi.roughness[0].source, "stroked_symbol");
         assert!((pmi.roughness[0].value_um - 1.6).abs() < 1e-4);

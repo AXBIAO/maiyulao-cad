@@ -21,6 +21,8 @@ use std::f64::consts::TAU;
 use std::fs;
 use std::path::Path;
 
+mod conservation;
+
 // ===========================================================================
 // 1. DRAWING ENGINEERING HYGIENE (`compute_health_rs`)
 // ===========================================================================
@@ -533,10 +535,41 @@ pub fn compute_health_filtered_rs(
     bbox_filter: Option<[f64; 4]>,
     layers: &[String],
 ) -> Result<DrawingHealthReport, String> {
+    health_for_scope(path_str, layout_arg, auto_rotate, bbox_filter, layers, None)
+}
+
+/// Both transports compute health from the same audit before truncating its output.
+pub fn audit_with_health(
+    path_str: &str,
+    layout_arg: &str,
+    auto_rotate: bool,
+    bbox_filter: Option<[f64; 4]>,
+    layers: &[String],
+    gap_tol: Option<f64>,
+) -> Result<(AuditOutcome, DrawingHealthReport), String> {
+    let audit = crate::topology::audit_impl_opts_with_gap_tol(
+        path_str, layout_arg, auto_rotate, bbox_filter, layers, gap_tol,
+    )?;
+    let health = health_for_scope(
+        path_str, &audit.active_layout, auto_rotate, bbox_filter, layers, Some(&audit),
+    )?;
+    Ok((audit, health))
+}
+
+fn health_for_scope(
+    path_str: &str,
+    layout_arg: &str,
+    auto_rotate: bool,
+    bbox_filter: Option<[f64; 4]>,
+    layers: &[String],
+    existing: Option<&AuditOutcome>,
+) -> Result<DrawingHealthReport, String> {
     let inspect = inspect_impl(path_str, layout_arg, auto_rotate)?;
     let p = Path::new(path_str);
     let (doc, _probe, _) = load_cached_doc(p)?;
-    let audit = if inspect.visible_entities > 0 {
+    // Health only reads dimension anomalies and drawing regime, both determined
+    // before gap repair. Preserve standalone health's best-effort fallback.
+    let standalone = if existing.is_none() && inspect.visible_entities > 0 {
         crate::topology::audit_doc_filtered_with_source(
             &doc,
             Some(p),
@@ -550,12 +583,13 @@ pub fn compute_health_filtered_rs(
     } else {
         None
     };
-    let hygiene = collect_doc_hygiene_counts(&doc, Path::new(path_str), layout_arg);
+    let audit = existing.or(standalone.as_ref()).filter(|_| inspect.visible_entities > 0);
+    let hygiene = collect_doc_hygiene_counts(&doc, p, layout_arg);
     if bbox_filter.is_none() && layers.is_empty() {
         return Ok(evaluate_health_from_inspect(
             path_str,
             &inspect,
-            audit.as_ref(),
+            audit,
             &hygiene,
             layers,
         ));
@@ -1303,11 +1337,17 @@ fn writeback_differences(expected: &CadDocument, actual: &CadDocument) -> Vec<St
     }
     let mut blocks = 0usize;
     let mut xrefs = 0usize;
+    let mut block_content = conservation::Changes::default();
     for br in expected.block_records.iter() {
         let Some(saved) = actual.block_records.get(&br.name) else {
             blocks += 1;
             continue;
         };
+        if br.handle != saved.handle || br.entity_handles != saved.entity_handles
+            || !conservation::near(br.base_point, saved.base_point)
+        {
+            block_content.record(br.handle);
+        }
         if br.xref_path != saved.xref_path
             || br.flags.is_xref != saved.flags.is_xref
             || br.flags.is_xref_overlay != saved.flags.is_xref_overlay
@@ -1315,7 +1355,18 @@ fn writeback_differences(expected: &CadDocument, actual: &CadDocument) -> Vec<St
             xrefs += 1;
         }
     }
-    let mut changed = 0usize;
+    block_content.report("block_content", &mut issues);
+    let mut extra = conservation::Changes::default();
+    for e in actual.entities() {
+        if expected.get_entity(e.common().handle).is_none() {
+            extra.record(e.common().handle);
+        }
+    }
+    extra.report("unexpected_entities", &mut issues);
+    let mut missing = conservation::Changes::default();
+    let mut common = conservation::Changes::default();
+    let mut geometry = conservation::Changes::default();
+    let mut attributes = conservation::Changes::default();
     let mut dangling_xdata: Vec<String> = Vec::new();
     let mut live_xdata_lost: Vec<String> = Vec::new();
     let mut other_xdata = 0usize;
@@ -1323,13 +1374,19 @@ fn writeback_differences(expected: &CadDocument, actual: &CadDocument) -> Vec<St
     for e in expected.entities() {
         let handle = e.common().handle;
         let Some(saved) = actual.get_entity(handle) else {
-            changed += 1;
+            missing.record(handle);
             continue;
         };
         if crate::dxftype_name(e) != crate::dxftype_name(saved)
-            || e.common().layer != saved.common().layer
+            || !conservation::same_common(e.common(), saved.common())
         {
-            changed += 1;
+            common.record(handle);
+        }
+        if !conservation::same_payload(e, saved) {
+            geometry.record(handle);
+        }
+        if !conservation::same_attributes(e, saved) {
+            attributes.record(handle);
         }
         classify_xdata_diff(
             &format!("entity {:X}", handle.value()),
@@ -1373,6 +1430,10 @@ fn writeback_differences(expected: &CadDocument, actual: &CadDocument) -> Vec<St
             }
         }
     }
+    missing.report("missing_entities", &mut issues);
+    common.report("entity_properties", &mut issues);
+    geometry.report("entity_geometry", &mut issues);
+    attributes.report("entity_attributes", &mut issues);
     let actual_known_handles = collect_known_handles(actual);
     let mut obj_xdata_keys: Vec<acadrust::Handle> = expected.object_xdata.keys().copied().collect();
     obj_xdata_keys.sort_by_key(|h| h.value());
@@ -1411,7 +1472,6 @@ fn writeback_differences(expected: &CadDocument, actual: &CadDocument) -> Vec<St
         ("blocks", blocks),
         ("xrefs", xrefs),
         ("objects", objects_missing),
-        ("entities", changed),
         ("xdata", other_xdata),
         ("dstyle", dstyle),
     ] {
@@ -1461,25 +1521,11 @@ fn verify_review_entities(
     if !reread.layers.contains(layer) {
         return Err("Review layer missing on readback".into());
     }
-    let close = |a: f64, b: f64| (a - b).abs() <= 64.0 * f64::EPSILON * a.abs().max(b.abs()).max(1.0);
-    let near = |a: Vector3, b: Vector3| close(a.x, b.x) && close(a.y, b.y) && close(a.z, b.z);
     for &handle in handles {
         let Some(entity) = reread.get_entity(handle) else {
             return Err("Review entity missing on readback".into());
         };
-        let valid = match (expected.get_entity(handle), entity) {
-            (Some(EntityType::Text(a)), EntityType::Text(b)) => {
-                a.value == b.value && near(a.insertion_point, b.insertion_point) && close(a.height, b.height)
-            }
-            (Some(EntityType::Line(a)), EntityType::Line(b)) => near(a.start, b.start) && near(a.end, b.end),
-            (Some(EntityType::LwPolyline(a)), EntityType::LwPolyline(b)) => {
-                a.is_closed == b.is_closed && a.vertices.len() == b.vertices.len()
-                    && a.vertices.iter().zip(&b.vertices).all(|(p, q)| {
-                        close(p.location.x, q.location.x) && close(p.location.y, q.location.y) && close(p.bulge, q.bulge)
-                    })
-            }
-            _ => false,
-        };
+        let valid = expected.get_entity(handle).is_some_and(|e| conservation::same_review(e, entity));
         if !valid || entity.common().layer != layer || entity.common().owner_handle != *record {
             return Err(format!("Review entity readback mismatch at handle {handle}"));
         }
@@ -2108,6 +2154,31 @@ mod tests {
     }
 
     #[test]
+    fn embedded_health_matches_standalone_for_the_same_scope() {
+        let path = temp_dxf_path("health_scope");
+        let _guard = TempGuard(vec![path.clone()]);
+        let file = path.to_str().unwrap();
+        let mut doc = CadDocument::new();
+        doc.add_entity(EntityType::Line(Line::from_coords(
+            0., 0., 0., 10., 0., 0.,
+        ))).unwrap();
+        DxfWriter::new(&doc).write_to_file(&path).unwrap();
+        for (bbox, layers) in [
+            (None, vec![]),
+            (Some([-1., -1., 11., 1.]), vec!["0".into()]),
+            (Some([20., 20., 30., 30.]), vec![]),
+            (None, vec!["missing".into()]),
+        ] {
+            let (audit, embedded) =
+                audit_with_health(file, "auto", true, bbox, &layers, Some(0.01)).unwrap();
+            let standalone =
+                compute_health_filtered_rs(file, &audit.active_layout, true, bbox, &layers).unwrap();
+            assert_eq!(serde_json::to_value(embedded).unwrap(),
+                       serde_json::to_value(standalone).unwrap());
+        }
+    }
+
+    #[test]
     fn test_health_empty_clean_and_heavy_layer_zero_dxf() {
         let empty_p = temp_dxf_path("empty");
         let clean_p = temp_dxf_path("clean");
@@ -2118,6 +2189,11 @@ mod tests {
         let empty_doc = CadDocument::new();
         DxfWriter::new(&empty_doc).write_to_file(&empty_p).unwrap();
         let rep_empty = compute_health_rs(empty_p.to_str().unwrap(), "auto", false).unwrap();
+        let (_, embedded) = audit_with_health(
+            empty_p.to_str().unwrap(), "auto", false, None, &[], None,
+        ).unwrap();
+        assert_eq!(serde_json::to_value(embedded).unwrap(),
+                   serde_json::to_value(&rep_empty).unwrap());
         assert_eq!(rep_empty.status, "empty");
         assert_eq!(rep_empty.critical_count, 1);
         assert!(rep_empty

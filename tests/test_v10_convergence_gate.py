@@ -401,6 +401,134 @@ def test_v10_slim_cursor_pagination_and_lexicon_free_design_notes(tmp_path: Path
     assert h1.isdisjoint(h2) and h2.isdisjoint(h3) and len(h1 | h2 | h3) == 12
 
 
+def test_multilayout_pages_share_order_and_keep_layout_sources(tmp_path: Path):
+    doc = ezdxf.new("R2010", units=4)
+    for layer in ("KEEP", "EXTRA", "OTHER"):
+        doc.layers.add(layer)
+    block = doc.blocks.new("REPEAT")
+    block.add_line((0, 0), (1, 1))
+    spaces = [doc.modelspace(), doc.layout("Layout1"), doc.layouts.new("Layout2")]
+    for index, space in enumerate(spaces):
+        for col, layer in enumerate(("KEEP", "OTHER", "EXTRA")):
+            space.add_blockref("REPEAT", (col * 10, index * 10), dxfattribs={"layer": layer})
+        space.add_circle((50, 50), index + 1)
+        space.add_text(f"tag-{index}", dxfattribs={"insert": (10, 5)})
+    path = tmp_path / "instances.dxf"
+    doc.saveas(path)
+    common = (str(path), "--layout", "all", "--json")
+    calls = []
+
+    def check(verb, flags, options, field, expected_count):
+        full = _run_cli(verb, *common, *flags, "--limit", "0")
+        rows = full[field]
+        assert full["total"] == len(rows) == expected_count
+        assert {r["layout"] for r in rows} == {"Model", "Layout1", "Layout2"}
+        for offset, limit in [(0, 1), (1, 3), (4, 2), (2, 0), (99, 3)]:
+            page = _run_cli(verb, *common, *flags, "--limit", str(limit), "--offset", str(offset))
+            expected = rows[offset:offset + limit if limit else None]
+            end = min(offset, len(rows)) + len(expected)
+            assert page[field] == expected
+            if "text" in options:
+                assert page["hits"] == expected
+                assert (page["hit_count"], page["returned_hits"]) == (expected_count, len(expected))
+            assert (page["total"], page["offset"], page["returned"]) == (
+                expected_count, min(offset, expected_count), len(expected))
+            assert page["truncated"] == (end < expected_count)
+            assert page["next_offset"] == (end if end < expected_count else None)
+            calls.append((verb, dict(options, limit=limit, offset=offset), page, field))
+        return rows
+
+    flags = ("--instances", "--layer", "keep,EXTRA")
+    options = dict(instances=True, layers=["keep", "EXTRA"])
+    rows = check("query", flags, options, "instances", 6)
+    assert check("measure", flags, options, "instances", 6) == rows
+    assert all(r["layer"] in {"KEEP", "EXTRA"} for r in rows)
+    check("query", ("--type", "LINE", "--include-points"),
+          dict(types=["LINE"], include_points=True), "entities", 9)
+    check("query", ("--text", "^TAG-", "--regex"),
+          dict(text="^TAG-", regex=True), "entities", 3)
+    loops = _run_cli("measure", *common, "--loops", "--no-vertices", "--limit", "1")
+    assert len(loops["layouts_data"]) == 3
+    for layout in loops["layouts_data"]:
+        one = _run_cli("measure", str(path), "--layout", layout["active_layout"], "--json",
+                       "--loops", "--no-vertices", "--limit", "1")
+        assert layout["loops"] == one["loops"] and len(layout["loops"]) == 1
+        assert layout["loops"][0]["vertices"] == []
+    calls.append(("measure", dict(loops=True, no_vertices=True, limit=1), loops, "layouts_data"))
+    requests = [json.dumps({"jsonrpc": "2.0", "id": i, "method": "tools/call",
+                            "params": {"name": "cad_" + verb, "arguments": dict(
+                                opts, file=str(path), layout="all")}})
+                for i, (verb, opts, _, _) in enumerate(calls, 1)]
+    result = subprocess.run([str(RUST_BIN), "mcp"], input="\n".join(requests) + "\n",
+                            text=True, capture_output=True, timeout=60, check=True)
+    messages = [json.loads(s) for s in result.stdout.splitlines()]
+    assert len(messages) == len(requests)
+    replies = {r["id"]: r["result"] for r in messages}
+    for i, (_, _, expected, field) in enumerate(calls, 1):
+        reply = replies[i]
+        assert not reply.get("isError"), reply
+        page = json.loads(reply["content"][0]["text"])
+        assert page[field] == expected[field]
+        for name in ("layout_count", "total", "offset", "returned", "next_offset", "truncated"):
+            if name in expected:
+                assert page[name] == expected[name]
+
+
+def test_multilayout_reports_input_loss_after_page_fills(tmp_path: Path):
+    path = tmp_path / "layout_status.dxf"
+    doc = ezdxf.new("R2010")
+    block = doc.blocks.new("A")
+    block.add_line((1, 0), (0, 1))
+    block.add_text("TAG", dxfattribs={"height": 1})
+    doc.modelspace().add_blockref("A", (0, 0))
+    cycle = doc.blocks.new("RECURSIVE")
+    cycle.add_blockref("RECURSIVE", (0, 0))
+    doc.layout().add_blockref("RECURSIVE", (0, 0))
+    doc.add_xref_def("unavailable.dxf", "MISSING")
+    doc.layout().add_blockref("MISSING", (0, 0))
+    doc.saveas(path)
+    requests, pages = [], []
+    for verb, flags, opts in [
+        ("query", ("--type", "LINE"), dict(types=["LINE"])),
+        ("query", ("--text", "TAG"), dict(text="TAG")),
+        ("query", ("--instances",), dict(instances=True)),
+        ("measure", ("--instances",), dict(instances=True)),
+    ]:
+        def read(layout, offset=0):
+            return _run_cli(verb, str(path), "--json", "--layout", layout, *flags,
+                            "--limit", "1", "--offset", str(offset))
+
+        assert not read("Model")["degraded"]
+        paper = read("Layout1", 99)
+        assert paper["truncated"] and paper["degraded"] and paper["next_offset"] is None
+        assert any("missing_xrefs" in r for r in paper["degraded_reasons"])
+        for offset in (0, 99):
+            page = read("all", offset)
+            assert page["truncated"] and page["degraded"]
+            assert page["degraded_reasons"] == paper["degraded_reasons"]
+            assert page["next_offset"] == (1 if offset == 0 and opts.get("instances") else None)
+            issues = [d for d in page["layout_diagnostics"] if d["degraded_reasons"]]
+            assert len(issues) == 1
+            issue = issues[0]
+            assert issue["layout"] == "Layout1" and issue["scene_truncated"]
+            assert issue["cycle_refs_count"] == 1 and issue["missing_xrefs_count"] == 1
+            assert issue["degraded_reasons"] == paper["degraded_reasons"]
+            requests.append(json.dumps({"jsonrpc": "2.0", "id": len(pages), "method": "tools/call",
+                                        "params": {"name": "cad_" + verb, "arguments": dict(
+                                            opts, file=str(path), layout="all", offset=offset, limit=1)}}))
+            pages.append(page)
+    proc = subprocess.run([str(RUST_BIN), "mcp"], input="\n".join(requests) + "\n",
+                          text=True, capture_output=True, timeout=30, check=True)
+    replies = {r["id"]: r["result"] for r in map(json.loads, proc.stdout.splitlines())}
+    assert len(replies) == len(pages)
+    for idx, expected in enumerate(pages):
+        reply = replies[idx]
+        assert not reply.get("isError"), reply
+        actual = json.loads(reply["content"][0]["text"])
+        for key in ("layout_diagnostics", "truncated", "next_offset", "degraded", "degraded_reasons"):
+            assert actual[key] == expected[key]
+
+
 def test_v10_bbox_containment_filtered_search_any_text_and_mcp_measure_offset(tmp_path: Path):
     # 1. Outer A3 border [0,0,420,297] (area=124740) enclosing inner [200,140,220,160] (area=400)
     #    and empty window [20,20,80,80]. Small --bbox must NEVER pull enclosing outer border.

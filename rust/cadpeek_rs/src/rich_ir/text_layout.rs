@@ -10,6 +10,23 @@ use acadrust::entities::{LineSpacingStyle, MText};
 use acadrust::Color;
 
 pub(crate) const EM_PER_HEIGHT: f64 = 1.28;
+
+/// Conservative run bounds in the output's Y-down coordinate system.
+/// An anchor can be outside the window while some glyphs are inside.
+pub(crate) fn run_bounds(
+    anchor: (f32, f32), advance: f32, em: f32, alignment: (f32, f32),
+    degrees: f32, pad: f32,
+) -> Option<tiny_skia::Rect> {
+    let left = -advance * alignment.0;
+    let baseline = em * 0.85 * alignment.1;
+    let bounds = tiny_skia::Rect::from_ltrb(
+        left - pad, baseline - em * 0.95 - pad,
+        left + advance + pad, baseline + em * 0.20 + pad,
+    )?;
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    bounds.transform(tiny_skia::Transform::from_row(cos, sin, -sin, cos, anchor.0, anchor.1))
+}
+
 pub(crate) fn horizontal_scale(width_factor: f64) -> f32 {
     // resolve_style_wf_h already supplies a CAD style or a narrow fallback.
     // Applying a second narrowing factor here used to detach ink from boxes.
@@ -253,6 +270,19 @@ mod tests {
     use super::*;
     use crate::decode_ctx::DocDecodeCtx;
     use acadrust::entities::mtext::AttachmentPoint;
+
+    #[test]
+    fn aligned_rotated_runs_can_enter_from_outside() {
+        let page = tiny_skia::Rect::from_xywh(0., 0., 100., 100.).unwrap();
+        for (pos, align, angle, visible) in [
+            ((50., 160.), 0., -90., true), ((50., 160.), 0., 90., false),
+            ((160., 50.), 1., 0., true), ((160., 50.), 0., 0., false),
+            ((-25., 50.), 0.5, 0., true), ((-250., 50.), 0.5, 0., false),
+        ] {
+            let bounds = run_bounds(pos, 100., 8., (align, 0.), angle, 1.).unwrap();
+            assert_eq!(bounds.intersect(&page).is_some(), visible);
+        }
+    }
 
     #[test]
     fn mtext_group_scope_and_baseline() {

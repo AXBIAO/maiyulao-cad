@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::{
     advanced_tables, batch_frames, cad_protocol, cad_trace, ctb, curves, decode_ctx, domains,
-    expander, fidelity_ext, format_units, hatch_table, health_annotate, mcp_stdio, pdf_export,
+    expander, format_units, hatch_table, health_annotate, mcp_stdio, pdf_export,
     protocol, render, rich_ir, scene_ir, shx_font, svg_labels, symbol_match, tiles, topology,
     transform, v7_bridge,
 };
@@ -150,7 +150,7 @@ pub fn stats_impl_with_all_opts(
         Some(s) => return Err(format!("InvalidScale: --scale must be finite and > 0 (got {s})")),
         None => 1.0,
     };
-    let cached = load_cad_doc_cached(path_str)?;
+    let (cached, _, version) = crate::doc_loader::load_versioned_doc(path_str, None)?;
     let probe = cached.probe.clone();
     let (effective_layout, layout_selection_reason, active_layout_per_tilemode, unit_mismatch_warning) = {
         let doc = &cached.doc;
@@ -168,10 +168,11 @@ pub fn stats_impl_with_all_opts(
     };
     let is_paperspace = !effective_layout.eq_ignore_ascii_case("Model");
 
-    let scene = crate::scene_ir::load_or_build_scene_with_rotate(
+    let scene = crate::scene_ir::load_scene_snapshot(
         path_str,
         &effective_layout,
         auto_rotate,
+        Some((&cached, version)),
     )?;
     let layers_vec: Vec<String> = layer_filter
         .map(|lf| {
@@ -184,31 +185,18 @@ pub fn stats_impl_with_all_opts(
     let layer_set: HashSet<String> = layers_vec.iter().map(|s| s.to_ascii_lowercase()).collect();
     let norm_region = region_bbox.map(|(x0, y0, x1, y1)| [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]);
 
-    let ps_breakdown = if is_paperspace {
-        Some(crate::scene_ir::compute_paperspace_measure_breakdown(
-            &cached.doc,
-            &effective_layout,
-            &scene,
-            &layers_vec,
-            norm_region,
-            include_nonplot_layers,
-            unit_arg,
-            scale_arg,
-        )?)
+    let (ps_breakdown, loop_summary) = if is_paperspace {
+        let (bd, native) = crate::scene_ir::paperspace_measure_with_visibility(
+            &cached.doc, &effective_layout, &scene, &layers_vec, norm_region,
+            include_nonplot_layers, include_occluded, unit_arg, scale_arg, gap_tol,
+        )?;
+        (Some(bd), native)
     } else {
-        None
+        (None, crate::scene_ir::compute_closed_loops_with_all_opts(
+            &scene, &layers_vec, norm_region, gap_tol, include_nonplot_layers, include_occluded,
+        ))
     };
-    let stats_xref_status = fidelity_ext::collect_xref_status_rs(&cached.doc, Path::new(path_str));
     drop(cached);
-
-    let loop_summary = crate::scene_ir::compute_closed_loops_with_all_opts(
-        &scene,
-        &layers_vec,
-        norm_region,
-        gap_tol,
-        include_nonplot_layers,
-        include_occluded,
-    );
 
     struct BlkAcc {
         count: usize,
@@ -238,46 +226,39 @@ pub fn stats_impl_with_all_opts(
         }
     };
 
+    let length_policy = scene_ir::length::LengthPolicy {
+        include_nonplot: include_nonplot_layers,
+        explicit_layer: !layer_set.is_empty(),
+        include_occluded,
+        bounds: norm_region,
+    };
+    let mut xclip = scene_ir::source::ModelClipTotals::new(&scene, length_policy);
     for ent in &scene.entities {
-        if !include_occluded && ent.occluded_by_wipeout {
-            continue;
-        }
         if !layer_set.is_empty() && !layer_set.contains(&ent.layer.to_ascii_lowercase()) {
             continue;
         }
         if !intersects_nb(ent.bbox) {
             continue;
         }
+        let elen = if is_paperspace {
+            // Only native paper lengths from the breakdown may enter the layer totals.
+            if !include_occluded && ent.occluded_by_wipeout {
+                continue;
+            }
+            0.0
+        } else {
+            let contribution = length_policy.contribution(&scene.layers, ent);
+            if let Some(totals) = &mut xclip {
+                totals.add(ent, contribution)?;
+            }
+            match contribution.reason {
+                scene_ir::length::LengthReason::Occluded => continue,
+                scene_ir::length::LengthReason::InvalidLength => skipped_nonfinite_len += 1,
+                _ => {}
+            }
+            contribution.length
+        };
         vis_entities += 1;
-        let raw_len = if !matches!(
-            ent.etype.as_str(),
-            "DIMENSION"
-                | "LEADER"
-                | "MLEADER"
-                | "ACAD_TABLE"
-                | "HATCH"
-                | "SOLID"
-                | "3DFACE"
-                | "WIPEOUT"
-                | "RAY"
-                | "XLINE"
-                | "TEXT"
-                | "MTEXT"
-                | "ATTRIB"
-                | "ATTDEF"
-                | "POINT"
-                | "STITCHED_TOKEN"
-        ) {
-            norm_region.map_or(ent.length, |nb| crate::scene_ir::length_in_rect(ent, nb))
-        } else {
-            0.0
-        };
-        let elen = if raw_len.is_finite() && raw_len >= 0.0 && raw_len <= MAX_SAFE_COORD * 4.0 {
-            raw_len
-        } else {
-            skipped_nonfinite_len += 1;
-            0.0
-        };
         total_length += elen;
         let lacc = ly_map.entry(ent.layer.clone()).or_insert_with(|| LyAcc {
             entity_count: 0,
@@ -290,10 +271,10 @@ pub fn stats_impl_with_all_opts(
         *lacc.types.entry(ent.etype.clone()).or_insert(0) += 1;
     }
 
-    for lacc in ly_map.values_mut() {
-        let _ = lacc;
-    }
     for (ly_name, acc) in &mut ly_map {
+        if let Some(bd) = &ps_breakdown {
+            acc.total_length = bd.paper_layer_lengths.get(ly_name).copied().unwrap_or_default();
+        }
         if let Some(&net) = loop_summary.by_layer_net_area.get(&ly_name.to_ascii_lowercase()) {
             acc.closed_area = net;
         }
@@ -322,7 +303,7 @@ pub fn stats_impl_with_all_opts(
             bacc.dynamic_count += 1;
         }
         if !bi.attribs.is_empty() && bacc.sample_attribs.len() < 5 {
-            bacc.sample_attribs.push(bi.attribs.clone());
+            bacc.sample_attribs.push(bi.attribs.as_ref().clone());
         }
     }
 
@@ -339,7 +320,7 @@ pub fn stats_impl_with_all_opts(
     let total_net_area = total_net_area_raw.map(round_sig12);
     let total_gross_area = total_gross_area_raw.map(round_sig12);
     let hatch_area = round_sig12(hatch_area_raw);
-    let local_dim_samples = scene.dim_samples_for_bbox(norm_region);
+    let local_dim_samples = scene.dim_samples_view(norm_region);
     let declared_unit_vote = detect_declared_unit_vote_from_texts(
         scene.entities.iter().filter_map(|e| e.text.as_deref()),
         norm_region.is_some(),
@@ -454,7 +435,8 @@ pub fn stats_impl_with_all_opts(
                 layer,
                 entity_count: acc.entity_count,
                 total_length: round_sig12(acc.total_length * s_mult),
-                closed_area: layer_areas_reliable.then(|| round_sig12(acc.closed_area * area_scale)),
+                closed_area: (layer_areas_reliable && ly_cert.is_reliable())
+                    .then(|| round_sig12(acc.closed_area * area_scale)),
                 area_certainty: ly_cert,
                 types: acc.types,
             }
@@ -466,6 +448,9 @@ pub fn stats_impl_with_all_opts(
             .then_with(|| a.layer.cmp(&b.layer))
     });
 
+    let (clustered_loop_count, touching_holes) = crate::scene_ir::loop_evidence_counts(
+        ps_breakdown.as_ref().map_or(&loop_summary.rows, |ps| &ps.paper_rows),
+    );
     let (
         out_linear_length,
         mut out_closed_area,
@@ -504,7 +489,7 @@ pub fn stats_impl_with_all_opts(
             None,
             None,
             None,
-            "plot_settings".to_string(),
+            bd.paper.units_source.clone(),
             Some("paperspace_sheet_units_not_building_m2".to_string()),
             Some(bd.paper),
             Some(bd.viewports),
@@ -550,12 +535,7 @@ pub fn stats_impl_with_all_opts(
         scale_zones
     };
 
-    crate::append_scene_doc_degraded_reasons(
-        &mut out_degraded_reasons,
-        &probe,
-        &stats_xref_status,
-        &scene.missing_xref_blocks,
-    );
+    scene.append_doc_reasons(&mut out_degraded_reasons);
     if !out_degraded_reasons.is_empty() {
         out_degraded = true;
     }
@@ -595,6 +575,11 @@ pub fn stats_impl_with_all_opts(
         }
     }
 
+    let xclip = xclip.map(|totals| totals.finish(
+        loop_summary.clip_area, s_mult,
+        (out_net_area.is_some() && !out_loops_incomplete).then_some(out_area_certainty),
+        crate::has_doc_completeness_degradation(&out_degraded_reasons),
+    )).transpose()?;
     Ok(StatsOutput {
         ok: true,
         probe,
@@ -607,7 +592,13 @@ pub fn stats_impl_with_all_opts(
         total_visible_entities: vis_entities,
         total_inserts,
         total_linear_length: out_linear_length,
+        xclip,
         total_closed_area: out_closed_area,
+        net_area_error: crate::scene_ir::NetAreaError::new(
+            out_paper.as_ref().map_or(total_net_area_raw, |p| p.net_before_rounding),
+            out_net_area,
+            out_paper.as_ref().map_or(out_area_certainty, |p| p.area_certainty),
+        ).with_union(loop_summary.overlay_error, s_mult),
         total_net_area: out_net_area,
         total_gross_area: out_gross_area,
         total_net_area_lower_bound: out_net_area_lb,
@@ -639,6 +630,8 @@ pub fn stats_impl_with_all_opts(
         model_visible_union: out_model_visible_union,
         gap_tol_applied: loop_summary.gap_tol_applied,
         gap_snapped_count: loop_summary.gap_tol_applied.map(|_| loop_summary.gap_snapped_count),
+        clustered_loop_count,
+        touching_hole_candidate_count: std::num::NonZeroUsize::new(touching_holes),
     })
 }
 

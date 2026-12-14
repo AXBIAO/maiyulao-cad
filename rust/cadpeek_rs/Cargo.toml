@@ -10,8 +10,13 @@ members = [
 ]
 default-members = ["."]
 
+# geo-polygonize-core 1.3 requests geo 0.32, whose i_overlay range is
+# incompatible with Curvo's. The polygonizer uses this facade.
+[patch.crates-io]
+geo = { path = "../crates/geo-compat" }
+
 [workspace.dependencies]
-acadrust = { git = "https://github.com/hakanaktt/acadrust.git", rev = "bc97a4c3d67b31d44f7cf072cb38ef5ee0657484" }
+acadrust = { git = "https://github.com/hakanaktt/acadrust.git", rev = "26fd980ae07da51ed6032bfbb777b04b4358e8e7" }
 tempfile = "3"
 walkdir = "2.5"
 
@@ -38,10 +43,22 @@ name = "maiyulao-cad"
 path = "src/bin/cadpeek_rs.rs"
 required-features = ["cli"]
 
+[[example]]
+name = "curve_compare"
+required-features = ["engine-eval"]
+test = true
+
+[[example]]
+name = "mixed_compare"
+required-features = ["engine-eval"]
+
 [features]
+source-audit = ["cli", "acadrust/serde"]
 default = ["python"]
 python = ["dep:pyo3"]
 cli = ["dep:clap"]
+engine-eval = []
+polygonize-eval = ["engine-eval"]
 # Opt-in feature to embed a user-supplied OFL subset CJK font (<= 5 MiB) via
 # MAIYULAO_EMBED_CJK_FONT=/path/to/subset.ttf without bloating default releases.
 embedded-cjk-font = []
@@ -61,6 +78,7 @@ calamine = { version = "0.40", features = ["chrono"] }
 clap = { version = "4", features = ["derive"], optional = true }
 encoding_rs = "0.8"
 flate2 = "1"
+adler2 = "2"
 ttf-parser = "0.25"
 i_overlay = { version = "9.3", features = ["allow_multithreading"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tiff", "webp"] }
@@ -72,12 +90,20 @@ quick-xml = { version = "0.42", features = ["encoding"] }
 rayon = "1.10"
 regex = "1"
 rstar = "0.14"
+robust = "1.2.0"
+geo = { version = "0.33.1", default-features = false }
+geo-polygonize-core = { version = "=1.3.0", default-features = false }
+petgraph = { version = "0.8.3", default-features = false }
 rustc-hash = "2"
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
+hex = { version = "0.4.3", default-features = false }
 tempfile = { workspace = true }
-tiny-skia = "0.11"
-xxhash-rust = { version = "0.8", features = ["xxh3"] }
+tiny-skia = "0.12"
+curvo = { version = "=0.3.3", default-features = false }
+kurbo = "0.13.1"
+nalgebra = { version = "0.35", default-features = false, features = ["std"] }
+xxhash-rust = { version = "0.8", features = ["xxh3", "std"] }
 yoke = { version = "0.8", features = ["derive"] }
 zip = { version = "9.1", default-features = false, features = ["deflate"] }
 

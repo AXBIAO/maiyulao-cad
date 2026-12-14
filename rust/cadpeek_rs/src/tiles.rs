@@ -29,7 +29,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
-use tiny_skia::{Color as SkColor, FillRule, Mask, PathBuilder, Pixmap, Transform};
+use tiny_skia::{Color as SkColor, Pixmap};
 
 const EARTH_RADIUS_M: f64 = 6_378_137.0;
 const EARTH_HALF_CIRC_M: f64 = PI * EARTH_RADIUS_M;
@@ -1284,9 +1284,8 @@ impl CadGeoMapper {
             }
         }
 
-        // Only guess geographic degrees (EPSG:4490) when `$INSUNITS` is unitless (0) or unknown;
-        // explicit physical length units (1..=20, e.g. meters/mm/inches/feet) MUST stay local_deepzoom.
-        let has_explicit_length_units = (1..=20).contains(&insunits);
+        // Physical lengths, including survey units, cannot be geographic degrees.
+        let has_explicit_length_units = cad_plugin_api::rule_pack::insertion_unit(insunits).is_some();
         if !has_explicit_length_units && detect_geographic_deg_bbox(raw_cad_bbox) {
             return Ok(Some(Self {
                 mode: GeoMappingMode::DirectCrs { epsg: 4490 },
@@ -1534,101 +1533,10 @@ impl<'a> PixelProjector for TileProj<'a> {
     }
 }
 
-struct TileEmitter<'a, 'b> {
-    canvas: RasterCanvas<'a, 'b, TileProj<'a>>,
-    clip_cache: HashMap<u32, Option<Mask>>,
-}
-
-impl<'a, 'b> TileEmitter<'a, 'b> {
-    fn ensure_clip_mask(&mut self, clip_id: Option<u32>) {
-        let mut visiting = HashSet::new();
-        self.ensure_clip_mask_rec(clip_id, 0, &mut visiting);
-    }
-
-    fn ensure_clip_mask_rec(
-        &mut self,
-        clip_id: Option<u32>,
-        depth: usize,
-        visiting: &mut HashSet<u32>,
-    ) {
-        const MAX_CLIP_DEPTH: usize = 16;
-        let Some(id) = clip_id else {
-            return;
-        };
-        if self.clip_cache.contains_key(&id) {
-            return;
-        }
-        if depth >= MAX_CLIP_DEPTH || !visiting.insert(id) {
-            self.clip_cache.insert(id, None);
-            return;
-        }
-        let Some(reg) = self.canvas.ir.clips.get(id as usize) else {
-            visiting.remove(&id);
-            self.clip_cache.insert(id, None);
-            return;
-        };
-        let parent_id = reg.parent_clip;
-        self.ensure_clip_mask_rec(parent_id, depth + 1, visiting);
-        let built = if reg.polygon_world.len() >= 3 {
-            let (tw, th) = self.canvas.proj.dims();
-            let raw: Vec<(f64, f64)> = reg
-                .polygon_world
-                .iter()
-                .map(|pt| self.canvas.proj.to_px_f64(pt[0], pt[1]))
-                .collect();
-            let clipped = crate::render::clip_polygon_f64(&raw, self.canvas.proj.clip_rect());
-            if clipped.len() >= 3 {
-                let mut pb = PathBuilder::new();
-                pb.move_to(clipped[0].0 as f32, clipped[0].1 as f32);
-                for &(px, py) in &clipped[1..] {
-                    pb.line_to(px as f32, py as f32);
-                }
-                pb.close();
-                if let (Some(cpath), Some(mut mask)) = (pb.finish(), Mask::new(tw, th)) {
-                    mask.fill_path(&cpath, FillRule::Winding, true, Transform::identity());
-                    if reg.inverted {
-                        mask.invert();
-                    }
-                    if let Some(Some(outer)) = parent_id.and_then(|pid| self.clip_cache.get(&pid)) {
-                        for (m, &o) in mask.data_mut().iter_mut().zip(outer.data().iter()) {
-                            *m = ((*m as u16 * o as u16 + 127) / 255) as u8;
-                        }
-                    }
-                    Some(mask)
-                } else {
-                    parent_id.and_then(|pid| self.clip_cache.get(&pid).and_then(|o| o.clone()))
-                }
-            } else if reg.inverted {
-                // Inverted hole completely misses this tile -> entire tile remains visible (subject to parent).
-                parent_id.and_then(|pid| self.clip_cache.get(&pid).and_then(|o| o.clone()))
-            } else {
-                // Positive clip polygon completely misses this tile -> empty (all-zero) mask prevents leakage.
-                Mask::new(tw, th)
-            }
-        } else {
-            parent_id.and_then(|pid| self.clip_cache.get(&pid).and_then(|o| o.clone()))
-        };
-        if self.clip_cache.len() >= MAX_TILE_CLIP_MASKS {
-            // Evict only non-ancestor entries so active recursion frames never lose parent masks.
-            self.clip_cache.retain(|k, _| visiting.contains(k));
-        }
-        visiting.remove(&id);
-        self.clip_cache.insert(id, built);
-    }
-
-    fn emit_primitive(&mut self, prim: &RichPrimitive) {
-        let clip_id = prim.clip_id();
-        self.ensure_clip_mask(clip_id);
-        let clip_mask = clip_id.and_then(|id| self.clip_cache.get(&id).and_then(|m| m.as_ref()));
-        self.canvas.emit_primitive(prim, clip_mask, None);
-    }
-}
 
 fn encode_tile_bytes(pixmap: &Pixmap, format: &str) -> Result<Vec<u8>, String> {
     if format == "png" {
-        pixmap
-            .encode_png()
-            .map_err(|e| format!("tile png encode failed: {e}"))
+        crate::render::encode_rgba_png(pixmap).map_err(|e| format!("tile {e}"))
     } else {
         crate::render::encode_rgba_jpeg(pixmap.data(), pixmap.width(), pixmap.height(), 84)
             .map_err(|e| format!("tile {e}"))
@@ -2902,8 +2810,8 @@ pub fn generate_tiles_with_opts_and_layers_rs(
                 };
 
                 let tile_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let mut emitter = TileEmitter {
-                        canvas: RasterCanvas {
+                    let mut emitter = crate::render::RasterEmitter::for_tile(
+                        RasterCanvas {
                             ir: &ir,
                             proj: &proj,
                             lut: &lut,
@@ -2924,8 +2832,8 @@ pub fn generate_tiles_with_opts_and_layers_rs(
                             drawn: 0,
                             text_drawn: 0,
                         },
-                        clip_cache: HashMap::new(),
-                    };
+                        MAX_TILE_CLIP_MASKS,
+                    );
                     for (i, &idx) in job.indices.iter().enumerate() {
                         if i % 256 == 0 && crate::mcp_stdio::request_cancelled() {
                             return (Err("Cancelled: request cancelled".to_owned()), emitter.canvas.pixmap);
@@ -3048,6 +2956,18 @@ pub fn generate_tiles_with_opts_and_layers_rs(
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn physical_units_never_trigger_inferred_geographic_degrees() {
+        let mapper = |unit, epsg| CadGeoMapper::from_inputs(
+            None, None, epsg, (116.2, 39.7, 116.3, 39.8), &[], unit,
+        ).unwrap();
+        for code in 1..=24 {
+            assert!(mapper(code, None).is_none(), "unit {code}");
+        }
+        assert_eq!(mapper(0, None).unwrap().epsg, Some(4490));
+        assert_eq!(mapper(21, Some(4326)).unwrap().epsg, Some(4326));
+    }
 
     #[test]
     fn test_lonlat_mercator_roundtrip() {

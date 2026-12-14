@@ -46,10 +46,15 @@ jobs:
           from pathlib import Path
           base = json.loads(Path("scripts/eval/baseline.json").read_text())["oracle_public"]
           s = json.loads(Path(".oracle_eval/runs/nightly_public/summary.json").read_text())
-          ok = [r for r in s["rows"] if "metrics" in r]
+          fixtures = sorted(p.resolve() for p in Path("tests/fixtures/public_dwgs").rglob("*.dwg"))
+          ok = [r for r in s["rows"] if "metrics" in r and "error" not in r]
+          if (len(fixtures) != base["files"] or len(ok) != len(s["rows"])
+                  or sorted(Path(r["dwg"]).resolve() for r in ok) != fixtures):
+              raise SystemExit("Incomplete, duplicate or failed public oracle inputs")
           full_pass = sum(1 for r in ok if not r["metrics"]["fails"])
           print(f"Nightly public oracle full_pass={full_pass}/{len(ok)} (baseline={base['full_pass']})")
-          assert full_pass >= base["full_pass"], f"Regression: {full_pass} < {base['full_pass']}"
+          if full_pass < base["full_pass"]:
+              raise SystemExit(f"Regression: {full_pass} < {base['full_pass']}")
           PY
 
   upstream-acadrust-main:
@@ -66,9 +71,14 @@ jobs:
           from pathlib import Path
           p = Path("Cargo.toml")
           txt = p.read_text(encoding="utf-8")
-          patch = '\n[patch.crates-io]\nacadrust = { git = "https://github.com/hakanaktt/acadrust", branch = "main" }\n'
-          if "[patch.crates-io]" not in txt:
-              txt = txt.rstrip() + "\n" + patch
+          import tomllib
+          dep = tomllib.loads(txt)["workspace"]["dependencies"]["acadrust"]
+          pin = f'rev = "{dep["rev"]}"'
+          if txt.count(pin) != 1:
+              raise SystemExit("Missing or ambiguous acadrust revision")
+          txt = txt.replace(pin, 'branch = "main"')
+          if tomllib.loads(txt)["workspace"]["dependencies"]["acadrust"].get("branch") != "main":
+              raise SystemExit("Workspace did not select acadrust main")
           p.write_text(txt, encoding="utf-8")
           PY
           cargo update -p acadrust

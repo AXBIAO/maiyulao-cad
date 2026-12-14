@@ -731,8 +731,14 @@ const INSPECT_ARGS: &[ArgSpec] = &[
     ARG_JSON_CLI_ONLY,
 ];
 
+const ARG_SOURCE: ArgSpec = flg(
+    "source", "--source", None, ArgType::String, false, None, &[],
+    "Use a source_ref from query with the same layout. Hex handles discover native instances. Paper queries also return viewport paths. Resolve one to read model_entity. Measure reports native XY/3D lengths or the projected paper path only. Render isolates the path in PNG.",
+);
+
 const QUERY_ARGS: &[ArgSpec] = &[
     pos("file", ArgType::Path, true, "Path to .dwg/.dxf file (or catalog/drawing directory when text is set)"),
+    ARG_SOURCE,
     ARG_LAYOUT,
     ARG_NO_ROTATE,
     ARG_BBOX,
@@ -781,6 +787,7 @@ const QUERY_ARGS: &[ArgSpec] = &[
 
 const MEASURE_ARGS: &[ArgSpec] = &[
     pos("file", ArgType::Path, true, "Path to .dwg or .dxf file"),
+    ARG_SOURCE,
     ARG_LAYOUT,
     ARG_BBOX,
     ARG_NORM,
@@ -788,6 +795,8 @@ const MEASURE_ARGS: &[ArgSpec] = &[
     ARG_NO_ROTATE,
     flg("block", "--block", None, ArgType::String, false, None, &[], "Optional block name substring filter when instances=true"),
     flg("loops", "--loops", None, ArgType::Boolean, false, Some("false"), &[], "Extract individual closed planar polygon loops with area_m2 and contained_texts"),
+    flg("line_faces", "--line-faces", None, ArgType::Boolean, false, Some("false"), &[], "Single-layout LINE faces in scene XY before gap repair, hole deduction and area filters. Use loops for edge sources. CLI requires JSON."),
+    flg("mixed_faces", "--mixed-faces", None, ArgType::Boolean, false, Some("false"), &[], "Compare current and source-curve faces in bounded single-layout partitions before gap repair and area rules. CLI requires JSON."),
     flg("min_area", "--min-area", None, ArgType::Number, false, Some("0.0"), &[], "Minimum polygon area in CAD squared units when loops=true"),
     flg_cli_only("no_vertices", "--no-vertices", None, ArgType::Boolean, false, Some("false"), &[], "Omit polygon vertex coordinates from --loops output"),
     mcp_prop("include_vertices", ArgType::Boolean, false, Some("true"), &[], "Include polygon vertices on each loop when loops=true", None),
@@ -798,8 +807,8 @@ const MEASURE_ARGS: &[ArgSpec] = &[
     ARG_INCLUDE_OCCLUDED,
     flg("gap_tol", "--gap-tol", None, ArgType::Number, false, None, &[], "Optional endpoint snapping tolerance in CAD world units to close small open-segment drafting gaps"),
     flg("csv_dir", "--csv-dir", None, ArgType::Path, false, None, &[], "Optional directory to write blocks.csv & layers.csv"),
-    flg("offset", "--offset", None, ArgType::Integer, false, Some("0"), &[], "Zero-based cursor offset for pagination when instances=true"),
-    flg("limit", "--limit", None, ArgType::Integer, false, Some("200"), &[], "Max loops or instances to return (0 = unlimited)"),
+    flg("offset", "--offset", None, ArgType::Integer, false, Some("0"), &[], "Zero-based offset for instances or LINE face details (does not page ordinary loops)"),
+    flg("limit", "--limit", None, ArgType::Integer, false, Some("200"), &[], "Max loops, LINE faces or instances to return (0 = unlimited)"),
     ARG_ALLOW_EXTERNAL_XREFS,
     ARG_CONTEXT,
     ARG_SAVE_CONTEXT,
@@ -808,6 +817,7 @@ const MEASURE_ARGS: &[ArgSpec] = &[
 
 const RENDER_ARGS: &[ArgSpec] = &[
     pos("file", ArgType::Path, true, "Path to .dwg or .dxf file"),
+    ARG_SOURCE,
     flg("out", "--out", Some("-o"), ArgType::Path, true, None, &[], "Output path (.jpg/.png/.pdf/.svg/.glb, or directory when split_frames=true or tiles=true)"),
     flg("preview", "--preview", None, ArgType::Boolean, false, Some("false"), &[], "Extract embedded native DWG preview thumbnail (0ms, zero rendering) directly to --out"),
     flg("chord_tol", "--chord-tol", None, ArgType::Number, false, None, &[], "Chord tolerance in drawing units when exporting 3D .glb (default: 0.05)"),
@@ -855,6 +865,7 @@ const AUDIT_ARGS: &[ArgSpec] = &[
     ARG_ACCORE_PLUGIN,
     ARG_WITH_AXES,
     flg("gap_tol", "--gap-tol", None, ArgType::Number, false, None, &[], "Optional endpoint snapping tolerance in CAD world units to close small open-segment drafting gaps"),
+    flg("line_faces", "--line-faces", None, ArgType::Boolean, false, Some("false"), &[], "Single-layout LINE face summary before gap repair, hole deduction and area filters. CLI requires JSON."),
     mcp_prop("max_anomalies", ArgType::Integer, false, Some("150"), &[], "Max dim_anomalies items to include in response", None),
     ARG_ALLOW_EXTERNAL_XREFS,
     ARG_CONTEXT,

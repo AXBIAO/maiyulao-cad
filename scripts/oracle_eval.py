@@ -579,6 +579,8 @@ def run(args) -> None:
     if not paths:
         sys.exit("no input: pass paths and/or --set NAME")
     files = collect(paths, args.sample, args.seed)
+    if not files:
+        sys.exit("no readable drawings selected")
     print(f"[eval] {len(files)} DWG files", file=sys.stderr)
     run_dir = OUT_ROOT / "runs" / args.name
     (run_dir / "rows").mkdir(parents=True, exist_ok=True)
@@ -595,8 +597,15 @@ def run(args) -> None:
     def one(job):
         f, dxf, out = job
         try:
-            run_group([sys.executable, __file__, "worker", str(f), str(dxf), str(out)], timeout=args.timeout)
-            return json.loads(out.read_text())
+            with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
+                fresh = Path(tmp) / out.name
+                result = run_group([sys.executable, __file__, "worker", str(f), str(dxf), str(fresh)], timeout=args.timeout)
+                result.check_returncode()
+                row = json.loads(fresh.read_text())
+                if row.get("dwg") != str(f) or ("error" not in row and not isinstance(row.get("metrics", {}).get("fails"), list)):
+                    raise ValueError("invalid worker result")
+                fresh.replace(out)
+                return row
         except subprocess.TimeoutExpired:
             return {"dwg": str(f), "error": f"timeout>{args.timeout}s"}
         except Exception as ex:
@@ -629,6 +638,8 @@ def run(args) -> None:
     )
     print(md)
     print(f"[eval] written {run_dir}", file=sys.stderr)
+    if err_rows or len(ok_rows) != len(files):
+        sys.exit("incomplete oracle comparison")
 
 
 def main() -> None:

@@ -53,6 +53,8 @@ jobs:
           python3 scripts/ci/verify_platform_compat.py \
             --linux-bin "rust/cadpeek_rs/target/${{ matrix.rust_target }}/release/maiyulao-cad" \
             --max-glibc 2.35
+      - name: Exercise standalone Linux CLI
+        run: python3 scripts/ci/verify_standalone.py "rust/cadpeek_rs/target/${{ matrix.rust_target }}/release/maiyulao-cad"
       - name: Package archive (Linux)
         shell: bash
         run: |
@@ -84,6 +86,8 @@ jobs:
         env:
           RUSTFLAGS: "-C target-feature=+crt-static"
         run: cargo build --release --no-default-features --features cli --bin maiyulao-cad --target x86_64-pc-windows-msvc
+      - name: Exercise standalone Windows CLI
+        run: python scripts/ci/verify_standalone.py rust/cadpeek_rs/target/x86_64-pc-windows-msvc/release/maiyulao-cad.exe
       - name: Package archive (Windows)
         shell: pwsh
         run: |
@@ -121,6 +125,8 @@ jobs:
         shell: pwsh
         run: |
           python scripts/ci/verify_platform_compat.py --win7-bin "rust/cadpeek_rs/target/x86_64-win7-windows-msvc/release/maiyulao-cad.exe"
+      - name: Exercise Win7-targeted CLI on current Windows
+        run: python scripts/ci/verify_standalone.py rust/cadpeek_rs/target/x86_64-win7-windows-msvc/release/maiyulao-cad.exe
       - name: Package archive (Windows 7)
         shell: pwsh
         run: |
@@ -142,9 +148,11 @@ jobs:
         include:
           - rust_target: aarch64-apple-darwin
             asset_target: darwin-arm64
+            os: macos-15
           - rust_target: x86_64-apple-darwin
             asset_target: darwin-x86_64
-    runs-on: macos-15
+            os: macos-15-intel
+    runs-on: ${{ matrix.os }}
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
@@ -165,6 +173,8 @@ jobs:
       - name: Verify Mach-O minos <= 11.0 (covers macOS 11 Big Sur, 12 Monterey 2021, 13 Ventura 2022+)
         shell: bash
         run: python3 scripts/ci/verify_platform_compat.py --macos-bin "rust/cadpeek_rs/target/${{ matrix.rust_target }}/release/maiyulao-cad" --max-minos 11.0
+      - name: Exercise standalone macOS CLI
+        run: python3 scripts/ci/verify_standalone.py "rust/cadpeek_rs/target/${{ matrix.rust_target }}/release/maiyulao-cad"
       - name: Package macOS CLI archive
         shell: bash
         run: |

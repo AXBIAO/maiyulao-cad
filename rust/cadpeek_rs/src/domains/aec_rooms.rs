@@ -13,6 +13,7 @@
 use crate::domains::aec::AxisGrid;
 use crate::domains::tarch::{decode_tarch_entities, TarchEntityKind};
 use crate::render::load_cached_doc;
+use crate::scene_ir::{contour_signed_area as poly_signed_area, polygon_centroid, polyline_perimeter};
 use crate::{
     build_layer_states, check_block_expand, compute_block_bboxes, detect_ucs_deg,
     entity_is_visible, ocs_to_wcs_xy, resolve_active_layout, rot_xy, BlockExpandGuard,
@@ -151,7 +152,7 @@ fn ensure_ccw(mut pts: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
 
 fn overlay_difference_area_and_pt(
     subj_ccw: &[[f64; 2]],
-    clips: &[Vec<[f64; 2]>],
+    clips: &[&[[f64; 2]]],
     bb: [f64; 4],
 ) -> (f64, Option<[f64; 2]>) {
     let ox = bb[0];
@@ -179,7 +180,7 @@ fn overlay_difference_area_and_pt(
     let shapes = FloatOverlay::<[f64; 2], i64>::from_subj_and_clip(&subj, &raw_clips)
         .overlay(OverlayRule::Difference, FillRule::NonZero);
     let mut sum_net = 0.0_f64;
-    let mut best_shell: Option<(f64, Vec<[f64; 2]>)> = None;
+    let mut best_shell = None;
     for sh in shapes {
         if sh.is_empty() {
             continue;
@@ -190,13 +191,15 @@ fn overlay_difference_area_and_pt(
         }
         let a_pos = a.max(0.0);
         sum_net += a_pos;
-        if best_shell.as_ref().map(|b| a_pos > b.0).unwrap_or(true) && sh[0].len() >= 3 {
-            let shell_world: Vec<[f64; 2]> =
-                sh[0].iter().map(|p| [p[0] + ox, p[1] + oy]).collect();
-            best_shell = Some((a_pos, shell_world));
+        if a_pos > best_shell.as_ref().map_or(0.0, |(area, _)| *area) && sh[0].len() >= 3 {
+            best_shell = Some((a_pos, sh));
         }
     }
-    let pt = best_shell.map(|(_, shell)| poly_interior_point(&shell));
+    let pt = best_shell.and_then(|(_, shape)| {
+        let mut rings = shape.into_iter().map(|ring| geo::LineString::from(ring));
+        let polygon = geo::Polygon::new(rings.next()?, rings.collect());
+        room_sample(&polygon).map(|p| [p.x() + ox, p.y() + oy])
+    });
     (sum_net, pt)
 }
 
@@ -328,40 +331,6 @@ fn is_room_name_candidate(s: &str) -> i32 {
     0
 }
 
-fn poly_signed_area(pts: &[[f64; 2]]) -> f64 {
-    if pts.len() < 3 {
-        return 0.0;
-    }
-    // Shift by first vertex to prevent catastrophic cancellation on large geodetic coords (e.g., CGCS2000).
-    let (ox, oy) = (pts[0][0], pts[0][1]);
-    let mut sum = 0.0_f64;
-    let n = pts.len();
-    for i in 0..n {
-        let a = pts[i];
-        let b = pts[(i + 1) % n];
-        let ax = a[0] - ox;
-        let ay = a[1] - oy;
-        let bx = b[0] - ox;
-        let by = b[1] - oy;
-        sum += ax * by - bx * ay;
-    }
-    0.5 * sum
-}
-
-fn poly_perimeter(pts: &[[f64; 2]]) -> f64 {
-    if pts.len() < 2 {
-        return 0.0;
-    }
-    let mut p = 0.0_f64;
-    let n = pts.len();
-    for i in 0..n {
-        let a = pts[i];
-        let b = pts[(i + 1) % n];
-        p += (b[0] - a[0]).hypot(b[1] - a[1]);
-    }
-    p
-}
-
 fn poly_bbox(pts: &[[f64; 2]]) -> [f64; 4] {
     let mut x0 = f64::INFINITY;
     let mut y0 = f64::INFINITY;
@@ -377,27 +346,11 @@ fn poly_bbox(pts: &[[f64; 2]]) -> [f64; 4] {
 }
 
 fn poly_centroid(pts: &[[f64; 2]]) -> [f64; 2] {
-    let a = poly_signed_area(pts);
-    if a.abs() <= 1e-12 || pts.is_empty() {
+    if poly_signed_area(pts).abs() <= 1e-12 {
         let bb = poly_bbox(pts);
         return [0.5 * (bb[0] + bb[2]), 0.5 * (bb[1] + bb[3])];
     }
-    let (ox, oy) = (pts[0][0], pts[0][1]);
-    let mut cx = 0.0_f64;
-    let mut cy = 0.0_f64;
-    let n = pts.len();
-    for i in 0..n {
-        let p0 = pts[i];
-        let p1 = pts[(i + 1) % n];
-        let x0 = p0[0] - ox;
-        let y0 = p0[1] - oy;
-        let x1 = p1[0] - ox;
-        let y1 = p1[1] - oy;
-        let cross = x0 * y1 - x1 * y0;
-        cx += (x0 + x1) * cross;
-        cy += (y0 + y1) * cross;
-    }
-    [ox + cx / (6.0 * a), oy + cy / (6.0 * a)]
+    polygon_centroid(pts)
 }
 
 #[inline]
@@ -405,35 +358,21 @@ fn point_in_poly(pt: [f64; 2], poly: &[[f64; 2]]) -> bool {
     crate::scene_ir::point_in_polygon(pt[0], pt[1], poly)
 }
 
-/// Find a guaranteed interior sample point of a simple polygon (centroid if inside, otherwise
-/// scanline midpoint across bbox).
+// Use the centroid when it belongs to the net room. A shaft or a concave
+// wall can exclude it, even when it lies inside the exterior ring.
+fn room_sample(poly: &geo::Polygon<f64>) -> Option<geo::Point<f64>> {
+    use geo::{Centroid, Contains, InteriorPoint};
+    poly.centroid().filter(|p| poly.contains(p))
+        .or_else(|| poly.interior_point().filter(|p| poly.contains(p)))
+}
+
 fn poly_interior_point(poly: &[[f64; 2]]) -> [f64; 2] {
     let c = poly_centroid(poly);
     if point_in_poly(c, poly) {
         return c;
     }
-    let bb = poly_bbox(poly);
-    for frac in [0.5, 0.35, 0.65, 0.25, 0.75] {
-        let y = bb[1] + frac * (bb[3] - bb[1]);
-        let mut xs = Vec::new();
-        let n = poly.len();
-        for i in 0..n {
-            let a = poly[i];
-            let b = poly[(i + 1) % n];
-            if (a[1] <= y && b[1] > y) || (b[1] <= y && a[1] > y) {
-                let x = a[0] + (y - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
-                xs.push(x);
-            }
-        }
-        xs.sort_by(|a, b| a.total_cmp(b));
-        for pair in xs.chunks_exact(2) {
-            let cand = [0.5 * (pair[0] + pair[1]), y];
-            if point_in_poly(cand, poly) {
-                return cand;
-            }
-        }
-    }
-    c
+    let ring = geo::LineString::from_iter(poly.iter().copied());
+    room_sample(&geo::Polygon::new(ring, vec![])).map_or(c, |p| [p.x(), p.y()])
 }
 
 #[inline]
@@ -452,17 +391,7 @@ fn canonical_dir(a: [f64; 2], b: [f64; 2]) -> Option<([f64; 2], [f64; 2], f64)> 
     Some(([ux, uy], [-uy, ux], len))
 }
 
-#[inline]
-fn dist_pt_seg(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
-    let dx = b[0] - a[0];
-    let dy = b[1] - a[1];
-    let l2 = dx * dx + dy * dy;
-    if l2 <= 1e-18 {
-        return (p[0] - a[0]).hypot(p[1] - a[1]);
-    }
-    let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l2).clamp(0.0, 1.0);
-    (p[0] - (a[0] + t * dx)).hypot(p[1] - (a[1] + t * dy))
-}
+use crate::dist_pt_seg;
 
 fn infer_unit_to_mm(
     scale_ctx: &DrawingScaleContext,
@@ -1729,7 +1658,7 @@ pub fn extract_virtual_rooms_from_doc(
         if gross_area < min_island_area_cad {
             continue;
         }
-        let perim = poly_perimeter(&pts);
+        let perim = polyline_perimeter(&pts, true);
         if perim <= 1e-6 {
             continue;
         }
@@ -1855,15 +1784,15 @@ pub fn extract_virtual_rooms_from_doc(
             .collect::<Vec<_>>(),
     );
 
-    struct KeptRoom {
-        pts: Vec<[f64; 2]>,
+    struct KeptRoom<'a> {
+        pts: &'a [[f64; 2]],
         vcount: usize,
         net_area: f64,
         perim: f64,
         bb: [f64; 4],
         centroid: [f64; 2],
-        direct_child_polys: Vec<Vec<[f64; 2]>>,
-        enclosed_islands: Vec<Vec<[f64; 2]>>,
+        direct_child_polys: Vec<&'a [[f64; 2]]>,
+        enclosed_islands: Vec<&'a [[f64; 2]]>,
         subtracted_count: usize,
     }
 
@@ -1874,18 +1803,18 @@ pub fn extract_virtual_rooms_from_doc(
             continue;
         }
         let bb = cf.bb;
-        let child_polys: Vec<Vec<[f64; 2]>> = direct_children[f]
+        let child_polys: Vec<&[[f64; 2]]> = direct_children[f]
             .iter()
-            .map(|&ci| cand_faces[ci].pts.clone())
+            .map(|&ci| cand_faces[ci].pts.as_slice())
             .collect();
         let f_env = AABB::from_corners([bb[0] - snap_tol, bb[1] - snap_tol], [bb[2] + snap_tol, bb[3] + snap_tol]);
-        let overlapping_strips: Vec<Vec<[f64; 2]>> = strip_tree
+        let overlapping_strips: Vec<&[[f64; 2]]> = strip_tree
             .locate_in_envelope_intersecting(f_env)
-            .map(|nb| strip_polys[nb.data].1.clone())
+            .map(|nb| strip_polys[nb.data].1.as_slice())
             .collect();
 
         // Find strictly enclosed interior column/shaft islands NOT already inside a direct child face
-        let mut enclosed_islands: Vec<Vec<[f64; 2]>> = Vec::new();
+        let mut enclosed_islands: Vec<&[[f64; 2]]> = Vec::new();
         let mut seen_island_keys: HashSet<(i64, i64, i64)> = HashSet::new();
         let mut island_cands: Vec<usize> = island_tree
             .locate_in_envelope_intersecting(f_env)
@@ -1920,13 +1849,13 @@ pub fn extract_virtual_rooms_from_doc(
                 (iarea / min_island_area_cad.max(1e-6)).round() as i64,
             );
             if seen_island_keys.insert(key) {
-                enclosed_islands.push(ipoly.clone());
+                enclosed_islands.push(ipoly);
             }
         }
 
-        let mut base_clips: Vec<Vec<[f64; 2]>> =
+        let mut base_clips: Vec<&[[f64; 2]]> =
             Vec::with_capacity(child_polys.len() + overlapping_strips.len());
-        base_clips.extend(child_polys.iter().cloned());
+        base_clips.extend_from_slice(&child_polys);
         base_clips.extend(overlapping_strips);
 
         let (area_after_walls_children, pt_base) = if base_clips.is_empty() {
@@ -1939,7 +1868,7 @@ pub fn extract_virtual_rooms_from_doc(
             (area_after_walls_children, pt_base)
         } else {
             let mut all_clips = base_clips;
-            all_clips.extend(enclosed_islands.iter().cloned());
+            all_clips.extend_from_slice(&enclosed_islands);
             overlay_difference_area_and_pt(&cf.pts, &all_clips, bb)
         };
 
@@ -1993,14 +1922,10 @@ pub fn extract_virtual_rooms_from_doc(
             }
         }
 
-        let centroid = if child_polys.is_empty() && enclosed_islands.is_empty() {
-            cf.interior_pt
-        } else {
-            pt_net.unwrap_or(cf.interior_pt)
-        };
+        let centroid = sample_pt;
         let subtracted_count = child_polys.len() + enclosed_islands.len();
         kept_rooms.push(KeptRoom {
-            pts: cf.pts.clone(),
+            pts: &cf.pts,
             vcount: cf.vcount,
             net_area: net_area_cad,
             perim: cf.perim,
@@ -2033,7 +1958,7 @@ pub fn extract_virtual_rooms_from_doc(
             if rt.xy[0] < bb[0] || rt.xy[0] > bb[2] || rt.xy[1] < bb[1] || rt.xy[1] > bb[3] {
                 continue;
             }
-            if !point_in_poly(rt.xy, &kr.pts) {
+            if !point_in_poly(rt.xy, kr.pts) {
                 continue;
             }
             if kr.enclosed_islands.iter().any(|ip| point_in_poly(rt.xy, ip))
@@ -2154,6 +2079,22 @@ mod tests {
             lp.vertices.push(LwVertex::new(Vector2::new(x, y)));
         }
         doc.add_entity(EntityType::LwPolyline(lp)).unwrap();
+    }
+
+    #[test]
+    fn room_sample_avoids_the_subtracted_core() {
+        let shell = [[0., 0.], [10., 0.], [10., 10.], [0., 10.]];
+        let shaft = [[3., 3.], [7., 3.], [7., 7.], [3., 7.]];
+        for offset in [0., 1e9] {
+            let shift = |[x, y]: [f64; 2]| [offset + x, offset + y];
+            let outer = shell.map(shift);
+            let hole = shaft.map(shift);
+            let (area, sample) = overlay_difference_area_and_pt(&outer, &[&hole], poly_bbox(&outer));
+            assert!((area - 84.).abs() < 1e-6);
+            let [x, y] = sample.unwrap().map(|v| v - offset);
+            assert!(x > 0. && x < 10. && y > 0. && y < 10.);
+            assert!(x < 3. || x > 7. || y < 3. || y > 7.);
+        }
     }
 
     #[test]

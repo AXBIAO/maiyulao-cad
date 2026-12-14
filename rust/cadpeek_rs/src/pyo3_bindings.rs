@@ -888,10 +888,9 @@ fn query_file(
     let type_vec = types.unwrap_or_default();
     let out = compute(py, || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
-            scene_ir::query_scene_entities_rs_with_text_paged_opts(
-                &path,
-                &layout_owned,
-                auto_rotate,
+            let scene = scene_ir::load_or_build_scene_with_rotate(&path, &layout_owned, auto_rotate)?;
+            let page = scene_ir::query_entity_view(
+                &scene,
                 bb,
                 &layer_vec,
                 &type_vec,
@@ -901,12 +900,12 @@ fn query_file(
                 include_occluded,
                 offset,
                 limit,
-            )
+            )?;
+            serde_json::to_string(&page).map_err(|e| e.to_string())
         }));
         match res {
             Err(_) => Err("Rust query_file panicked safely inside catch_unwind".to_string()),
-            Ok(Err(e)) => Err(e),
-            Ok(Ok(outcome)) => serde_json::to_string(&outcome).map_err(|e| e.to_string()),
+            Ok(result) => result,
         }
     });
     out.map_err(map_err)

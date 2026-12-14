@@ -774,36 +774,10 @@ impl Mat2D {
         }
     }
 
-    pub(crate) fn from_insert(ix: f64, iy: f64, sx: f64, sy: f64, rot_rad: f64) -> Self {
-        let cr = rot_rad.cos();
-        let sr = rot_rad.sin();
-        Self {
-            a: cr * sx,
-            b: -sr * sy,
-            c: sr * sx,
-            d: cr * sy,
-            tx: ix,
-            ty: iy,
-        }
-    }
-
     pub(crate) fn scale_est(&self) -> f64 {
         let sx = self.a.hypot(self.c);
         let sy = self.b.hypot(self.d);
         0.5 * (sx + sy)
-    }
-}
-
-#[inline]
-pub(crate) fn viewport_model_to_paper_mat(vp: &acadrust::entities::Viewport) -> Mat2D {
-    let m = crate::scene_ir::viewport_model_to_paper_mat(vp);
-    Mat2D {
-        a: m.a,
-        b: m.b,
-        c: m.c,
-        d: m.d,
-        tx: m.tx,
-        ty: m.ty,
     }
 }
 
@@ -857,7 +831,8 @@ impl Viewport {
         let bh = (bbox[3] - bbox[1]).abs().max(1e-6);
         let max_px = w.max(h).clamp(8, 4096);
         let margin = if max_px >= 64 {
-            ((max_px as f64) * 0.025).clamp(4.0, 28.0)
+            // Long, narrow sheets still need at least half the short axis for ink.
+            ((max_px as f64) * 0.025).clamp(4.0, 28.0).min(f64::from(w.min(h)) / 4.0)
         } else {
             0.0
         };
@@ -885,6 +860,22 @@ impl Viewport {
     #[inline]
     pub(crate) fn ucs_rad(&self) -> f64 {
         if self.do_rot { -self.sin_a.atan2(self.cos_a) } else { 0.0 }
+    }
+
+    pub(crate) fn pixel_mapping(&self, width: u32, height: u32) -> PixelMapping {
+        let (cos, sin) = if self.do_rot { (self.cos_a, self.sin_a) } else { (1., 0.) };
+        let (x, y) = rot_xy(self.xmin, self.ymax, cos, -sin);
+        let (px, py) = self.to_px_f64(x, y);
+        // JPEG downsampling rounds each dimension independently.
+        let sx = f64::from(width) / f64::from(self.width);
+        let sy = f64::from(height) / f64::from(self.height);
+        let dx = self.scale * sx;
+        let dy = -self.scale * sy;
+        PixelMapping {
+            scene_anchor: [x, y],
+            pixel_anchor: [px * sx, py * sy],
+            pixel_basis: [[dx * cos, -dx * sin], [dy * sin, dy * cos]],
+        }
     }
 }
 
@@ -1002,16 +993,16 @@ pub(crate) fn clip_segment_f64(
     ))
 }
 
-/// Clip a polyline in `f64` device coordinates against `rect`.
-/// Fast path: when every point already sits inside a generous safe box (`rect` ± 4096), returns
-/// the original polyline untouched so `line_join` and `close()` semantics are 100% preserved.
-pub(crate) fn clip_polyline_f64(
+/// Borrow the projected points when safe, otherwise reuse one buffer for clipped runs.
+/// Only the untouched path retains its original line joins and closing command.
+pub(crate) fn for_each_clipped_run(
     pts: &[(f64, f64)],
     closed: bool,
     rect: [f64; 4],
-) -> (Vec<Vec<(f64, f64)>>, bool) {
+    mut emit: impl FnMut(&[(f64, f64)], bool),
+) {
     if pts.len() < 2 {
-        return (Vec::new(), false);
+        return;
     }
     let safe = [
         rect[0] - 4096.0,
@@ -1023,33 +1014,36 @@ pub(crate) fn clip_polyline_f64(
         x.is_finite() && y.is_finite() && x >= safe[0] && x <= safe[2] && y >= safe[1] && y <= safe[3]
     });
     if all_safe {
-        return (vec![pts.to_vec()], closed);
+        return emit(pts, closed);
     }
     let seg_count = if closed { pts.len() } else { pts.len() - 1 };
-    let mut runs: Vec<Vec<(f64, f64)>> = Vec::new();
+    let mut run: Vec<(f64, f64)> = Vec::new();
     for i in 0..seg_count {
         let a = pts[i];
         let b = pts[(i + 1) % pts.len()];
         let Some((ca, cb)) = clip_segment_f64(a, b, rect) else {
             continue;
         };
-        if let Some(last_run) = runs.last_mut() {
-            if let Some(&(lx, ly)) = last_run.last() {
-                if (lx - ca.0).abs() <= 1e-4 && (ly - ca.1).abs() <= 1e-4 {
-                    last_run.push(cb);
-                    continue;
-                }
+        if let Some(&(lx, ly)) = run.last() {
+            if (lx - ca.0).abs() <= 1e-4 && (ly - ca.1).abs() <= 1e-4 {
+                run.push(cb);
+                continue;
             }
+            emit(&run, false);
+            run.clear();
         }
-        runs.push(vec![ca, cb]);
+        run.extend([ca, cb]);
     }
-    (runs, false)
+    if !run.is_empty() {
+        emit(&run, false);
+    }
 }
 
 /// Sutherland-Hodgman 2D polygon clip in `f64` against axis-aligned `rect`.
-pub(crate) fn clip_polygon_f64(ring: &[(f64, f64)], rect: [f64; 4]) -> Vec<(f64, f64)> {
+pub(crate) fn clip_polygon_f64(ring: &[(f64, f64)], rect: [f64; 4]) -> std::borrow::Cow<'_, [(f64, f64)]> {
+    use std::borrow::Cow;
     if ring.len() < 3 {
-        return Vec::new();
+        return Cow::Borrowed(&[]);
     }
     let safe = [
         rect[0] - 4096.0,
@@ -1061,7 +1055,7 @@ pub(crate) fn clip_polygon_f64(ring: &[(f64, f64)], rect: [f64; 4]) -> Vec<(f64,
         x.is_finite() && y.is_finite() && x >= safe[0] && x <= safe[2] && y >= safe[1] && y <= safe[3]
     });
     if all_safe {
-        return ring.to_vec();
+        return Cow::Borrowed(ring);
     }
     let mut cur: Vec<(f64, f64)> = ring
         .iter()
@@ -1069,12 +1063,12 @@ pub(crate) fn clip_polygon_f64(ring: &[(f64, f64)], rect: [f64; 4]) -> Vec<(f64,
         .filter(|&(x, y)| x.is_finite() && y.is_finite())
         .collect();
     if cur.len() < 3 {
-        return Vec::new();
+        return Cow::Borrowed(&[]);
     }
     let [xmin, ymin, xmax, ymax] = rect;
     for edge in 0..4u8 {
         if cur.len() < 3 {
-            return Vec::new();
+            return Cow::Borrowed(&[]);
         }
         let inside = |p: (f64, f64)| -> bool {
             match edge {
@@ -1123,49 +1117,7 @@ pub(crate) fn clip_polygon_f64(ring: &[(f64, f64)], rect: [f64; 4]) -> Vec<(f64,
         }
         cur = next;
     }
-    if cur.len() >= 3 { cur } else { Vec::new() }
-}
-
-pub(crate) fn append_bulge_arc(
-    pts: &mut Vec<(f64, f64)>,
-    p0: (f64, f64),
-    p1: (f64, f64),
-    bulge: f64,
-    px_scale: f64,
-) {
-    if bulge.abs() < 1e-6 {
-        pts.push(p1);
-        return;
-    }
-    let dx = p1.0 - p0.0;
-    let dy = p1.1 - p0.1;
-    let chord = dx.hypot(dy);
-    if chord < 1e-9 {
-        pts.push(p1);
-        return;
-    }
-    let theta = 4.0 * bulge.atan();
-    let half = 0.5 * theta;
-    let sin_h = half.sin();
-    if sin_h.abs() < 1e-9 {
-        pts.push(p1);
-        return;
-    }
-    let r = (chord / (2.0 * sin_h)).abs();
-    let d_perp = r * half.cos() * if bulge >= 0.0 { 1.0 } else { -1.0 };
-    let mx = 0.5 * (p0.0 + p1.0);
-    let my = 0.5 * (p0.1 + p1.1);
-    let nx = -dy / chord;
-    let ny = dx / chord;
-    let cx = mx + nx * d_perp;
-    let cy = my + ny * d_perp;
-    let a0 = (p0.1 - cy).atan2(p0.0 - cx);
-    let arc_px = r * theta.abs() * px_scale;
-    let steps = ((arc_px / 3.0).ceil() as usize).clamp(4, 48);
-    for s in 1..=steps {
-        let a = a0 + theta * (s as f64) / (steps as f64);
-        pts.push((cx + r * a.cos(), cy + r * a.sin()));
-    }
+    if cur.len() >= 3 { Cow::Owned(cur) } else { Cow::Borrowed(&[]) }
 }
 
 pub(crate) fn build_linetype_tables(
@@ -1438,7 +1390,7 @@ fn elems_to_vector_dash_vec(
 // ---------------------------------------------------------------------------
 
 /// Shared `tiny-skia` raster drawing engine parameterized by `PixelProjector`,
-/// reused verbatim by both full-frame `RasterEmitter` (`render.rs`) and `TileEmitter` (`tiles.rs`).
+/// used by both full-frame and tile rendering.
 pub(crate) struct RasterCanvas<'a, 'b, P: PixelProjector> {
     pub(crate) ir: &'a RichSceneIR,
     pub(crate) proj: &'a P,
@@ -1472,9 +1424,11 @@ enum CachedClipMask {
     Masked(Mask, (f32, f32, f32, f32)),
 }
 
-struct RasterEmitter<'a, 'b> {
-    canvas: RasterCanvas<'a, 'b, Viewport>,
+pub(crate) struct RasterEmitter<'a, 'b, P: PixelProjector = Viewport> {
+    pub(crate) canvas: RasterCanvas<'a, 'b, P>,
     clip_lru: Vec<(u32, CachedClipMask)>,
+    slots: usize,
+    tile: bool,
 }
 
 /// Expand `\t` to 4-column tab stops and strip `\r` on a single line before passing
@@ -1558,6 +1512,55 @@ pub(crate) fn encode_rgba_jpeg(rgba: &[u8], w: u32, h: u32, quality: u8) -> Resu
     encode_rgb_jpeg(&rgb, w, h, quality)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stroke_projected(
+    pixmap: &mut Pixmap, proj: &impl PixelProjector, pts: &[[f64; 2]], closed: bool,
+    rgb: (u8, u8, u8), alpha: u8, width: f32, dash: Option<StrokeDash>, clip_mask: Option<&Mask>,
+) -> usize {
+    let mut drawn = 0;
+    if pts.len() < 2 {
+        return 0;
+    }
+    let clip_rect = proj.clip_rect();
+    crate::fidelity_ext::for_each_polyline_chunk(pts, closed, 4096, |chunk, chunk_closed| {
+        let raw: Vec<(f64, f64)> = chunk
+            .iter()
+            .map(|p| proj.to_px_f64(p[0], p[1]))
+            .filter(|&(x, y)| x.is_finite() && y.is_finite())
+            .collect();
+        let mut pb = PathBuilder::new();
+        for_each_clipped_run(&raw, chunk_closed, clip_rect, |run, keep_closed| {
+            pb.move_to(run[0].0 as f32, run[0].1 as f32);
+            for &(px, py) in &run[1..] {
+                pb.line_to(px as f32, py as f32);
+            }
+            if keep_closed {
+                pb.close();
+            }
+        });
+        if let Some(path) = pb.finish() {
+            let mut paint = Paint::default();
+            paint.set_color(SkColor::from_rgba8(rgb.0, rgb.1, rgb.2, alpha));
+            paint.anti_alias = true;
+            let stroke = Stroke {
+                width,
+                line_cap: if dash.is_some() {
+                    LineCap::Butt
+                } else {
+                    LineCap::Round
+                },
+                line_join: LineJoin::Round,
+                dash: dash.clone(),
+                ..Stroke::default()
+            };
+            pixmap
+                .stroke_path(&path, &paint, &stroke, Transform::identity(), clip_mask);
+            drawn += 1;
+        }
+    });
+    drawn
+}
+
 impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
     fn resolve_dash(
         &self,
@@ -1586,58 +1589,10 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
         dash: Option<StrokeDash>,
         clip_mask: Option<&Mask>,
     ) {
-        if pts.len() < 2 {
-            return;
-        }
-        let clip_rect = self.proj.clip_rect();
-        crate::fidelity_ext::for_each_polyline_chunk(pts, closed, 4096, |chunk, chunk_closed| {
-            let raw: Vec<(f64, f64)> = chunk
-                .iter()
-                .map(|p| self.proj.to_px_f64(p[0], p[1]))
-                .filter(|&(x, y)| x.is_finite() && y.is_finite())
-                .collect();
-            let (runs, keep_closed) = clip_polyline_f64(&raw, chunk_closed, clip_rect);
-            if runs.is_empty() {
-                return;
-            }
-            let mut pb = PathBuilder::new();
-            let mut moved = false;
-            for run in &runs {
-                if run.len() < 2 {
-                    continue;
-                }
-                pb.move_to(run[0].0 as f32, run[0].1 as f32);
-                moved = true;
-                for &(px, py) in &run[1..] {
-                    pb.line_to(px as f32, py as f32);
-                }
-                if keep_closed {
-                    pb.close();
-                }
-            }
-            if !moved {
-                return;
-            }
-            if let Some(path) = pb.finish() {
-                let mut paint = Paint::default();
-                paint.set_color(SkColor::from_rgba8(rgb.0, rgb.1, rgb.2, alpha));
-                paint.anti_alias = true;
-                let stroke = Stroke {
-                    width: (self.stroke_w * width_mul).max(self.min_stroke_w),
-                    line_cap: if dash.is_some() {
-                        LineCap::Butt
-                    } else {
-                        LineCap::Round
-                    },
-                    line_join: LineJoin::Round,
-                    dash: dash.clone(),
-                    ..Stroke::default()
-                };
-                self.pixmap
-                    .stroke_path(&path, &paint, &stroke, Transform::identity(), clip_mask);
-                self.drawn += 1;
-            }
-        });
+        self.drawn += stroke_projected(
+            &mut self.pixmap, self.proj, pts, closed, rgb, alpha,
+            (self.stroke_w * width_mul).max(self.min_stroke_w), dash, clip_mask,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1988,25 +1943,10 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
         let px_h = px_h.clamp(3.0, max_h);
         let quant_h = (px_h.round() as u16).clamp(3, max_h as u16);
         let wf = crate::rich_ir::text_layout::horizontal_scale(width_factor);
-        let (base_x, base_y) = self.proj.to_px(wx, wy);
+        let (x, y) = self.proj.to_px_f64(wx, wy);
+        let (base_x, base_y) = (x as f32, y as f32);
         let w = self.pixmap.width() as i32;
         let h = self.pixmap.height() as i32;
-        if base_x < -500.0
-            || base_x > (w as f32) + 500.0
-            || base_y < -250.0
-            || base_y > (h as f32) + 250.0
-        {
-            return;
-        }
-        if let Some((cx0, cy0, cx1, cy1)) = clip_rect_opt {
-            if base_x < cx0 - 60.0
-                || base_x > cx1 + 60.0
-                || base_y < cy0 - 60.0
-                || base_y > cy1 + 60.0
-            {
-                return;
-            }
-        }
 
         let eff_rot = self.proj.screen_text_rot_rad(rot_rad);
         let rotated = eff_rot.abs() > 0.02;
@@ -2040,34 +1980,19 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
 
         let mut pen_x = -total_w * align_x;
         let y_shift = px_h * 0.85 * align_y;
+        let bounds = |pad| crate::rich_ir::text_layout::run_bounds(
+            (base_x, base_y), total_w, px_h, (align_x, align_y),
+            if rotated { eff_rot.to_degrees() as f32 } else { 0. }, pad,
+        );
+        let (x0, y0, x1, y1) = clip_rect_opt.unwrap_or((0., 0., w as f32, h as f32));
+        let Some(window) = tiny_skia::Rect::from_ltrb(x0, y0, x1, y1) else { return; };
+        if bounds(px_h * wf.max(1.) + 2.).and_then(|r| r.intersect(&window)).is_none() {
+            return;
+        }
 
         if let Some((ref mut grid, gw_cells, gh_cells)) = self.label_occ {
-            let pad_px = 3.0f32;
-            let lx0 = -total_w * align_x - pad_px;
-            let lx1 = lx0 + total_w + 2.0 * pad_px;
-            let ly0 = y_shift - px_h * 0.95 - pad_px;
-            let ly1 = y_shift + px_h * 0.20 + pad_px;
-            let (sx0, sy0, sx1, sy1) = if rotated {
-                let corners = [(lx0, ly0), (lx1, ly0), (lx1, ly1), (lx0, ly1)];
-                let mut mnx = f32::INFINITY;
-                let mut mny = f32::INFINITY;
-                let mut mxx = f32::NEG_INFINITY;
-                let mut mxy = f32::NEG_INFINITY;
-                for (cx, cy) in corners {
-                    let rx = base_x + cx * cos_r - cy * sin_r;
-                    let ry = base_y + cx * sin_r + cy * cos_r;
-                    mnx = mnx.min(rx);
-                    mny = mny.min(ry);
-                    mxx = mxx.max(rx);
-                    mxy = mxy.max(ry);
-                }
-                (mnx, mny, mxx, mxy)
-            } else {
-                (base_x + lx0, base_y + ly0, base_x + lx1, base_y + ly1)
-            };
-            if sx1 < 0.0 || sy1 < 0.0 || sx0 >= w as f32 || sy0 >= h as f32 {
-                return;
-            }
+            let Some(r) = bounds(3.).and_then(|r| r.intersect(&window)) else { return; };
+            let (sx0, sy0, sx1, sy1) = (r.left(), r.top(), r.right(), r.bottom());
             let gx0 = ((sx0.max(0.0) as usize) / 4).min(gw_cells - 1);
             let gy0 = ((sy0.max(0.0) as usize) / 4).min(gh_cells - 1);
             let gx1 = ((sx1.max(0.0) as usize) / 4).min(gw_cells - 1);
@@ -2643,31 +2568,41 @@ impl<'a, 'b> RasterEmitter<'a, 'b> {
                 text_drawn: 0,
             },
             clip_lru: Vec::with_capacity(MAX_RASTER_CLIP_MASK_SLOTS),
+            slots: MAX_RASTER_CLIP_MASK_SLOTS,
+            tile: false,
         }
     }
+}
 
-    fn build_clip_mask_for(&self, clip_id: u32, depth: usize) -> CachedClipMask {
-        if depth > 16 {
-            return CachedClipMask::Unclipped;
+impl<'a, 'b, P: PixelProjector> RasterEmitter<'a, 'b, P> {
+    pub(crate) fn for_tile(canvas: RasterCanvas<'a, 'b, P>, slots: usize) -> Self {
+        Self { canvas, clip_lru: Vec::new(), slots, tile: true }
+    }
+
+    fn build_clip_mask_for(&self, clip_id: u32) -> CachedClipMask {
+        let clips = &self.canvas.ir.clips;
+        let mut state = CachedClipMask::Unclipped;
+        for id in crate::rich_ir::clip_chain(clips, Some(clip_id)) {
+            let reg = &clips[id as usize];
+            if reg.polygon_world.len() >= 3 {
+                state = self.intersect_region(reg, state);
+                if matches!(state, CachedClipMask::Empty) {
+                    break;
+                }
+            }
         }
-        let Some(reg) = self.canvas.ir.clips.get(clip_id as usize) else {
-            return CachedClipMask::Unclipped;
-        };
-        if reg.polygon_world.len() < 3 {
-            return CachedClipMask::Unclipped;
-        }
+        state
+    }
+
+    fn intersect_region(
+        &self,
+        reg: &crate::rich_ir::ClipRegion,
+        parent: CachedClipMask,
+    ) -> CachedClipMask {
         let vp = self.canvas.proj;
-        let pw = vp.width as f32;
-        let ph = vp.height as f32;
+        let (width, height) = vp.dims();
+        let (pw, ph) = (width as f32, height as f32);
         let clip_rect = vp.clip_rect();
-
-        let parent_state = reg
-            .parent_clip
-            .map(|pid| self.build_clip_mask_for(pid, depth + 1));
-        if matches!(parent_state, Some(CachedClipMask::Empty)) {
-            return CachedClipMask::Empty;
-        }
-
         let raw_ring: Vec<(f64, f64)> = reg
             .polygon_world
             .iter()
@@ -2676,7 +2611,7 @@ impl<'a, 'b> RasterEmitter<'a, 'b> {
         let clipped = clip_polygon_f64(&raw_ring, clip_rect);
         if clipped.len() < 3 {
             return if reg.inverted {
-                parent_state.unwrap_or(CachedClipMask::Unclipped)
+                parent
             } else {
                 CachedClipMask::Empty
             };
@@ -2698,16 +2633,17 @@ impl<'a, 'b> RasterEmitter<'a, 'b> {
 
         if bx1 < 0.0 || bx0 > pw || by1 < 0.0 || by0 > ph {
             return if reg.inverted {
-                parent_state.unwrap_or(CachedClipMask::Unclipped)
+                parent
             } else {
                 CachedClipMask::Empty
             };
         }
 
-        let (Some(cpath), Some(mut mask)) = (pb.finish(), Mask::new(vp.width, vp.height)) else {
-            return CachedClipMask::Unclipped;
+        let (Some(cpath), Some(mut mask)) = (pb.finish(), Mask::new(width, height)) else {
+            return if reg.inverted { parent } else { CachedClipMask::Empty };
         };
-        let aa = reg.polygon_world.len() != 4;
+        // Keep subpixel coverage on tiles and crisp axis-aligned image edges.
+        let aa = self.tile || reg.polygon_world.len() != 4;
         mask.fill_path(&cpath, FillRule::Winding, aa, Transform::identity());
         if reg.inverted {
             mask.invert();
@@ -2722,9 +2658,10 @@ impl<'a, 'b> RasterEmitter<'a, 'b> {
                 by1.clamp(0.0, ph),
             )
         };
-        if let Some(CachedClipMask::Masked(ref outer, orect)) = parent_state {
+        if let CachedClipMask::Masked(ref outer, orect) = parent {
+            let rounding = if self.tile { 127 } else { 0 };
             for (m, &o) in mask.data_mut().iter_mut().zip(outer.data().iter()) {
-                *m = ((*m as u16 * o as u16) / 255) as u8;
+                *m = ((*m as u16 * o as u16 + rounding) / 255) as u8;
             }
             rect = (
                 rect.0.max(orect.0),
@@ -2747,28 +2684,34 @@ impl<'a, 'b> RasterEmitter<'a, 'b> {
             }
             return self.clip_lru.len() - 1;
         }
-        let built = self.build_clip_mask_for(clip_id, 0);
-        if self.clip_lru.len() >= MAX_RASTER_CLIP_MASK_SLOTS {
+        let built = self.build_clip_mask_for(clip_id);
+        if self.clip_lru.len() >= self.slots {
             self.clip_lru.remove(0);
         }
         self.clip_lru.push((clip_id, built));
         self.clip_lru.len() - 1
     }
 
+    pub(crate) fn emit_primitive(&mut self, prim: &RichPrimitive) {
+        if let Some(id) = prim.clip_id() {
+            let idx = self.resolve_clip_idx(id);
+            match &self.clip_lru[idx].1 {
+                CachedClipMask::Empty => (),
+                CachedClipMask::Unclipped => self.canvas.emit_primitive(prim, None, None),
+                CachedClipMask::Masked(m, r) => {
+                    self.canvas.emit_primitive(prim, Some(m), (!self.tile).then_some(*r));
+                }
+            }
+        } else {
+            self.canvas.emit_primitive(prim, None, None);
+        }
+    }
+}
+
+impl RasterEmitter<'_, '_> {
     fn emit_all(&mut self) {
         for prim in &self.canvas.ir.primitives {
-            if let Some(id) = prim.clip_id() {
-                let idx = self.resolve_clip_idx(id);
-                match &self.clip_lru[idx].1 {
-                    CachedClipMask::Empty => continue,
-                    CachedClipMask::Unclipped => self.canvas.emit_primitive(prim, None, None),
-                    CachedClipMask::Masked(m, r) => {
-                        self.canvas.emit_primitive(prim, Some(m), Some(*r));
-                    }
-                }
-            } else {
-                self.canvas.emit_primitive(prim, None, None);
-            }
+            self.emit_primitive(prim);
         }
     }
 
@@ -2879,6 +2822,15 @@ impl<'a, 'b> RasterEmitter<'a, 'b> {
 // Public APIs & Outcome Struct
 // ---------------------------------------------------------------------------
 
+/// Final image coordinates, x right and y down, in pixels from the upper left.
+/// pixel = pixel_anchor + pixel_basis * (scene_xy - scene_anchor), row-major.
+#[derive(Serialize)]
+pub struct PixelMapping {
+    pub scene_anchor: [f64; 2],
+    pub pixel_anchor: [f64; 2],
+    pub pixel_basis: [[f64; 2]; 2],
+}
+
 #[derive(Serialize)]
 pub struct RenderOutcome {
     pub ok: bool,
@@ -2888,6 +2840,8 @@ pub struct RenderOutcome {
     pub height: u32,
     pub size_kb: f64,
     pub bbox: [f64; 4],
+    #[serde(flatten)]
+    pub mapping: PixelMapping,
     pub doc_cache_hit: bool,
     pub visible_entities: usize,
     pub drawn_primitives: usize,
@@ -2904,6 +2858,25 @@ pub struct RenderOutcome {
     pub degraded_reasons: Vec<String>,
 }
 
+// tiny-skia #203: explicitly choose fast PNG compression for batch output.
+pub(crate) fn encode_rgba_png(pixmap: &Pixmap) -> Result<Vec<u8>, String> {
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    use image::{ExtendedColorType, ImageEncoder};
+    let (w, h) = (pixmap.width(), pixmap.height());
+    let mut output = Vec::new();
+    let rgba;
+    let pixels = if pixmap.pixels().iter().all(|p| p.alpha() == 255) {
+        pixmap.data()
+    } else {
+        rgba = pixmap.clone().take_demultiplied();
+        &rgba[..]
+    };
+    PngEncoder::new_with_quality(&mut output, CompressionType::Fast, FilterType::Adaptive)
+        .write_image(pixels, w, h, ExtendedColorType::Rgba8)
+        .map_err(|e| format!("encode png failed: {e}"))?;
+    Ok(output)
+}
+
 fn encode_pixmap(pixmap: &Pixmap, out_path: &Path, max_kb: usize) -> Result<(f64, u32, u32), String> {
     if let Some(parent) = out_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -2913,7 +2886,7 @@ fn encode_pixmap(pixmap: &Pixmap, out_path: &Path, max_kb: usize) -> Result<(f64
     let w = pixmap.width();
     let h = pixmap.height();
     if out_path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("png")) {
-        let bytes = pixmap.encode_png().map_err(|e| format!("encode png failed: {e}"))?;
+        let bytes = encode_rgba_png(pixmap)?;
         fs::write(out_path, &bytes).map_err(|e| format!("write png failed: {e}"))?;
         return Ok(((bytes.len() as f64 / 1024.0 * 10.0).round() / 10.0, w, h));
     }
@@ -3348,6 +3321,7 @@ pub fn render_file_with_labels(
         height: final_h,
         size_kb,
         bbox: out_bb,
+        mapping: vp.pixel_mapping(final_w, final_h),
         doc_cache_hit: doc_hit,
         visible_entities: prepared.visible_entities,
         drawn_primitives,
@@ -3369,6 +3343,20 @@ mod tests {
     use acadrust::entities::{Circle, Insert, Line};
     use acadrust::tables::BlockRecord;
     use acadrust::{DxfWriter, EntityType, Vector3};
+
+    #[test]
+    fn fast_png_matches_skia_for_opaque_and_premultiplied_colors() {
+        for alphas in [[255, 255, 255, 255], [0, 1, 128, 255]] {
+            let mut pixmap = Pixmap::new(2, 2).unwrap();
+            for (pixel, alpha) in pixmap.pixels_mut().iter_mut().zip(alphas) {
+                *pixel = tiny_skia::ColorU8::from_rgba(37, 182, 249, alpha).premultiply();
+            }
+            let decode = |bytes: &[u8]| image::load_from_memory(bytes).unwrap().into_rgba8();
+            let actual = decode(&encode_rgba_png(&pixmap).unwrap());
+            assert_eq!(actual, decode(&pixmap.encode_png().unwrap()));
+            assert_eq!(actual.pixels().map(|p| p[3]).collect::<Vec<_>>(), alphas);
+        }
+    }
 
     #[test]
     fn font_cache_rechecks_fallback_and_same_size_replacements() {
@@ -3395,6 +3383,58 @@ mod tests {
     }
 
     #[test]
+    fn polygon_projection_borrows_safe_rings_and_cuts_large_coordinates() {
+        let rect = [0., 0., 16., 16.];
+        let safe = [(-4., 3.), (4., 8.), (20., 7.)];
+        assert_eq!(clip_polygon_f64(&safe, rect).as_ptr(), safe.as_ptr());
+        let large = [(-1e8, 4.), (1e8, 4.), (1e8, 12.), (-1e8, 12.)];
+        let clipped = clip_polygon_f64(&large, rect);
+        assert_eq!(clipped.len(), 4);
+        for corner in [(0., 4.), (16., 4.), (16., 12.), (0., 12.)] {
+            assert!(clipped.contains(&corner));
+        }
+    }
+
+    #[test]
+    fn clipped_runs_borrow_safe_paths_and_keep_disconnected_strokes_open() {
+        let rect = [0., 0., 16., 16.];
+        let safe = [(-4096., 3.), (4., 8.), (4112., 7.)];
+        for closed in [false, true] {
+            let mut calls = 0;
+            for_each_clipped_run(&safe, closed, rect, |run, close| {
+                assert!(std::ptr::eq(run, &safe[..]));
+                assert_eq!(close, closed);
+                calls += 1;
+            });
+            assert_eq!(calls, 1);
+        }
+        let outside = [(-8192., 4.), (8., 4.), (8192., 4.), (8192., 12.), (-8192., 12.)];
+        let mut runs = Vec::new();
+        for_each_clipped_run(&outside, true, rect, |run, close| {
+            assert!(!close);
+            runs.push(run.to_vec());
+        });
+        assert_eq!(runs, [vec![(0., 4.), (8., 4.), (16., 4.)], vec![(16., 12.), (0., 12.)]]);
+        for empty in [&outside[..0], &outside[..1], &outside[2..4]] {
+            for_each_clipped_run(empty, false, rect, |_, _| panic!("unexpected stroke"));
+        }
+    }
+
+    #[test]
+    fn thin_viewport_keeps_world_bounds_inside_raster() {
+        for (w, h) in [(300., 1.), (1., 300.), (30., 1.), (1., 30.)] {
+            for edge in [64, 512, 2048, 4096] {
+                let vp = Viewport::new((0., 0., w, h), edge, 0.);
+                for (x, y) in [(0., 0.), (w, h)] {
+                    let (u, v) = vp.to_px_f64(x, y);
+                    assert!((0.0..vp.width as f64).contains(&u), "x={u}, width={}", vp.width);
+                    assert!((0.0..vp.height as f64).contains(&v), "y={v}, height={}", vp.height);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn pixel_projection_round_trips_rotated_and_mirrored_bounds() {
         let bounds = (-42.0, -13.0, 54.0, 21.0);
         for max_px in [8, 63, 64, 1057, 4096] {
@@ -3408,6 +3448,15 @@ mod tests {
                         let (wx, wy) = rot_xy(x, y, vp.cos_a, -vp.sin_a);
                         let (px, py) = vp.to_px_f64(wx, wy);
                         assert_eq!(rebuilt.to_px_f64(wx, wy), (px, py));
+                        for (w, h) in [(vp.width, vp.height), (317, 95)] {
+                            let map = vp.pixel_mapping(w, h);
+                            let world = [wx - map.scene_anchor[0], wy - map.scene_anchor[1]];
+                            let expected = [px * w as f64 / vp.width as f64, py * h as f64 / vp.height as f64];
+                            for (i, [a, b]) in map.pixel_basis.iter().enumerate() {
+                                let value = map.pixel_anchor[i] + a * world[0] + b * world[1];
+                                assert!((value - expected[i]).abs() < 1e-9);
+                            }
+                        }
                         assert!((vp.xmin + (px - vp.ox) / vp.scale - x).abs() < 1e-10);
                         assert!((vp.ymax - (py - vp.oy) / vp.scale - y).abs() < 1e-10);
                     }

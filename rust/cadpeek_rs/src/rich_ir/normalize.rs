@@ -27,22 +27,23 @@ use crate::hatch_table::{
     generate_hatch_pattern_segments, MergedTableLayout,
 };
 use crate::render::{
-    append_bulge_arc, build_linetype_tables, build_text_style_font_map, cached_shx_registry,
+    build_linetype_tables, build_text_style_font_map, cached_shx_registry,
     effective_text_rot, is_renderable_ps_viewport,
-    viewport_model_to_paper_mat, Mat2D,
+    Mat2D,
 };
 use crate::{
     build_layer_states, build_text_style_map, cad_text_has_underline, compute_block_bboxes,
     compute_block_bboxes_with_xclip, compute_smart_bbox_unrounded_rs,
     compute_smart_bbox_with_stats,
     detect_ucs_deg, entity_bbox_rotated_indexed, entity_is_visible,
-    expand_insert_boxes_for_smart_bbox, insert_xclip_box_wcs, is_finite_box, ocs_xy,
+    expand_insert_boxes_for_smart_bbox, insert_xclip_box_wcs, is_finite_box,
     resolve_active_layout, resolve_style_wf_h, resolve_table_cell_text,
     rot_xy, text_anchor_ocs, LayerState, SmartBBoxResult,
 };
 use acadrust::entities::attribute_definition::{
     HorizontalAlignment as AttHAlign, VerticalAlignment as AttVAlign,
 };
+use crate::transform::Mat4;
 use acadrust::entities::hatch::HatchStyleType;
 use acadrust::entities::text::{TextHorizontalAlignment, TextVerticalAlignment};
 use acadrust::tables::LineType;
@@ -115,12 +116,12 @@ impl<'a> PreparedLayout<'a> {
         need_bbox: bool,
     ) -> Self {
         let sort_index = SortOrderIndex::build(doc);
-        let ordered_ents = sort_index.ordered_entities(block_record_handle, &ents);
         let ucs_deg = if auto_rotate {
             detect_ucs_deg(doc, &raw_layout, &ents, &layer_states)
         } else {
             0.0
         };
+        let ordered_ents = sort_index.entity_view(block_record_handle, ents.into()).into_owned();
         let do_rot = ucs_deg.abs() > 1.0;
         let rad = -ucs_deg.to_radians();
         let (cos_a, sin_a) = (rad.cos(), rad.sin());
@@ -175,7 +176,6 @@ impl<'a> PreparedLayout<'a> {
                         .unwrap_or(true);
                     if tiny_or_none && xref_map.contains_key(&ins.block_name.to_ascii_lowercase()) {
                         let mut xboxes = Vec::new();
-                        let mut xstack = Vec::new();
                         collect_xref_insert_boxes(
                             doc,
                             ins,
@@ -185,7 +185,6 @@ impl<'a> PreparedLayout<'a> {
                             sin_a,
                             do_rot,
                             0,
-                            &mut xstack,
                             &mut xboxes,
                         );
                         if !xboxes.is_empty() {
@@ -349,45 +348,23 @@ fn expand_sparse_inserts_into_boxes(
 
 /// Sample OCS bulge polyline vertices `(x, y, bulge)` into transformed 2D world coordinates.
 fn sample_ocs_bulge_world(
-    verts: &[(f64, f64, f64)],
+    verts: impl ExactSizeIterator<Item = ([f64; 2], f64)>,
     closed: bool,
     normal: acadrust::types::Vector3,
     elevation: f64,
     px_scale: f64,
-    mat: &Mat2D,
+    world: &Mat4,
 ) -> Vec<[f64; 2]> {
-    let n = verts.len();
-    let segs = if closed { n } else { n - 1 };
-    let tilted = normal.x.abs() >= 1e-6 || normal.y.abs() >= 1e-6;
-    let mir_bulge = if normal.z < -0.999 { -1.0 } else { 1.0 };
-    let mut local_pts: Vec<(f64, f64)> = Vec::with_capacity(n + 8);
-    if tilted {
-        local_pts.push((verts[0].0, verts[0].1));
-        for i in 0..segs {
-            let v0 = verts[i];
-            let v1 = verts[(i + 1) % n];
-            append_bulge_arc(&mut local_pts, (v0.0, v0.1), (v1.0, v1.1), v0.2, px_scale);
-        }
-        for pt in &mut local_pts {
-            *pt = crate::ocs_to_wcs_xy(normal, pt.0, pt.1, elevation);
-        }
-    } else {
-        local_pts.push(ocs_xy(normal.z, verts[0].0, verts[0].1));
-        for i in 0..segs {
-            let v0 = verts[i];
-            let v1 = verts[(i + 1) % n];
-            let p0 = ocs_xy(normal.z, v0.0, v0.1);
-            let p1 = ocs_xy(normal.z, v1.0, v1.1);
-            append_bulge_arc(&mut local_pts, p0, p1, v0.2 * mir_bulge, px_scale);
-        }
-    }
-    local_pts
-        .into_iter()
-        .map(|(x, y)| {
-            let (wx, wy) = mat.apply(x, y);
-            [wx, wy]
-        })
-        .collect()
+    let mut points = Vec::with_capacity(verts.len() + 8);
+    let axes = world.mul(&Mat4::from_ocs_arbitrary_axis(normal));
+    crate::curves::visit_placed_bulge_poly(
+        verts, closed, &axes,
+        |theta, r| ((r * theta * px_scale / 3.0).ceil() as usize).clamp(4, 48),
+        |[x, y]| {
+            points.push(axes.apply_xyz_xy(x, y, elevation).into());
+        },
+    );
+    points
 }
 
 /// Fast smart-bbox finalizer for `inspect_doc_rs` reusing already-collected entity `boxes`
@@ -444,7 +421,6 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
                         .unwrap_or(true);
                     if tiny_or_none {
                         let mut xboxes = Vec::new();
-                        let mut xstack = Vec::new();
                         collect_xref_insert_boxes(
                             doc,
                             ins,
@@ -454,7 +430,6 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
                             sin_a,
                             do_rot,
                             0,
-                            &mut xstack,
                             &mut xboxes,
                         );
                         if !xboxes.is_empty() {
@@ -522,10 +497,11 @@ fn collect_xref_insert_boxes(
     sin_a: f64,
     do_rot: bool,
     depth: usize,
-    stack: &mut Vec<String>,
     out: &mut Vec<(f64, f64, f64, f64)>,
 ) {
-    if crate::check_block_expand(depth, &ins.block_name, stack) != crate::BlockExpandGuard::Allow {
+    // Resolved XREFs already have a canonical file cycle guard.
+    // Each level uses a different document's block names.
+    if crate::check_block_expand(depth, &ins.block_name, &[]) != crate::BlockExpandGuard::Allow {
         return;
     }
     let Some(xref) = xref_map.get(&ins.block_name.to_ascii_lowercase()).copied() else {
@@ -545,19 +521,10 @@ fn collect_xref_insert_boxes(
     } else {
         None
     };
-    let msp_ents: Vec<&EntityType> = xref
-        .doc
-        .block_records
-        .get("*Model_Space")
-        .map(|br| {
-            br.entity_handles
-                .iter()
-                .filter_map(|h| xref.doc.get_entity(*h))
-                .collect()
-        })
-        .unwrap_or_default();
+    let Some(model) = xref.doc.block_records.get("*Model_Space") else {
+        return;
+    };
 
-    stack.push(ins.block_name.clone());
     let insbase = xref.doc.header.model_space_insertion_base;
     let (corner_cells, _) = cad_kernel::expand_insert_corner_cells_se3(
         ins,
@@ -576,13 +543,13 @@ fn collect_xref_insert_boxes(
             ty: ca[5],
         });
 
-        for &xe in &msp_ents {
+        for xe in model.entity_handles.iter().filter_map(|h| xref.doc.get_entity(*h)) {
             if !entity_is_visible(xe, &xref.layer_states) {
                 continue;
             }
             if let Some(sub_ins) = cad_kernel::as_insert(xe) {
                 if child_xref_map.contains_key(&sub_ins.block_name.to_ascii_lowercase()) {
-                    let mut sub_out = Vec::new();
+                    let before = out.len();
                     collect_xref_insert_boxes(
                         &xref.doc,
                         sub_ins,
@@ -592,11 +559,9 @@ fn collect_xref_insert_boxes(
                         sin_a,
                         do_rot,
                         depth + 1,
-                        stack,
-                        &mut sub_out,
+                        out,
                     );
-                    if !sub_out.is_empty() {
-                        out.extend(sub_out);
+                    if out.len() > before {
                         continue;
                     }
                 }
@@ -660,7 +625,6 @@ fn collect_xref_insert_boxes(
             }
         }
     }
-    stack.pop();
 }
 
 // ============================================================================
@@ -789,6 +753,10 @@ struct RichBuildCtx<'a> {
     styles: StyleTable,
     clips: Vec<ClipRegion>,
     primitives: Vec<RichPrimitive>,
+    origins: super::Origins,
+    track_origins: bool,
+    origin_path: usize,
+    trace_path: Vec<String>,
     next_label_group: u32,
     viewport_rendered: bool,
     unsupported_count: usize,
@@ -805,6 +773,15 @@ struct RichBuildCtx<'a> {
 }
 
 impl<'a> RichBuildCtx<'a> {
+    fn skipped(&self, handle: u64, kind: &str, reason: &str) {
+        crate::cad_trace!("render.skip", "path"=>self.trace_path,
+            "handle"=>format!("{handle:X}"), "type"=>kind, "reason"=>reason);
+    }
+
+    fn skip_entity(&self, e: &EntityType, reason: &str) {
+        self.skipped(e.common().handle.value(), crate::dxftype_name(e), reason);
+    }
+
     fn note_unsupported(&mut self, kind: &'static str) {
         self.unsupported_count += 1;
         if !self.unsupported_kinds.contains(&kind) {
@@ -1661,56 +1638,36 @@ impl<'a> RichBuildCtx<'a> {
     fn visit_block(
         &mut self,
         bname: &str,
-        mat: Mat2D,
+        mat: &Mat4,
         parent_color: ResolvedColor,
         parent_lt: &str,
         parent_layer: &str,
         clip_id: Option<u32>,
-        cam: &explode_bridge::OrthoCamera3D,
         depth: usize,
         stack: &mut Vec<String>,
     ) {
+        let skip_block = |reason: &str| {
+            crate::cad_trace!("render.block_skip", "path"=>self.trace_path, "reason"=>reason);
+        };
         match crate::check_block_expand(depth, bname, stack) {
             crate::BlockExpandGuard::Allow => {}
             crate::BlockExpandGuard::DepthExceeded => {
                 self.depth_truncated_count += 1;
-                return;
+                return skip_block("block_depth");
             }
-            crate::BlockExpandGuard::CycleDetected | crate::BlockExpandGuard::EmptyName => {
-                return;
-            }
+            crate::BlockExpandGuard::CycleDetected => return skip_block("block_cycle"),
+            crate::BlockExpandGuard::EmptyName => return skip_block("empty_block_name"),
         }
         let br_opt = self.doc.block_records.get(bname);
+        let base = br_opt.map_or(acadrust::Vector3::ZERO, |br| br.base_point);
+        let eff_mat = mat.mul(&Mat4::translation(-base.x, -base.y, -base.z));
         let is_xref_or_empty = br_opt
             .map(|br| br.flags.is_xref || br.flags.is_xref_overlay || br.entity_handles.is_empty())
             .unwrap_or(true);
         if is_xref_or_empty {
             if let Some(xref) = self.xref_map.get(&bname.to_ascii_lowercase()).copied() {
-                let mut eff_mat = if let Some(br) = br_opt {
-                    if br.base_point.x.abs() > 1e-9 || br.base_point.y.abs() > 1e-9 {
-                        mat.mul(&Mat2D::from_insert(
-                            -br.base_point.x,
-                            -br.base_point.y,
-                            1.0,
-                            1.0,
-                            0.0,
-                        ))
-                    } else {
-                        mat
-                    }
-                } else {
-                    mat
-                };
-                let insbase = xref.doc.header.model_space_insertion_base;
-                if insbase.x.abs() > 1e-12 || insbase.y.abs() > 1e-12 {
-                    eff_mat = eff_mat.mul(&Mat2D::from_insert(
-                        -insbase.x,
-                        -insbase.y,
-                        1.0,
-                        1.0,
-                        0.0,
-                    ));
-                }
+                let ib = xref.doc.header.model_space_insertion_base;
+                let eff_mat = eff_mat.mul(&Mat4::translation(-ib.x, -ib.y, -ib.z));
                 let child_xref_map: HashMap<String, &'a ResolvedXref> = xref
                     .children
                     .iter()
@@ -1758,26 +1715,28 @@ impl<'a> RichBuildCtx<'a> {
                 self.layer_states = &xref.layer_states;
                 self.global_lt_scale = xref.doc.header.linetype_scale.abs().max(1e-4);
 
-                stack.push(bname.to_string());
                 if let Some(mbr) = xref.doc.block_records.get("*Model_Space") {
-                    let ordered = self.sort_index.ordered_handles(mbr.handle, &mbr.entity_handles);
-                    for h in ordered {
+                    let mut child_stack = Vec::new();
+                    let ordered = self.sort_index.handle_view(mbr.handle, &mbr.entity_handles);
+                    for &h in ordered.iter() {
                         if let Some(xe) = xref.doc.get_entity(h) {
                             self.visit_entity(
                                 xe,
-                                eff_mat,
+                                &eff_mat,
                                 parent_color,
                                 parent_lt,
                                 parent_layer,
                                 clip_id,
-                                cam,
                                 depth + 1,
-                                stack,
+                                &mut child_stack,
                             );
+                        } else {
+                            self.skipped(h.value(), "UNKNOWN", "missing_block_child");
                         }
                     }
+                } else {
+                    skip_block("missing_xref_model_space");
                 }
-                stack.pop();
 
                 self.doc = old_doc;
                 self.decode_ctx = old_decode_ctx;
@@ -1797,34 +1756,31 @@ impl<'a> RichBuildCtx<'a> {
         }
 
         let Some(br) = br_opt else {
-            return;
+            return skip_block("unresolved_block");
         };
-        let eff_mat = if br.base_point.x.abs() > 1e-9 || br.base_point.y.abs() > 1e-9 {
-            mat.mul(&Mat2D::from_insert(
-                -br.base_point.x,
-                -br.base_point.y,
-                1.0,
-                1.0,
-                0.0,
-            ))
-        } else {
-            mat
-        };
-        let ordered = self.sort_index.ordered_handles(br.handle, &br.entity_handles);
+        if br.entity_handles.is_empty() {
+            return skip_block(if br.flags.is_xref || br.flags.is_xref_overlay {
+                "unresolved_xref"
+            } else {
+                "empty_block"
+            });
+        }
+        let ordered = self.sort_index.handle_view(br.handle, &br.entity_handles);
         stack.push(bname.to_string());
-        for h in ordered {
+        for &h in ordered.iter() {
             if let Some(be) = self.doc.get_entity(h) {
                 self.visit_entity(
                     be,
-                    eff_mat,
+                    &eff_mat,
                     parent_color,
                     parent_lt,
                     parent_layer,
                     clip_id,
-                    cam,
                     depth + 1,
                     stack,
                 );
+            } else {
+                self.skipped(h.value(), "UNKNOWN", "missing_block_child");
             }
         }
         stack.pop();
@@ -1834,25 +1790,49 @@ impl<'a> RichBuildCtx<'a> {
     fn visit_entity(
         &mut self,
         e: &EntityType,
-        mat: Mat2D,
+        mat: &Mat4,
         parent_color: ResolvedColor,
         parent_lt: &str,
         parent_layer: &str,
         clip_id: Option<u32>,
-        cam: &explode_bridge::OrthoCamera3D,
+        depth: usize,
+        stack: &mut Vec<String>,
+    ) {
+        let start = self.primitives.len();
+        let n = self.origins.ranges.len();
+        self.emit_entity(e, mat, parent_color, parent_lt, parent_layer, clip_id, depth, stack);
+        let end = self.primitives.len();
+        crate::cad_trace!("render.visit", "handle"=>format!("{:X}", e.common().handle.value()),
+            "type"=>crate::dxftype_name(e), "path"=>self.trace_path, "primitives"=>end-start);
+        // Never attribute nested emissions or synthetic null handles to their container.
+        if self.track_origins && start < end && n == self.origins.ranges.len() && !cad_kernel::is_insert(e)
+            && !e.common().handle.is_null()
+        {
+            self.origins.ranges.push((start..end, e.common().handle.value(), self.origin_path));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_entity(
+        &mut self,
+        e: &EntityType,
+        mat: &Mat4,
+        parent_color: ResolvedColor,
+        parent_lt: &str,
+        parent_layer: &str,
+        clip_id: Option<u32>,
         depth: usize,
         stack: &mut Vec<String>,
     ) {
         if depth > crate::MAX_BLOCK_DEPTH {
             self.depth_truncated_count += 1;
-            return;
+            return self.skip_entity(e, "block_depth");
         }
         let c = e.common();
         if c.invisible {
-            return;
+            return self.skip_entity(e, "entity_hidden");
         }
-        let eff_layer: String =
-            cad_kernel::effective_child_layer(&c.layer, parent_layer, depth).to_string();
+        let eff_layer = cad_kernel::effective_child_layer(&c.layer, parent_layer, depth);
         let eff_layer_lower = eff_layer.to_ascii_lowercase();
         if !self
             .layer_states
@@ -1860,37 +1840,29 @@ impl<'a> RichBuildCtx<'a> {
             .map(|ls| ls.visible)
             .unwrap_or(true)
         {
-            return;
+            return self.skip_entity(e, "layer_hidden");
         }
         if !self.vp_frozen_layers.is_empty() && self.vp_frozen_layers.contains(&eff_layer_lower) {
-            return;
+            return self.skip_entity(e, "viewport_frozen");
         }
         if let Some(ref lf) = self.layer_filter {
             if !cad_kernel::is_insert(e) && !lf.contains(&eff_layer_lower) {
-                return;
+                return self.skip_entity(e, "layer_filter");
             }
         }
 
         // Annotative scale visibility & full 2D affine placement override (shift + rotation + scale)
         // shared with `scene_ir` & `inspect`.
-        let mut mat = mat;
         let Some(anno_mat) = crate::scene_ir::evaluate_entity_annotative_mat2d(
             self.doc,
             e,
             self.anno_active_scale_name.as_str(),
         ) else {
-            return;
+            return self.skip_entity(e, "annotation_scale");
         };
-        if !anno_mat.is_identity() {
-            mat = mat.mul(&Mat2D {
-                a: anno_mat.a,
-                b: anno_mat.b,
-                c: anno_mat.c,
-                d: anno_mat.d,
-                tx: anno_mat.tx,
-                ty: anno_mat.ty,
-            });
-        }
+        let world = if anno_mat.is_identity() { *mat } else { mat.mul(&anno_mat.embedded()) };
+        let [a, b, yx, d, tx, ty] = world.to_affine2d();
+        let mat = Mat2D { a, b, c: yx, d, tx, ty };
 
         // Fast skip for `labels-json` text-only mode
         if self.text_only
@@ -1906,7 +1878,7 @@ impl<'a> RichBuildCtx<'a> {
                     | EntityType::Tolerance(_)
             )
         {
-            return;
+            return self.skip_entity(e, "text_only");
         }
 
         let eff_layer_states = if self.vp_layer_overrides.is_empty() {
@@ -1930,7 +1902,7 @@ impl<'a> RichBuildCtx<'a> {
         let world_lt_scale = (c.linetype_scale.abs().max(1e-4) * self.global_lt_scale * self.vp_lt_scale)
             .clamp(1e-4, 1e6);
         let style_id = self.styles.intern_ref(
-            &eff_layer,
+            eff_layer,
             eff_color,
             alpha_u8,
             lw_mm_x100,
@@ -1947,15 +1919,13 @@ impl<'a> RichBuildCtx<'a> {
 
         match e {
             EntityType::Line(l) => {
-                let (x0, y0) = cam.project(l.start.x, l.start.y, l.start.z);
-                let (x1, y1) = cam.project(l.end.x, l.end.y, l.end.z);
-                let p0 = mat.apply(x0, y0);
-                let p1 = mat.apply(x1, y1);
+                let p0 = world.apply_xyz_xy(l.start.x, l.start.y, l.start.z);
+                let p1 = world.apply_xyz_xy(l.end.x, l.end.y, l.end.z);
                 if self.subpixel_cull
                     && (p1.0 - p0.0).abs() * self.px_per_unit < 0.3
                     && (p1.1 - p0.1).abs() * self.px_per_unit < 0.3
                 {
-                    return;
+                    return self.skip_entity(e, "subpixel");
                 }
                 self.emit_polyline_with_linetype(
                     vec![[p0.0, p0.1], [p1.0, p1.1]],
@@ -1970,7 +1940,7 @@ impl<'a> RichBuildCtx<'a> {
             }
             EntityType::LwPolyline(lp) => {
                 if lp.vertices.len() < 2 {
-                    return;
+                    return self.skip_entity(e, "insufficient_polyline_geometry");
                 }
                 let has_var_w = lp
                     .vertices
@@ -1982,13 +1952,7 @@ impl<'a> RichBuildCtx<'a> {
                         .vertices
                         .iter()
                         .map(|v| {
-                            let (ox, oy) = crate::ocs_to_wcs_xy(
-                                lp.normal,
-                                v.location.x,
-                                v.location.y,
-                                lp.elevation,
-                            );
-                            let (wx, wy) = mat.apply(ox, oy);
+                            let (wx, wy) = world.apply_ocs_xy(lp.normal, v.location.x, v.location.y, lp.elevation);
                             (wx, wy, v.start_width * mat_scale, v.end_width * mat_scale)
                         })
                         .collect();
@@ -2021,18 +1985,13 @@ impl<'a> RichBuildCtx<'a> {
                     });
                     return;
                 }
-                let raw_verts: Vec<(f64, f64, f64)> = lp
-                    .vertices
-                    .iter()
-                    .map(|v| (v.location.x, v.location.y, v.bulge))
-                    .collect();
                 let world_pts = sample_ocs_bulge_world(
-                    &raw_verts,
+                    lp.vertices.iter().map(|v| ([v.location.x, v.location.y], v.bulge)),
                     lp.is_closed,
                     lp.normal,
                     lp.elevation,
                     px_scale,
-                    &mat,
+                    &world,
                 );
                 let cw_world = if lp.constant_width > 1e-6 {
                     lp.constant_width * mat_scale
@@ -2052,21 +2011,16 @@ impl<'a> RichBuildCtx<'a> {
             }
             EntityType::Polyline2D(p) => {
                 if p.vertices.len() < 2 {
-                    return;
+                    return self.skip_entity(e, "insufficient_polyline_geometry");
                 }
                 let closed = p.flags.is_closed();
-                let raw_verts: Vec<(f64, f64, f64)> = p
-                    .vertices
-                    .iter()
-                    .map(|v| (v.location.x, v.location.y, v.bulge))
-                    .collect();
                 let wpts = sample_ocs_bulge_world(
-                    &raw_verts,
+                    p.vertices.iter().map(|v| ([v.location.x, v.location.y], v.bulge)),
                     closed,
                     p.normal,
                     p.elevation,
                     px_scale,
-                    &mat,
+                    &world,
                 );
                 self.emit_polyline_with_linetype(
                     wpts,
@@ -2081,14 +2035,13 @@ impl<'a> RichBuildCtx<'a> {
             }
             EntityType::Polyline3D(p) => {
                 if p.vertices.len() < 2 {
-                    return;
+                    return self.skip_entity(e, "insufficient_polyline_geometry");
                 }
                 let wpts: Vec<[f64; 2]> = p
                     .vertices
                     .iter()
                     .map(|v| {
-                        let (px, py) = cam.project(v.position.x, v.position.y, v.position.z);
-                        let (wx, wy) = mat.apply(px, py);
+                        let (wx, wy) = world.apply_xyz_xy(v.position.x, v.position.y, v.position.z);
                         [wx, wy]
                     })
                     .collect();
@@ -2105,13 +2058,13 @@ impl<'a> RichBuildCtx<'a> {
             }
             EntityType::Polyline(p) => {
                 if p.vertices.len() < 2 {
-                    return;
+                    return self.skip_entity(e, "insufficient_polyline_geometry");
                 }
                 let wpts: Vec<[f64; 2]> = p
                     .vertices
                     .iter()
                     .map(|v| {
-                        let (wx, wy) = mat.apply(v.location.x, v.location.y);
+                        let (wx, wy) = world.apply_xyz_xy(v.location.x, v.location.y, v.location.z);
                         [wx, wy]
                     })
                     .collect();
@@ -2130,29 +2083,28 @@ impl<'a> RichBuildCtx<'a> {
                 let r = ci.radius.abs();
                 let r_px = r * px_scale;
                 if self.subpixel_cull && r_px < 0.25 {
-                    return;
+                    return self.skip_entity(e, "subpixel");
                 }
-                let tilted = ci.normal.x.abs() >= 1e-6 || ci.normal.y.abs() >= 1e-6;
-                let (cx, cy) = ocs_xy(ci.normal.z, ci.center.x, ci.center.y);
-                let sx = mat.a.hypot(mat.c);
-                let sy = mat.b.hypot(mat.d);
-                let scale_ref = sx.max(sy).max(1e-9);
-                let col_dot = mat.a * mat.b + mat.c * mat.d;
-                // Strict 2D similarity (conformal) check: equal column norms AND orthogonal columns!
-                // Prevents sheared circles (`S(2,1) * R(45°)`) from being drawn as circles.
+                let Some(arc) = world.project_circle(ci.center, ci.radius, ci.normal, 0., TAU) else {
+                    self.note_unsupported("CIRCLE");
+                    return self.skip_entity(e, "invalid_conic");
+                };
+                let sx = arc.u.0.hypot(arc.u.1);
+                let sy = arc.v.0.hypot(arc.v.1);
+                let scale_ref = sx.max(sy);
+                let dot = arc.u.0 * arc.v.0 + arc.u.1 * arc.v.1;
                 let uniform_scale = (sx - sy).abs() <= 1e-6 * scale_ref
-                    && col_dot.abs() <= 1e-6 * scale_ref * scale_ref;
+                    && dot.abs() <= 1e-6 * scale_ref * scale_ref;
                 let is_complex_lt = self.expand_complex_linetypes
                     && self
                         .complex_linetypes
                         .get(&lt_name.to_ascii_lowercase())
                         .map(|lt| linetype::is_complex_linetype(lt))
                         .unwrap_or(false);
-                if uniform_scale && !is_complex_lt && !tilted {
-                    let (wcx, wcy) = mat.apply(cx, cy);
+                if uniform_scale && !is_complex_lt {
                     self.primitives.push(RichPrimitive::Circle {
-                        center: [wcx, wcy],
-                        radius: r * sx,
+                        center: arc.center.into(),
+                        radius: sx,
                         style: style_id,
                         width_mul: 1.0,
                         force_solid: false,
@@ -2160,22 +2112,7 @@ impl<'a> RichBuildCtx<'a> {
                     });
                 } else {
                     let steps = ((r_px * TAU / 3.0).ceil() as usize).clamp(12, 72);
-                    let mut pts = Vec::with_capacity(steps);
-                    for s in 0..steps {
-                        let a = TAU * (s as f64) / (steps as f64);
-                        let (ox, oy) = if tilted {
-                            crate::ocs_to_wcs_xy(
-                                ci.normal,
-                                ci.center.x + r * a.cos(),
-                                ci.center.y + r * a.sin(),
-                                ci.center.z,
-                            )
-                        } else {
-                            (cx + r * a.cos(), cy + r * a.sin())
-                        };
-                        let (wx, wy) = mat.apply(ox, oy);
-                        pts.push([wx, wy]);
-                    }
+                    let pts = arc.samples(steps, false).map(Into::into).collect();
                     self.emit_polyline_with_linetype(
                         pts,
                         true,
@@ -2189,27 +2126,16 @@ impl<'a> RichBuildCtx<'a> {
                 }
             }
             EntityType::Arc(ar) => {
-                let r = ar.radius.abs();
-                let Some(sweep) = crate::transform::positive_sweep(ar.start_angle, ar.end_angle) else {
-                    return;
+                let Some(arc) = world.project_circle(ar.center, ar.radius, ar.normal, ar.start_angle, ar.end_angle) else {
+                    self.note_unsupported("ARC");
+                    return self.skip_entity(e, "invalid_conic");
                 };
-                let arc_px = r * sweep * px_scale;
+                let arc_px = ar.radius.abs() * arc.sweep * px_scale;
                 if self.subpixel_cull && arc_px < 0.3 {
-                    return;
+                    return self.skip_entity(e, "subpixel");
                 }
                 let steps = ((arc_px / 3.0).ceil() as usize).clamp(6, 64);
-                let mut pts = Vec::with_capacity(steps + 1);
-                for s in 0..=steps {
-                    let a = ar.start_angle + sweep * (s as f64) / (steps as f64);
-                    let (ox, oy) = crate::ocs_to_wcs_xy(
-                        ar.normal,
-                        ar.center.x + r * a.cos(),
-                        ar.center.y + r * a.sin(),
-                        ar.center.z,
-                    );
-                    let (wx, wy) = mat.apply(ox, oy);
-                    pts.push([wx, wy]);
-                }
+                let pts = arc.samples(steps, true).map(Into::into).collect();
                 self.emit_polyline_with_linetype(
                     pts,
                     false,
@@ -2222,15 +2148,12 @@ impl<'a> RichBuildCtx<'a> {
                 );
             }
             EntityType::Ellipse(el) => {
-                let Some(arc) = crate::transform::Mat4::IDENTITY.project_ellipse(el) else {
-                    return;
+                let Some(arc) = world.project_ellipse(el) else {
+                    return self.skip_entity(e, "invalid_conic");
                 };
                 let radius = arc.u.0.hypot(arc.u.1).max(arc.v.0.hypot(arc.v.1));
-                let steps = ((radius * arc.sweep * px_scale / 3.0).ceil() as usize).clamp(12, 72);
-                let pts = arc.samples(steps, !arc.full()).map(|(x, y)| {
-                    let (mx, my) = mat.apply(x, y);
-                    [mx, my]
-                }).collect();
+                let steps = ((radius * arc.sweep * self.px_per_unit / 3.0).ceil() as usize).clamp(12, 72);
+                let pts = arc.samples(steps, !arc.full()).map(Into::into).collect();
                 self.emit_polyline_with_linetype(
                     pts,
                     arc.full(),
@@ -2243,10 +2166,7 @@ impl<'a> RichBuildCtx<'a> {
                 );
             }
             EntityType::Spline(sp) => {
-                if let Ok(trace) = crate::curves::trace_spline(sp, |p| {
-                    let (wx, wy) = mat.apply(p.x, p.y);
-                    acadrust::Vector3::new(wx, wy, p.z)
-                }) {
+                if let Ok(trace) = crate::curves::trace_spline(sp, |p| world.transform_point(p)) {
                     for part in trace.parts {
                         if part.points.len() >= 2 {
                             let wpts: Vec<[f64; 2]> =
@@ -2271,12 +2191,11 @@ impl<'a> RichBuildCtx<'a> {
                     for sub in &exploded {
                         self.visit_entity(
                             sub,
-                            mat,
+                            &world,
                             eff_color,
                             &lt_name,
-                            &eff_layer,
+                            eff_layer,
                             clip_id,
-                            cam,
                             depth + 1,
                             stack,
                         );
@@ -2304,16 +2223,10 @@ impl<'a> RichBuildCtx<'a> {
             }
             EntityType::Solid(so) => {
                 // AutoCAD SOLID uses bow-tie order: 1, 2, 4, 3
-                let p0 = crate::ocs_to_wcs_xy(so.normal, so.first_corner.x, so.first_corner.y, so.first_corner.z);
-                let p1 = crate::ocs_to_wcs_xy(so.normal, so.second_corner.x, so.second_corner.y, so.second_corner.z);
-                let p2 = crate::ocs_to_wcs_xy(so.normal, so.fourth_corner.x, so.fourth_corner.y, so.fourth_corner.z);
-                let p3 = crate::ocs_to_wcs_xy(so.normal, so.third_corner.x, so.third_corner.y, so.third_corner.z);
-                let w0 = mat.apply(p0.0, p0.1);
-                let w1 = mat.apply(p1.0, p1.1);
-                let w2 = mat.apply(p2.0, p2.1);
-                let w3 = mat.apply(p3.0, p3.1);
+                let corners = [so.first_corner, so.second_corner, so.fourth_corner, so.third_corner];
+                let ring = corners.into_iter().map(|p| world.apply_ocs_xy(so.normal, p.x, p.y, p.z).into()).collect();
                 self.primitives.push(RichPrimitive::FilledContours {
-                    contours: vec![vec![[w0.0, w0.1], [w1.0, w1.1], [w2.0, w2.1], [w3.0, w3.1]]],
+                    contours: vec![ring],
                     fill_rule: RichFillRule::EvenOdd,
                     use_fill_palette: true,
                     alpha_override: None,
@@ -2349,7 +2262,7 @@ impl<'a> RichBuildCtx<'a> {
             }
             EntityType::Hatch(h) => {
                 if self.subpixel_cull && h.paths.len() > 2048 {
-                    return;
+                    return self.skip_entity(e, "hatch_path_limit");
                 }
                 let polydisplay = if h.is_mpolygon {
                     self.doc
@@ -2358,35 +2271,9 @@ impl<'a> RichBuildCtx<'a> {
                 } else {
                     None
                 };
-                let (mp_dx, mp_dy) = if h.is_mpolygon {
-                    (h.mpolygon_x_direction.x, h.mpolygon_x_direction.y)
-                } else {
-                    (0.0, 0.0)
-                };
-                let mut wcs_xmin = f64::INFINITY;
-                let mut wcs_ymin = f64::INFINITY;
-                let mut wcs_xmax = f64::NEG_INFINITY;
-                let mut wcs_ymax = f64::NEG_INFINITY;
-                let loops: Vec<Vec<[f64; 2]>> = crate::hatch_boundary_loops_2d(h)
-                    .into_iter()
-                    .take(2048)
-                    .filter_map(|ring| {
-                        let pts: Vec<[f64; 2]> = ring
-                            .into_iter()
-                            .map(|(ox, oy)| {
-                                let tx = ox + mp_dx;
-                                let ty = oy + mp_dy;
-                                wcs_xmin = wcs_xmin.min(tx);
-                                wcs_ymin = wcs_ymin.min(ty);
-                                wcs_xmax = wcs_xmax.max(tx);
-                                wcs_ymax = wcs_ymax.max(ty);
-                                let (wx, wy) = mat.apply(tx, ty);
-                                [wx, wy]
-                            })
-                            .collect();
-                        (pts.len() >= 3).then_some(pts)
-                    })
-                    .collect();
+                let plane = crate::hatch_plane(h, &world);
+                let mut loops = crate::hatch_boundary_loops(&h.paths, &plane, 2048);
+                loops.retain(|ring| ring.len() >= 3);
                 // For `MPOLYGON`, stroke boundary loops + `mpolygon_invalid_loops` unless `POLYDISPLAY == 1` (fill only).
                 if h.is_mpolygon && polydisplay != Some(1) {
                     for ring in &loops {
@@ -2402,16 +2289,7 @@ impl<'a> RichBuildCtx<'a> {
                         });
                     }
                     if !h.mpolygon_invalid_loops.is_empty() {
-                        let mut inv_h = h.as_ref().clone();
-                        inv_h.paths = h.mpolygon_invalid_loops.clone();
-                        for ring in crate::hatch_boundary_loops_2d(&inv_h).into_iter().take(512) {
-                            let pts: Vec<[f64; 2]> = ring
-                                .into_iter()
-                                .map(|(ox, oy)| {
-                                    let (wx, wy) = mat.apply(ox + mp_dx, oy + mp_dy);
-                                    [wx, wy]
-                                })
-                                .collect();
+                        for pts in crate::hatch_boundary_loops(&h.mpolygon_invalid_loops, &plane, 512) {
                             if pts.len() >= 2 {
                                 self.primitives.push(RichPrimitive::StrokePolyline {
                                     pts,
@@ -2428,9 +2306,18 @@ impl<'a> RichBuildCtx<'a> {
                     }
                 }
                 if !loops.is_empty() && !(h.is_mpolygon && polydisplay == Some(2)) {
-                    let fill_rule = match h.style {
-                        HatchStyleType::Ignore => RichFillRule::Winding,
-                        _ => RichFillRule::EvenOdd,
+                    if h.style != HatchStyleType::Normal && loops.len() > 1 {
+                        loops = crate::scene_ir::hatch_fill_paths(
+                            loops.into_iter().map(std::borrow::Cow::Owned).collect(), h.style,
+                        );
+                        if loops.is_empty() {
+                            return self.skip_entity(e, "empty_hatch_fill");
+                        }
+                    }
+                    let fill_rule = if h.style == HatchStyleType::Ignore {
+                        RichFillRule::Winding
+                    } else {
+                        RichFillRule::EvenOdd
                     };
                     let mp_solid = h.is_mpolygon
                         && (h.is_solid || h.pattern.name.trim().eq_ignore_ascii_case("SOLID"));
@@ -2452,16 +2339,8 @@ impl<'a> RichBuildCtx<'a> {
                                         self.layer_states,
                                         parent_color,
                                     );
-                                    let (ox0, oy0) =
-                                        crate::ocs_to_wcs_xy(h.normal, 0.0, 0.0, h.elevation);
-                                    let (ox1, oy1) = crate::ocs_to_wcs_xy(
-                                        h.normal,
-                                        h.gradient_color.angle.cos(),
-                                        h.gradient_color.angle.sin(),
-                                        h.elevation,
-                                    );
-                                    let w0 = mat.apply(ox0, oy0);
-                                    let w1 = mat.apply(ox1, oy1);
+                                    let w0 = plane.apply_xy(0., 0.);
+                                    let w1 = plane.apply_xy(h.gradient_color.angle.cos(), h.gradient_color.angle.sin());
                                     let world_ang = (w1.1 - w0.1).atan2(w1.0 - w0.0);
                                     gradient_meta = Some(GradientFillMeta {
                                         color0: gc0,
@@ -2470,7 +2349,7 @@ impl<'a> RichBuildCtx<'a> {
                                     });
                                 }
                                 self.styles.intern(StyleEntry {
-                                    layer_name: eff_layer.clone(),
+                                    layer_name: eff_layer.to_owned(),
                                     color: gc0,
                                     alpha: alpha_u8,
                                     lineweight_mm_x100: lw_mm_x100,
@@ -2485,7 +2364,7 @@ impl<'a> RichBuildCtx<'a> {
                                     parent_color,
                                 );
                                 self.styles.intern(StyleEntry {
-                                    layer_name: eff_layer.clone(),
+                                    layer_name: eff_layer.to_owned(),
                                     color: mp_col,
                                     alpha: alpha_u8,
                                     lineweight_mm_x100: lw_mm_x100,
@@ -2519,23 +2398,9 @@ impl<'a> RichBuildCtx<'a> {
                                     let by = pl.base_point.y;
                                     let dx = pl.angle.cos();
                                     let dy = pl.angle.sin();
-                                    let (obx, oby) =
-                                        crate::ocs_to_wcs_xy(h.normal, bx, by, h.elevation);
-                                    let (odx, ody) = crate::ocs_to_wcs_xy(
-                                        h.normal,
-                                        bx + dx,
-                                        by + dy,
-                                        h.elevation,
-                                    );
-                                    let (oox, ooy) = crate::ocs_to_wcs_xy(
-                                        h.normal,
-                                        bx + pl.offset.x,
-                                        by + pl.offset.y,
-                                        h.elevation,
-                                    );
-                                    let wb = mat.apply(obx, oby);
-                                    let wd = mat.apply(odx, ody);
-                                    let wo = mat.apply(oox, ooy);
+                                    let wb = plane.apply_xy(bx, by);
+                                    let wd = plane.apply_xy(bx + dx, by + dy);
+                                    let wo = plane.apply_xy(bx + pl.offset.x, by + pl.offset.y);
                                     let ux = wd.0 - wb.0;
                                     let uy = wd.1 - wb.1;
                                     let ulen = ux.hypot(uy);
@@ -2570,20 +2435,16 @@ impl<'a> RichBuildCtx<'a> {
                             .saturating_sub(self.hatch_segments_total)
                             .min(3500);
                         if rem_hatch_segs > 0 {
-                            if let Some(pat_segs) = generate_hatch_pattern_segments(
+                            if let Some(segments) = generate_hatch_pattern_segments(
                                 h,
-                                (wcs_xmin, wcs_ymin, wcs_xmax, wcs_ymax),
-                                px_scale,
+                                loops.iter().flatten().fold(
+                                    (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
+                                    |(a,b,c,d), &[x,y]| (a.min(x), b.min(y), c.max(x), d.max(y)),
+                                ),
+                                self.px_per_unit,
                                 rem_hatch_segs,
+                                &world,
                             ) {
-                                let segments: Vec<([f64; 2], [f64; 2])> = pat_segs
-                                    .into_iter()
-                                    .map(|((x0, y0), (x1, y1))| {
-                                        let w0 = mat.apply(x0, y0);
-                                        let w1 = mat.apply(x1, y1);
-                                        ([w0.0, w0.1], [w1.0, w1.1])
-                                    })
-                                    .collect();
                                 if !segments.is_empty() {
                                     self.hatch_segments_total =
                                         self.hatch_segments_total.saturating_add(segments.len());
@@ -2767,12 +2628,11 @@ impl<'a> RichBuildCtx<'a> {
                     self.parent_alpha = alpha_u8;
                     self.visit_block(
                         bname,
-                        mat,
+                        &world,
                         eff_color,
                         &lt_name,
-                        &eff_layer,
+                        eff_layer,
                         clip_id,
-                        cam,
                         depth,
                         stack,
                     );
@@ -2784,12 +2644,11 @@ impl<'a> RichBuildCtx<'a> {
                         for sub in &exploded {
                             self.visit_entity(
                                 sub,
-                                mat,
+                                &world,
                                 eff_color,
                                 &lt_name,
-                                &eff_layer,
+                                eff_layer,
                                 clip_id,
-                                cam,
                                 depth + 1,
                                 stack,
                             );
@@ -2839,23 +2698,17 @@ impl<'a> RichBuildCtx<'a> {
                         .map(|br| !br.entity_handles.is_empty())
                         .unwrap_or(false);
                 if has_blk {
-                    let tmat = mat.mul(&Mat2D::from_insert(
-                        tb.insertion_point.x,
-                        tb.insertion_point.y,
-                        1.0,
-                        1.0,
-                        0.0,
-                    ));
+                    let p = tb.insertion_point;
+                    let tmat = world.mul(&Mat4::translation(p.x, p.y, p.z));
                     let prev_alpha = self.parent_alpha;
                     self.parent_alpha = alpha_u8;
                     self.visit_block(
                         &tb.block_name,
-                        tmat,
+                        &tmat,
                         eff_color,
                         &lt_name,
-                        &eff_layer,
+                        eff_layer,
                         clip_id,
-                        cam,
                         depth,
                         stack,
                     );
@@ -3052,7 +2905,7 @@ impl<'a> RichBuildCtx<'a> {
                 let layout = super::text_layout::layout(m, &decoded, base_h, base_wf, self.layout_font);
                 if layout.incomplete {
                     self.note_unsupported("MTEXT_RUN_LIMIT");
-                    return;
+                    return self.skip_entity(e, "mtext_run_limit");
                 }
                 let rotation = m.dwg_x_direction
                     .filter(|dir| dir.x.abs() + dir.y.abs() > 1e-12)
@@ -3069,7 +2922,7 @@ impl<'a> RichBuildCtx<'a> {
                 for (i, run) in layout.runs.into_iter().enumerate() {
                     let style = if let Some(color) = run.color() {
                         let color = resolve_entity_color(color, &eff_layer_lower, eff_layer_states, parent_color);
-                        self.styles.intern_ref(&eff_layer, color, alpha_u8, lw_mm_x100, "continuous", 1000)
+                        self.styles.intern_ref(eff_layer, color, alpha_u8, lw_mm_x100, "continuous", 1000)
                     } else {
                         style_id
                     };
@@ -3103,7 +2956,7 @@ impl<'a> RichBuildCtx<'a> {
             }
             EntityType::AttributeEntity(att) => {
                 if att.flags.invisible {
-                    return;
+                    return self.skip_entity(e, "attribute_hidden");
                 }
                 let underlined = cad_text_has_underline(&att.value);
                 let txt = self.decode_ctx.extract_attrib_text(
@@ -3171,89 +3024,86 @@ impl<'a> RichBuildCtx<'a> {
             EntityType::AttributeDefinition(attdef) => {
                 // Standalone template ATTDEF (depth == 0) OR constant ATTDEF instantiated inside an INSERT
                 // (`flags.constant && !flags.invisible`, where AutoCAD never emits a separate ATTRIB).
-                let is_const_inst = depth > 0 && attdef.flags.constant && !attdef.flags.invisible;
-                let is_top_tpl = depth == 0 && !attdef.flags.invisible;
-                if is_const_inst || is_top_tpl {
-                    let raw_val = if is_const_inst {
-                        &attdef.default_value
-                    } else if !attdef.default_value.trim().is_empty() {
-                        &attdef.default_value
-                    } else {
-                        &attdef.tag
+                let is_const_inst = depth > 0;
+                let raw_val = match crate::scene_ir::attdef_value(attdef, is_const_inst) {
+                    Ok(value) => value,
+                    Err(reason) => return self.skip_entity(e, reason),
+                };
+                let underlined = cad_text_has_underline(raw_val);
+                let txt = if is_const_inst || !attdef.default_value.trim().is_empty() || attdef.embedded_mtext.is_some() {
+                    self.decode_ctx.extract_attdef_text(
+                        self.doc,
+                        attdef,
+                        self.style_font_name(&attdef.text_style),
+                        raw_val,
+                    )
+                } else {
+                    self.decode_ctx
+                        .decode_text(&attdef.tag, self.style_font_name(&attdef.text_style))
+                        .trim()
+                        .to_string()
+                };
+                if txt.is_empty() {
+                    return self.skip_entity(e, "empty_text");
+                }
+                {
+                    let (wf, eff_h) = resolve_style_wf_h(
+                        &self.text_styles,
+                        &attdef.text_style,
+                        Some(attdef.width_factor),
+                        attdef.height,
+                        0.88,
+                    );
+                    let v_align = match attdef.vertical_alignment {
+                        AttVAlign::Top => 1.0f32,
+                        AttVAlign::Middle => 0.5f32,
+                        _ => 0.0f32,
                     };
-                    let underlined = cad_text_has_underline(raw_val);
-                    let txt = if is_const_inst || !attdef.default_value.trim().is_empty() || attdef.embedded_mtext.is_some() {
-                        self.decode_ctx.extract_attdef_text(
-                            self.doc,
-                            attdef,
-                            self.style_font_name(&attdef.text_style),
-                            raw_val,
-                        )
-                    } else {
-                        self.decode_ctx
-                            .decode_text(&attdef.tag, self.style_font_name(&attdef.text_style))
-                            .trim()
-                            .to_string()
-                    };
-                    if !txt.is_empty() {
-                        let (wf, eff_h) = resolve_style_wf_h(
-                            &self.text_styles,
-                            &attdef.text_style,
-                            Some(attdef.width_factor),
-                            attdef.height,
-                            0.88,
-                        );
-                        let v_align = match attdef.vertical_alignment {
-                            AttVAlign::Top => 1.0f32,
-                            AttVAlign::Middle => 0.5f32,
-                            _ => 0.0f32,
-                        };
-                        let (align_x, align_y, use_ap) = match attdef.horizontal_alignment {
-                            AttHAlign::Center => (0.5f32, v_align, true),
-                            AttHAlign::Middle => (0.5f32, 0.5f32, true),
-                            AttHAlign::Right => (1.0f32, v_align, true),
-                            _ => (
-                                0.0f32,
-                                v_align,
-                                matches!(
-                                    attdef.vertical_alignment,
-                                    AttVAlign::Top | AttVAlign::Middle
-                                ),
+                    let (align_x, align_y, use_ap) = match attdef.horizontal_alignment {
+                        AttHAlign::Center => (0.5f32, v_align, true),
+                        AttHAlign::Middle => (0.5f32, 0.5f32, true),
+                        AttHAlign::Right => (1.0f32, v_align, true),
+                        _ => (
+                            0.0f32,
+                            v_align,
+                            matches!(
+                                attdef.vertical_alignment,
+                                AttVAlign::Top | AttVAlign::Middle
                             ),
-                        };
-                        let ap_ok = use_ap
-                            && (attdef.alignment_point.x.abs() > 1e-6
-                                || attdef.alignment_point.y.abs() > 1e-6);
-                        let pt = if ap_ok {
-                            attdef.alignment_point
-                        } else {
-                            attdef.insertion_point
-                        };
-                        let (ox, oy) = crate::ocs_to_wcs_xy(attdef.normal, pt.x, pt.y, pt.z);
-                        let (wx, wy) = mat.apply(ox, oy);
-                        let arot = effective_text_rot(attdef.rotation, attdef.normal.z, &mat);
-                        let (pf, bf) = self.style_font_pair(&attdef.text_style);
-                        self.primitives.push(RichPrimitive::PositionedText(Box::new(crate::rich_ir::PositionedTextData {
-                            text: txt,
-                            anchor_world: [wx, wy],
-                            height_world: eff_h * mat_scale,
-                            width_factor: wf,
-                            rotation_rad: arot,
-                            align_x,
-                            align_y,
-                            underlined,
-                            primary_font: pf,
-                            big_font: bf,
-                            etype: "ATTDEF",
-                            handle: handle_hex(),
-                            is_label: true,
-                            label_group: None,
-                            group_full_text: None,
-                            group_anchor_world: None,
-                            style: style_id,
-                            clip_id,
-                        })));
-                    }
+                        ),
+                    };
+                    let ap_ok = use_ap
+                        && (attdef.alignment_point.x.abs() > 1e-6
+                            || attdef.alignment_point.y.abs() > 1e-6);
+                    let pt = if ap_ok {
+                        attdef.alignment_point
+                    } else {
+                        attdef.insertion_point
+                    };
+                    let (ox, oy) = crate::ocs_to_wcs_xy(attdef.normal, pt.x, pt.y, pt.z);
+                    let (wx, wy) = mat.apply(ox, oy);
+                    let arot = effective_text_rot(attdef.rotation, attdef.normal.z, &mat);
+                    let (pf, bf) = self.style_font_pair(&attdef.text_style);
+                    self.primitives.push(RichPrimitive::PositionedText(Box::new(crate::rich_ir::PositionedTextData {
+                        text: txt,
+                        anchor_world: [wx, wy],
+                        height_world: eff_h * mat_scale,
+                        width_factor: wf,
+                        rotation_rad: arot,
+                        align_x,
+                        align_y,
+                        underlined,
+                        primary_font: pf,
+                        big_font: bf,
+                        etype: "ATTDEF",
+                        handle: handle_hex(),
+                        is_label: true,
+                        label_group: None,
+                        group_full_text: None,
+                        group_anchor_world: None,
+                        style: style_id,
+                        clip_id,
+                    })));
                 }
             }
             EntityType::Tolerance(tol) => {
@@ -3630,77 +3480,84 @@ impl<'a> RichBuildCtx<'a> {
             EntityType::Wipeout(w) => {
                 let verts = w.world_boundary_vertices();
                 if verts.len() >= 3 {
-                    let polygon: Vec<[f64; 2]> = verts
-                        .iter()
-                        .map(|v| {
-                            let (wx, wy) = mat.apply(v.x, v.y);
-                            [wx, wy]
-                        })
-                        .collect();
+                    let polygon = crate::scene_ir::project_mask(&world, &verts);
                     self.primitives.push(RichPrimitive::WipeoutMask {
                         polygon,
                         style: style_id,
                         clip_id,
                     });
+                } else {
+                    self.skip_entity(e, "invalid_mask_boundary");
                 }
             }
             other if cad_kernel::is_insert(other) => {
                 let ins = cad_kernel::as_insert(other).unwrap();
-                let ins_bp = cad_kernel::block_base_point(self.doc, &ins.block_name);
-                let child_clip = if let Some((poly_world, inverted)) = self
-                    .xclip_index
-                    .world_polygon_for_insert(
-                        ins,
-                        (ins_bp.x, ins_bp.y),
-                        [mat.a, mat.b, mat.c, mat.d, mat.tx, mat.ty],
-                    )
-                {
-                    let id = self.clips.len() as u32;
-                    self.clips.push(ClipRegion {
-                        polygon_world: poly_world,
-                        inverted,
-                        parent_clip: clip_id,
-                    });
-                    Some(id)
-                } else {
-                    clip_id
-                };
+                let clip_base = self.xclip_index.get(ins)
+                    .map(|_| cad_kernel::block_base_point(self.doc, &ins.block_name));
 
-                let (se3_cells, _) = cad_kernel::expand_insert_cells_se3(
+                let (se3_cells, truncated) = cad_kernel::expand_insert_cells_se3(
                     ins,
                     acadrust::types::Vector3::ZERO,
                     None,
                     cad_kernel::MAX_MINSERT_DIM,
                 );
+                if truncated {
+                    self.skip_entity(e, "array_limit");
+                }
+                let tracing = crate::cad_trace::is_enabled();
+                let attr_cell = se3_cells.first().filter(|_| tracing && !ins.attributes.is_empty())
+                    .map(|cell| cell.instance_key(ins));
                 for cell in se3_cells {
-                    let ca = cell.mat2d();
-                    let sub_mat = mat.mul(&Mat2D {
-                        a: ca[0],
-                        b: ca[1],
-                        c: ca[2],
-                        d: ca[3],
-                        tx: ca[4],
-                        ty: ca[5],
-                    });
+                    let sub_mat = world.mul(&cell.mat4);
+                    let child_clip = if let Some((clip, base)) = clip_base
+                        .and_then(|base| self.xclip_index.get(ins).map(|clip| (clip, base)))
+                    {
+                        let id = self.clips.len() as u32;
+                        self.clips.push(ClipRegion {
+                            polygon_world: clip.placed(|x, y| sub_mat.apply_xyz_xy(x - base.x, y - base.y, -base.z)),
+                            inverted: clip.inverted,
+                            parent_clip: clip_id,
+                        });
+                        Some(id)
+                    } else {
+                        clip_id
+                    };
                     let prev_alpha = self.parent_alpha;
                     self.parent_alpha = alpha_u8;
+                    let parent = self.origin_path;
+                    if tracing {
+                        self.trace_path.push(cell.instance_key(ins));
+                    }
+                    if self.track_origins {
+                        self.origins.paths.push((parent, ins.block_name.clone(), cell.instance_key(ins)));
+                        self.origin_path = self.origins.paths.len();
+                    }
                     self.visit_block(
                         &ins.block_name,
-                        sub_mat,
+                        &sub_mat,
                         eff_color,
                         &lt_name,
-                        &eff_layer,
+                        eff_layer,
                         child_clip,
-                        cam,
                         depth,
                         stack,
                     );
                     self.parent_alpha = prev_alpha;
+                    self.origin_path = parent;
+                    if tracing {
+                        self.trace_path.pop();
+                    }
                 }
 
                 // Attached ATTRIBs are NOT clipped by block XCLIP (matching AutoCAD & render.rs)
+                let trace_attr = attr_cell.is_some();
+                if let Some(cell) = attr_cell {
+                    self.trace_path.push(cell);
+                }
                 for att in &ins.attributes {
-                    if att.flags.invisible {
+                    let skip = |reason| self.skipped(att.common.handle.value(), "ATTRIB", reason);
+                    if att.flags.invisible || att.common.invisible {
+                        skip("attribute_hidden");
                         continue;
                     }
                     let underlined = cad_text_has_underline(&att.value);
@@ -3710,13 +3567,7 @@ impl<'a> RichBuildCtx<'a> {
                         self.style_font_name(&att.text_style),
                     );
                     if !txt.is_empty() {
-                        let a_layer = if (att.common.layer.is_empty() || att.common.layer == "0")
-                            && !eff_layer.is_empty()
-                        {
-                            eff_layer.as_str()
-                        } else {
-                            att.common.layer.as_str()
-                        };
+                        let a_layer = cad_kernel::effective_child_layer(&att.common.layer, eff_layer, depth + 1);
                         let a_layer_lower = a_layer.to_ascii_lowercase();
                         if !self
                             .layer_states
@@ -3724,15 +3575,18 @@ impl<'a> RichBuildCtx<'a> {
                             .map(|ls| ls.visible)
                             .unwrap_or(true)
                         {
+                            skip("layer_hidden");
                             continue;
                         }
                         if !self.vp_frozen_layers.is_empty()
                             && self.vp_frozen_layers.contains(&a_layer_lower)
                         {
+                            skip("viewport_frozen");
                             continue;
                         }
                         if let Some(ref lf) = self.layer_filter {
                             if !lf.contains(&a_layer_lower) {
+                                skip("layer_filter");
                                 continue;
                             }
                         }
@@ -3814,7 +3668,12 @@ impl<'a> RichBuildCtx<'a> {
                             style: a_style,
                             clip_id,
                         })));
+                    } else {
+                        skip("empty_text");
                     }
+                }
+                if trace_attr {
+                    self.trace_path.pop();
                 }
             }
             EntityType::Solid3D(_)
@@ -3826,15 +3685,13 @@ impl<'a> RichBuildCtx<'a> {
                     self.note_unsupported("3DSOLID");
                 } else {
                     self.exploded_fallbacks += 1;
+                    let camera = explode_bridge::OrthoCamera3D::from_linear_transform(&world);
                     for sub in &exploded {
-                        for (pts2d, closed) in explode_bridge::project_exploded_entity_2d(sub, cam) {
-                            let wpts: Vec<[f64; 2]> = pts2d
-                                .into_iter()
-                                .map(|p| {
-                                    let (wx, wy) = mat.apply(p[0], p[1]);
-                                    [wx, wy]
-                                })
-                                .collect();
+                        for (mut wpts, closed) in explode_bridge::project_exploded_entity_2d(sub, &camera) {
+                            for p in &mut wpts {
+                                p[0] += mat.tx;
+                                p[1] += mat.ty;
+                            }
                             if wpts.len() >= 2 {
                                 self.primitives.push(RichPrimitive::StrokePolyline {
                                     pts: wpts,
@@ -3857,10 +3714,10 @@ impl<'a> RichBuildCtx<'a> {
                 }
             }
             EntityType::RasterImage(img) => {
-                self.emit_raster_image_or_placeholder(img, mat, alpha_u8, &eff_layer, style_id, clip_id);
+                self.emit_raster_image_or_placeholder(img, mat, alpha_u8, eff_layer, style_id, clip_id);
             }
             EntityType::Ole2Frame(ole) => {
-                if !self.emit_ole2frame_fallback(ole, mat, &eff_layer, style_id, clip_id) {
+                if !self.emit_ole2frame_fallback(ole, mat, eff_layer, style_id, clip_id) {
                     self.note_unsupported("OLE2FRAME");
                 }
             }
@@ -3872,6 +3729,7 @@ impl<'a> RichBuildCtx<'a> {
                 );
                 if u_strokes.is_empty() && u_fills.is_empty() {
                     self.note_unsupported("UNDERLAY");
+                    self.skip_entity(e, "no_underlay_primitives");
                 } else {
                     for contours in u_fills {
                         let wcontours: Vec<Vec<[f64; 2]>> = contours
@@ -3944,12 +3802,11 @@ impl<'a> RichBuildCtx<'a> {
                     for sub in e.explode().into_iter().take(4096) {
                         self.visit_entity(
                             &sub,
-                            mat,
+                            &world,
                             eff_color,
                             &lt_name,
-                            &eff_layer,
+                            eff_layer,
                             clip_id,
-                            cam,
                             depth + 1,
                             stack,
                         );
@@ -4044,12 +3901,12 @@ impl<'a> RichBuildCtx<'a> {
                 // proxy placeholders. Entities WITH real AcGi proxy graphics return `false`
                 // from `emit_tarch_dxf_fallback` and fall straight into `emit_proxy_fallback`.
                 if !self.emit_tarch_dxf_fallback(e, &mat, style_id, clip_id) {
-                    self.emit_proxy_fallback(e, mat, &eff_layer, style_id, clip_id);
+                    self.emit_proxy_fallback(e, mat, eff_layer, style_id, clip_id);
                 }
             }
             EntityType::Unknown(_) => {
                 if !self.emit_tarch_dxf_fallback(e, &mat, style_id, clip_id)
-                    && !self.emit_proxy_fallback(e, mat, &eff_layer, style_id, clip_id)
+                    && !self.emit_proxy_fallback(e, mat, eff_layer, style_id, clip_id)
                 {
                     self.note_unsupported("UNKNOWN");
                 }
@@ -4067,7 +3924,7 @@ pub fn build_rich_scene_ir_prepared<'a>(
     opts: &RichBuildOptions,
 ) -> RichSceneIR {
     let font = crate::render::load_font(None);
-    build_rich_scene_ir_prepared_with_font(doc, parent_path, prepared, opts, font.as_deref())
+    normalize_layout(doc, parent_path, prepared, opts, font.as_deref(), true)
 }
 
 pub(crate) fn build_rich_scene_ir_prepared_with_font<'a>(
@@ -4076,6 +3933,18 @@ pub(crate) fn build_rich_scene_ir_prepared_with_font<'a>(
     prepared: &'a PreparedLayout<'a>,
     opts: &RichBuildOptions,
     layout_font: Option<&'a crate::lazy_font::LazyFont>,
+) -> RichSceneIR {
+    // Direct paint/export consumers never build the canonical index.
+    normalize_layout(doc, parent_path, prepared, opts, layout_font, false)
+}
+
+fn normalize_layout<'a>(
+    doc: &'a CadDocument,
+    parent_path: &'a Path,
+    prepared: &'a PreparedLayout<'a>,
+    opts: &RichBuildOptions,
+    layout_font: Option<&'a crate::lazy_font::LazyFont>,
+    track_origins: bool,
 ) -> RichSceneIR {
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, Some(parent_path));
     let used_draworder = prepared.sort_index.get(prepared.block_record_handle).is_some();
@@ -4144,6 +4013,10 @@ pub(crate) fn build_rich_scene_ir_prepared_with_font<'a>(
         decode_rasters: opts.decode_rasters,
         styles: StyleTable::new(),
         clips: Vec::new(),
+        origins: Default::default(),
+        track_origins,
+        origin_path: 0,
+        trace_path: Vec::new(),
         primitives: Vec::with_capacity(if opts.text_only {
             prepared.visible_texts.min(4096)
         } else {
@@ -4163,7 +4036,6 @@ pub(crate) fn build_rich_scene_ir_prepared_with_font<'a>(
     };
 
     let mut stack = Vec::with_capacity(16);
-    let top_cam = explode_bridge::OrthoCamera3D::top_down();
 
     // 1. PaperSpace Viewports (ModelSpace rendered through each active VPCLIP + VPFROZEN)
     if !prepared.raw_layout.eq_ignore_ascii_case("Model") && !prepared.ps_viewports.is_empty() {
@@ -4176,10 +4048,9 @@ pub(crate) fn build_rich_scene_ir_prepared_with_font<'a>(
             .block_records
             .get("*Model_Space")
             .map(|br| {
-                let ordered_h = ctx.sort_index.ordered_handles(br.handle, &br.entity_handles);
-                ordered_h
-                    .into_iter()
-                    .filter_map(|h| doc.get_entity(h))
+                ctx.sort_index.handle_view(br.handle, &br.entity_handles)
+                    .iter()
+                    .filter_map(|&h| doc.get_entity(h))
                     .collect()
             })
             .unwrap_or_default();
@@ -4324,15 +4195,14 @@ pub(crate) fn build_rich_scene_ir_prepared_with_font<'a>(
                     }
                 }
             }
-            let vp_mat = viewport_model_to_paper_mat(vpe);
-            let vp_cam = explode_bridge::OrthoCamera3D::from_viewport(vpe);
+            let vp_mat = crate::scene_ir::viewport_placement(vpe);
             let old_subpixel = ctx.subpixel_cull;
             let old_mega = ctx.mega_guard;
             let old_vp_lt_scale = ctx.vp_lt_scale;
             ctx.vp_lt_scale = if doc.header.paper_space_linetype_scaling {
                 1.0
             } else {
-                vp_mat.scale_est().max(1e-4)
+                vp_mat.linear_scale_est().max(1e-4)
             };
             ctx.subpixel_cull = opts.allow_subpixel_cull && msp_ents.len() > 60_000;
             ctx.mega_guard = opts.allow_mega_guard && msp_ents.len() > 250_000;
@@ -4340,12 +4210,11 @@ pub(crate) fn build_rich_scene_ir_prepared_with_font<'a>(
             for &me in &msp_ents {
                 ctx.visit_entity(
                     me,
-                    vp_mat,
+                    &vp_mat,
                     ResolvedColor::Aci(7),
                     "continuous",
                     "",
                     clip_id,
-                    &vp_cam,
                     0,
                     &mut stack,
                 );
@@ -4368,6 +4237,7 @@ pub(crate) fn build_rich_scene_ir_prepared_with_font<'a>(
     let (cos_a, sin_a) = (rad.cos(), rad.sin());
     for &e in &prepared.ordered_ents {
         if !entity_is_visible(e, &prepared.layer_states) {
+            ctx.skip_entity(e, if e.common().invisible { "entity_hidden" } else { "layer_hidden" });
             continue;
         }
         if opts.cull_bbox.is_some() || ctx.subpixel_cull {
@@ -4382,6 +4252,7 @@ pub(crate) fn build_rich_scene_ir_prepared_with_font<'a>(
             ) {
                 if let Some(cb) = opts.cull_bbox {
                     if eb.2 < cb[0] || eb.0 > cb[2] || eb.3 < cb[1] || eb.1 > cb[3] {
+                        ctx.skip_entity(e, "outside_window");
                         continue;
                     }
                 }
@@ -4402,18 +4273,18 @@ pub(crate) fn build_rich_scene_ir_prepared_with_font<'a>(
                     && (eb.2 - eb.0) * opts.px_per_unit < 0.35
                     && (eb.3 - eb.1) * opts.px_per_unit < 0.35
                 {
+                    ctx.skip_entity(e, "subpixel");
                     continue;
                 }
             }
         }
         ctx.visit_entity(
             e,
-            Mat2D::identity(),
+            &Mat4::IDENTITY,
             ResolvedColor::Aci(7),
             "continuous",
             "",
             None,
-            &top_cam,
             0,
             &mut stack,
         );
@@ -4430,6 +4301,7 @@ pub(crate) fn build_rich_scene_ir_prepared_with_font<'a>(
         measurement_metric: doc.header.measurement != 0
             || matches!(doc.header.insertion_units, 4 | 5 | 6 | 7 | 13 | 14),
         primitives: ctx.primitives,
+        origins: ctx.origins,
         visible_entities: prepared.visible_entities,
         visible_texts: prepared.visible_texts,
         has_image: prepared.has_image,

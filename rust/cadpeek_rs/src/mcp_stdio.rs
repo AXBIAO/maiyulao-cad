@@ -13,7 +13,7 @@ use crate::domains::{
     aec, attach_axis_locations_to_json, enrich_audit_json_with_domain_filtered, mcad,
 };
 use crate::health_annotate::{
-    annotate_review_dxf_with_strict_opts, compute_health_filtered_rs, compute_health_rs,
+    annotate_review_dxf_with_strict_opts, audit_with_health, compute_health_rs,
     ReviewAnnotation,
 };
 use crate::pdf_export::export_pdf_impl_with_layers;
@@ -21,13 +21,13 @@ use crate::render::{
     compute_robust_bbox_for_doc, render_file_with_labels,
 };
 use crate::scene_ir::{
-    list_block_instances_rs_opts, list_block_instances_rs_paged,
-    query_scene_entities_rs_with_text_paged_opts,
+    block_instance_view, load_or_build_scene_with_rotate, query_layouts_paged,
+    query_entity_view,
 };
 use crate::svg_labels::export_svg_with_font;
 use crate::symbol_match::match_symbol_file_rs;
 use crate::tiles::{generate_tiles_with_opts_and_layers_rs, parse_gcp_arg, GcpPoint};
-use crate::topology::{audit_impl_opts_with_gap_tol, diff_impl_opts_with_theme};
+use crate::topology::diff_impl_opts_with_theme;
 use crate::v7_bridge;
 use crate::{
     attach_frames_to_inspect_obj, format_inspect_obj_value, inspect_for_output,
@@ -36,6 +36,7 @@ use crate::{
 };
 use cad_plugin_api::VerbKind;
 use serde_json::{json, Value};
+#[cfg(test)]
 use std::collections::HashSet;
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
@@ -807,6 +808,9 @@ fn resolve_bbox_or_norm_cached_opts(
 }
 
 fn classify_mcp_error(msg: &str) -> &'static str {
+    if let Some((code, _)) = crate::scene_ir::source::reference_error(msg) {
+        return code;
+    }
     let low = msg.to_ascii_lowercase();
     if msg.contains("UnknownTool:") {
         "UNKNOWN_TOOL"
@@ -918,44 +922,7 @@ fn resolve_catalog_dir_for_query(dir_str: &str) -> String {
     dir_str.to_string()
 }
 
-fn list_block_instances_multi_layer_paged(
-    file: &str,
-    layout: &str,
-    auto_rotate: bool,
-    block_filter: Option<&str>,
-    bbox: Option<[f64; 4]>,
-    layers: &[String],
-    offset: usize,
-    limit: usize,
-) -> Result<crate::scene_ir::BlockInstancesResult, String> {
-    if layers.len() <= 1 {
-        return list_block_instances_rs_paged(
-            file,
-            layout,
-            auto_rotate,
-            block_filter,
-            bbox,
-            layers.first().map(|s| s.as_str()),
-            offset,
-            limit,
-        );
-    }
-    let mut res = list_block_instances_rs_opts(file, layout, auto_rotate, block_filter, bbox, None, 0)?;
-    let wanted: HashSet<String> = layers.iter().map(|s| s.to_ascii_lowercase()).collect();
-    res.instances
-        .retain(|inst| wanted.contains(&inst.layer.to_ascii_lowercase()));
-    res.total = res.instances.len();
-    let slice_start = offset.min(res.total);
-    let remain = res.total - slice_start;
-    let cap = if limit == 0 { remain } else { limit.min(remain) };
-    res.instances = res.instances.into_iter().skip(slice_start).take(cap).collect();
-    res.offset = slice_start;
-    res.returned = res.instances.len();
-    let has_more = slice_start + res.returned < res.total;
-    res.truncated = has_more;
-    res.next_offset = if has_more { Some(slice_start + res.returned) } else { None };
-    Ok(res)
-}
+
 
 fn tool_cad_inspect(args: &Value) -> Result<Value, String> {
     let file = req_str(args, "file")?;
@@ -1109,9 +1076,26 @@ fn tool_cad_match_symbol(args: &Value) -> Result<Value, String> {
     serde_json::to_value(&res).map_err(|e| format!("Failed serializing symbol_match result: {e}"))
 }
 
+fn source_action(args: &Value, action: crate::scene_ir::source::Action<'_>) -> Result<Value,String> {
+    for name in ["bbox","norm","layer","layers","types","type","entity_type","entity_types",
+        "instances","loops","line_faces","mixed_faces","block","block_name","text","pattern",
+        "like_bbox","sample_bbox","include_points","with_axes","tiles","preview","split_frames",
+        "export_cad_dir","ctb","grid","labels_json","scale","unit","csv_dir"] {
+        if args.get(name).is_some_and(|v| !v.is_null() && v != false) {
+            return Err(format!("InvalidArgs: source conflicts with {name}"));
+        }
+    }
+    crate::scene_ir::source::run(req_str(args,"file")?, opt_str(args,"layout").unwrap_or("auto"),
+        !opt_bool(args,"no_rotate",false), req_str(args,"source")?,action)
+}
+
 fn tool_cad_query(args: &Value) -> Result<Value, String> {
-    let with_axes = opt_bool(args, "with_axes", false);
     let file = req_str(args, "file")?;
+    crate::with_request_snapshot(file, || query_with_context(args, file))
+}
+
+fn query_with_context(args: &Value, file: &str) -> Result<Value, String> {
+    let with_axes = opt_bool(args, "with_axes", false);
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
     let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
@@ -1145,7 +1129,11 @@ fn tool_cad_query(args: &Value) -> Result<Value, String> {
     } else {
         None
     };
-    let mut val = if has_like {
+    let mut val = if args.get("source").is_some() {
+        source_action(args, crate::scene_ir::source::Action::Query {
+            offset: opt_usize(args,"offset",0), limit: opt_usize(args,"limit",200),
+        })?
+    } else if has_like {
         tool_cad_match_symbol(args)?
     } else {
         tool_cad_query_inner(args)?
@@ -1161,22 +1149,9 @@ fn tool_cad_query(args: &Value) -> Result<Value, String> {
             attach_axis_locations_to_json(&mut val, file, layout, !no_rotate)?;
         }
         if let Ok(cached) = load_cad_doc_cached(file) {
-            let snap = val.clone();
-            if let Some(obj) = val.as_object_mut() {
-                if has_instances {
-                    v7_bridge::attach_query_instances_dynamic_blocks(obj, &cached.doc);
-                }
-                v7_bridge::attach_elicitation_and_context(
-                    obj,
-                    VerbKind::Query,
-                    &cached.doc,
-                    Some(&snap),
-                    None,
-                    source_file.as_deref(),
-                    &pack,
-                    None,
-                );
-            }
+            v7_bridge::enrich_response(
+                &mut val, VerbKind::Query, &cached.doc, has_instances, source_file.as_deref(), &pack,
+            );
         }
     }
     Ok(val)
@@ -1232,65 +1207,18 @@ fn tool_cad_query_inner(args: &Value) -> Result<Value, String> {
         // identical `SceneEntityOut` element schema with or without `block`, honoring `include_occluded`.
         if layout.eq_ignore_ascii_case("all") {
             let layout_names = list_target_layouts_for_all_file(file)?;
-            let mut total = 0usize;
-            let mut items: Vec<Value> = Vec::new();
-            for lay in &layout_names {
-                let bbox = resolve_bbox_or_norm_cached_opts(args, file, lay, !no_rotate, true)?
-                    .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-                let res = query_scene_entities_rs_with_text_paged_opts(
-                    file,
-                    lay,
-                    !no_rotate,
-                    bbox,
-                    &layers,
-                    &types,
-                    block_name,
-                    Some((pattern, is_regex)),
-                    include_points,
-                    include_occluded,
-                    0,
-                    0,
-                )?;
-                for it in &res.entities {
-                    let g_idx = total;
-                    total += 1;
-                    if g_idx >= offset && (eff_limit == 0 || items.len() < eff_limit) {
-                        if let Ok(mut iv) = serde_json::to_value(it) {
-                            if let Some(im) = iv.as_object_mut() {
-                                im.insert("layout".into(), json!(res.active_layout));
-                            }
-                            items.push(iv);
-                        }
-                    }
-                }
-            }
-            let slice_start = offset.min(total);
-            let returned = items.len();
-            let truncated = slice_start + returned < total;
-            let next_offset = if truncated { Some(slice_start + returned) } else { None };
-            return Ok(json!({
-                "ok": true,
-                "multi_layout": true,
-                "active_layout": "all",
-                "layout_count": layout_names.len(),
-                "query": pattern,
-                "hit_count": total,
-                "returned_hits": returned,
-                "total": total,
-                "offset": slice_start,
-                "returned": returned,
-                "truncated": truncated,
-                "next_offset": next_offset,
-                "hits": items,
-                "entities": items,
-            }));
+            return query_layouts_paged(
+                file, &layout_names, !no_rotate, &layers, &types, block_name,
+                Some((pattern, is_regex)), false, include_points, include_occluded, offset, eff_limit,
+                |lay| Ok(resolve_bbox_or_norm_cached_opts(args, file, lay, !no_rotate, true)?
+                    .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1])),
+            );
         }
         let bbox = resolve_bbox_or_norm_cached_opts(args, file, layout, !no_rotate, true)?
             .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-        let res = query_scene_entities_rs_with_text_paged_opts(
-            file,
-            layout,
-            !no_rotate,
+        let scene = load_or_build_scene_with_rotate(file, layout, !no_rotate)?;
+        let res = query_entity_view(
+            &scene,
             bbox,
             &layers,
             &types,
@@ -1318,94 +1246,12 @@ fn tool_cad_query_inner(args: &Value) -> Result<Value, String> {
 
     if layout.eq_ignore_ascii_case("all") {
         let layout_names = list_target_layouts_for_all_file(file)?;
-        let mut total_matched = 0usize;
-        let mut merged_items: Vec<Value> = Vec::new();
-        for lay in &layout_names {
-            let bbox = resolve_bbox_or_norm_cached_opts(args, file, lay, !no_rotate, true)?
-                .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-            if is_instances {
-                let res = list_block_instances_multi_layer_paged(
-                    file,
-                    lay,
-                    !no_rotate,
-                    block_name,
-                    bbox,
-                    &layers,
-                    0,
-                    0,
-                )?;
-                for it in &res.instances {
-                    let g_idx = total_matched;
-                    total_matched += 1;
-                    if g_idx >= offset && (limit == 0 || merged_items.len() < limit) {
-                        if let Ok(mut iv) = serde_json::to_value(it) {
-                            if let Some(im) = iv.as_object_mut() {
-                                im.insert("layout".into(), json!(res.active_layout));
-                            }
-                            merged_items.push(iv);
-                        }
-                    }
-                }
-            } else {
-                let res = query_scene_entities_rs_with_text_paged_opts(
-                    file,
-                    lay,
-                    !no_rotate,
-                    bbox,
-                    &layers,
-                    &types,
-                    block_name,
-                    None,
-                    include_points,
-                    include_occluded,
-                    0,
-                    0,
-                )?;
-                for it in &res.entities {
-                    let g_idx = total_matched;
-                    total_matched += 1;
-                    if g_idx >= offset && (limit == 0 || merged_items.len() < limit) {
-                        if let Ok(mut iv) = serde_json::to_value(it) {
-                            if let Some(im) = iv.as_object_mut() {
-                                im.insert("layout".into(), json!(res.active_layout));
-                            }
-                            merged_items.push(iv);
-                        }
-                    }
-                }
-            }
-        }
-        let slice_start = offset.min(total_matched);
-        let returned = merged_items.len();
-        let truncated = slice_start + returned < total_matched;
-        let next_offset = if truncated { Some(slice_start + returned) } else { None };
-        return Ok(if is_instances {
-            json!({
-                "ok": true,
-                "multi_layout": true,
-                "active_layout": "all",
-                "layout_count": layout_names.len(),
-                "total": total_matched,
-                "offset": slice_start,
-                "returned": returned,
-                "truncated": truncated,
-                "next_offset": next_offset,
-                "instances": merged_items,
-            })
-        } else {
-            json!({
-                "ok": true,
-                "multi_layout": true,
-                "active_layout": "all",
-                "layout_count": layout_names.len(),
-                "total": total_matched,
-                "offset": slice_start,
-                "returned": returned,
-                "truncated": truncated,
-                "next_offset": next_offset,
-                "entities": merged_items,
-            })
-        });
+        return query_layouts_paged(
+            file, &layout_names, !no_rotate, &layers, &types, block_name,
+            None, is_instances, include_points, include_occluded, offset, limit,
+            |lay| Ok(resolve_bbox_or_norm_cached_opts(args, file, lay, !no_rotate, true)?
+                .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1])),
+        );
     }
 
     // Resolve `--norm` in `query`'s OWN target layout (`layout`, which maps `"auto"` via
@@ -1414,24 +1260,22 @@ fn tool_cad_query_inner(args: &Value) -> Result<Value, String> {
         .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
 
     if is_instances {
-        let res = list_block_instances_multi_layer_paged(
-            file,
-            layout,
-            !no_rotate,
+        let scene = load_or_build_scene_with_rotate(file, layout, !no_rotate)?;
+        let res = block_instance_view(
+            &scene,
             block_name,
             bbox,
             &layers,
             offset,
             limit,
-        )?;
+        );
         return serde_json::to_value(&res)
             .map_err(|e| format!("Failed serializing block instances result: {e}"));
     }
 
-    let res = query_scene_entities_rs_with_text_paged_opts(
-        file,
-        layout,
-        !no_rotate,
+    let scene = load_or_build_scene_with_rotate(file, layout, !no_rotate)?;
+    let res = query_entity_view(
+        &scene,
         bbox,
         &layers,
         &types,
@@ -1471,49 +1315,12 @@ fn run_stats_or_instances_tool(
     if layout.eq_ignore_ascii_case("all") {
         let layout_names = list_target_layouts_for_all_file(file)?;
         if instances {
-            let mut all_instances = Vec::new();
-            for lay in &layout_names {
-                let bbox = resolve_bbox_or_norm_cached_opts(args, file, lay, !no_rotate, true)?;
-                let bb = bbox.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-                let res = list_block_instances_multi_layer_paged(
-                    file,
-                    lay,
-                    !no_rotate,
-                    block_filter,
-                    bb,
-                    &layers,
-                    0,
-                    0,
-                )?;
-                for it in &res.instances {
-                    if let Ok(mut iv) = serde_json::to_value(it) {
-                        if let Some(im) = iv.as_object_mut() {
-                            im.insert("layout".into(), json!(res.active_layout));
-                        }
-                        all_instances.push(iv);
-                    }
-                }
-            }
-            let total = all_instances.len();
-            let slice_start = offset.min(total);
-            let remain = total - slice_start;
-            let cap = if limit == 0 { remain } else { limit.min(remain) };
-            let paged: Vec<Value> = all_instances.into_iter().skip(slice_start).take(cap).collect();
-            let returned = paged.len();
-            let truncated = slice_start + returned < total;
-            let next_offset = if truncated { Some(slice_start + returned) } else { None };
-            return Ok(json!({
-                "ok": true,
-                "multi_layout": true,
-                "active_layout": "all",
-                "layout_count": layout_names.len(),
-                "total": total,
-                "offset": slice_start,
-                "returned": returned,
-                "truncated": truncated,
-                "next_offset": next_offset,
-                "instances": paged,
-            }));
+            return query_layouts_paged(
+                file, &layout_names, !no_rotate, &layers, &[], block_filter,
+                None, true, false, false, offset, limit,
+                |lay| Ok(resolve_bbox_or_norm_cached_opts(args, file, lay, !no_rotate, true)?
+                    .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1])),
+            );
         }
         let mut layouts_data = Vec::with_capacity(layout_names.len());
         let mut total_net_area: Option<f64> = Some(0.0);
@@ -1561,16 +1368,15 @@ fn run_stats_or_instances_tool(
 
     if instances {
         let bb = bbox.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-        let res = list_block_instances_multi_layer_paged(
-            file,
-            layout,
-            !no_rotate,
+        let scene = load_or_build_scene_with_rotate(file, layout, !no_rotate)?;
+        let res = block_instance_view(
+            &scene,
             block_filter,
             bb,
             &layers,
             offset,
             limit,
-        )?;
+        );
         return serde_json::to_value(&res)
             .map_err(|e| format!("Failed serializing stats instances: {e}"));
     }
@@ -1692,6 +1498,19 @@ fn tool_cad_loops(args: &Value) -> Result<Value, String> {
 
 fn tool_cad_measure(args: &Value) -> Result<Value, String> {
     let file = req_str(args, "file")?;
+    crate::with_measure_snapshot(file, || measure_with_context(args, file))
+}
+
+fn measure_with_context(args: &Value, file: &str) -> Result<Value, String> {
+    if args.get("source").is_some() {
+        return source_action(args, crate::scene_ir::source::Action::Measure);
+    }
+    let line_faces = opt_bool(args, "line_faces", false);
+    let mixed_faces = opt_bool(args, "mixed_faces", false);
+    if (line_faces || mixed_faces) && (opt_bool(args, "instances", false)
+        || opt_str(args, "layout").is_some_and(|s| s.eq_ignore_ascii_case("all"))) {
+        return Err("face reports require a single layout without instances".into());
+    }
     let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
     let save_context = opt_bool(args, "save_context", false);
     let (source_file, pack) =
@@ -1722,30 +1541,33 @@ fn tool_cad_measure(args: &Value) -> Result<Value, String> {
         run_stats_or_instances_tool(&eff_args, 200)?
     };
 
-    if let Some(obj) = val.as_object_mut() {
-        v7_bridge::mark_measure_context_verified(obj, unit_from_context);
-        if unit_from_context {
-            if let Some(arr) = obj.get_mut("layouts_data").and_then(Value::as_array_mut) {
-                for item in arr.iter_mut() {
-                    if let Some(lm) = item.as_object_mut() {
-                        v7_bridge::mark_measure_context_verified(lm, true);
-                    }
-                }
-            }
+    v7_bridge::finalize_measure_json(
+        &mut val, file, unit_from_context, source_file.as_deref(), &pack,
+    )?;
+    if line_faces || mixed_faces {
+        use crate::scene_ir::{line_faces, mixed_faces, load_or_build_scene_with_rotate};
+        let active = val["active_layout"].as_str().ok_or("missing active layout")?;
+        let rotate = !opt_bool(args, "no_rotate", false);
+        let scene = load_or_build_scene_with_rotate(file, active, rotate)?;
+        let bbox = resolve_bbox_or_norm_cached_opts(args, file, active, rotate, true)?
+            .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
+        let mut layers = opt_string_list(args, "layers");
+        if layers.is_empty() {
+            layers = opt_string_list(args, "layer");
         }
-        if let Ok(cached) = load_cad_doc_cached(file) {
-            v7_bridge::attach_measure_native_enrichments(obj, &cached.doc);
-            let snap = Value::Object(obj.clone());
-            v7_bridge::attach_elicitation_and_context(
-                obj,
-                VerbKind::Measure,
-                &cached.doc,
-                Some(&snap),
-                None,
-                source_file.as_deref(),
-                &pack,
-                None,
-            );
+        let opts = line_faces::Options {
+            include_nonplot_layers: opt_bool(args, "include_nonplot_layers", false),
+            include_occluded: opt_bool(args, "include_occluded", false),
+            details: opt_bool(args, "loops", false),
+            no_vertices: opt_bool(args, "no_vertices", !opt_bool(args, "include_vertices", true)),
+            offset: opt_usize(args, "offset", 0),
+            limit: opt_usize(args, "limit", 200),
+        };
+        if line_faces {
+            val["line_faces"] = line_faces::report(&scene, &layers, bbox, &opts)?;
+        }
+        if mixed_faces {
+            val["mixed_faces"] = mixed_faces::report(&scene, &layers, bbox, &opts)?;
         }
     }
     Ok(val)
@@ -1981,6 +1803,12 @@ fn tool_cad_pdf(args: &Value) -> Result<Value, String> {
 
 fn tool_cad_render(args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
     let file = req_str(args, "file")?;
+    if args.get("source").is_some() {
+        let result = source_action(args, crate::scene_ir::source::Action::Render {
+            out: req_str(args,"out")?, max_px: opt_u32(args,"max_px",1200),
+        })?;
+        return Ok((result,None));
+    }
     let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
     let save_context = opt_bool(args, "save_context", false);
     let (source_file, pack) =
@@ -2029,19 +1857,9 @@ fn tool_cad_render(args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
     };
 
     if let Ok(cached) = load_cad_doc_cached(file) {
-        let snap = val.clone();
-        if let Some(obj) = val.as_object_mut() {
-            v7_bridge::attach_elicitation_and_context(
-                obj,
-                VerbKind::Render,
-                &cached.doc,
-                Some(&snap),
-                None,
-                source_file.as_deref(),
-                &pack,
-                None,
-            );
-        }
+        v7_bridge::enrich_response(
+            &mut val, VerbKind::Render, &cached.doc, false, source_file.as_deref(), &pack,
+        );
     }
     Ok((val, img_bytes))
 }
@@ -2112,6 +1930,10 @@ fn tool_cad_batch(args: &Value) -> Result<Value, String> {
 fn tool_cad_audit(args: &Value) -> Result<Value, String> {
     let file = req_str(args, "file")?;
     let layout = opt_str(args, "layout").unwrap_or("auto");
+    if opt_bool(args, "line_faces", false) && (layout.eq_ignore_ascii_case("all")
+        || Path::new(file).is_dir() || v7_bridge::is_dst_path(Path::new(file))) {
+        return Err("line_faces requires one drawing and a single layout".into());
+    }
     let no_rotate = opt_bool(args, "no_rotate", false);
     let raw_domain = opt_str(args, "domain").unwrap_or("core");
     let with_axes = opt_bool(args, "with_axes", false);
@@ -2151,9 +1973,8 @@ fn tool_cad_audit(args: &Value) -> Result<Value, String> {
         for lay in &layout_names {
             let bbox_filter = resolve_bbox_or_norm_cached_opts(args, file, lay, !no_rotate, true)?
                 .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-            let res =
-                audit_impl_opts_with_gap_tol(file, lay, !no_rotate, bbox_filter, &layers, gap_tol)?;
-            let health = compute_health_filtered_rs(file, lay, !no_rotate, bbox_filter, &layers)?;
+            let (res, health) =
+                audit_with_health(file, lay, !no_rotate, bbox_filter, &layers, gap_tol)?;
             let health_val = serde_json::to_value(&health)
                 .map_err(|e| format!("Failed serializing health result: {e}"))?;
             total_dims += res.total_dims;
@@ -2226,11 +2047,9 @@ fn tool_cad_audit(args: &Value) -> Result<Value, String> {
     let bbox_filter = resolve_bbox_or_norm_cached_opts(args, file, &norm_layout, !no_rotate, true)?
         .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
 
-    let res =
-        audit_impl_opts_with_gap_tol(file, layout, !no_rotate, bbox_filter, &layers, gap_tol)?;
+    let (res, health) =
+        audit_with_health(file, layout, !no_rotate, bbox_filter, &layers, gap_tol)?;
     let eff_audit_layout = res.active_layout.as_str();
-    let health =
-        compute_health_filtered_rs(file, eff_audit_layout, !no_rotate, bbox_filter, &layers)?;
     let health_val = serde_json::to_value(&health)
         .map_err(|e| format!("Failed serializing health result: {e}"))?;
 
@@ -2279,6 +2098,12 @@ fn tool_cad_audit(args: &Value) -> Result<Value, String> {
     }
     if with_axes {
         attach_axis_locations_to_json(&mut val, file, eff_audit_layout, !no_rotate)?;
+    }
+    if opt_bool(args, "line_faces", false) {
+        let scene = crate::scene_ir::load_or_build_scene_with_rotate(file, eff_audit_layout, !no_rotate)?;
+        val["line_faces"] = crate::scene_ir::line_faces::report(
+            &scene, &layers, bbox_filter, &Default::default(),
+        )?;
     }
     Ok(val)
 }
@@ -2994,6 +2819,21 @@ mod tests {
         .unwrap();
         assert_eq!(ms_loops_body["ok"], true);
         assert!(ms_loops_body["total"].as_u64().unwrap() >= 1);
+        assert!(ms_loops_body.get("line_faces").is_none());
+        assert!(ms_loops_body.get("mixed_faces").is_none());
+        let shadow = tool_cad_measure(&json!({"file":dxf_str,"mixed_faces":true})).unwrap();
+        assert_eq!(shadow["mixed_faces"]["mode"], "shadow");
+        assert!(tool_cad_measure(&json!({"file":dxf_str,"mixed_faces":true,"instances":true})).is_err());
+        let opts = json!({"file": dxf_str, "line_faces": true});
+        let summary = tool_cad_measure(&opts).unwrap();
+        let audit = tool_cad_audit(&opts).unwrap();
+        assert!(summary["line_faces"]["complete"].is_boolean());
+        assert_eq!(summary["line_faces"], audit["line_faces"]);
+        let detail = tool_cad_measure(&json!({
+            "file": dxf_str, "loops": true, "line_faces": true,
+        })).unwrap();
+        assert_eq!(detail["line_faces"]["total"], summary["line_faces"]["total"]);
+        assert!(detail["line_faces"]["faces"].is_array());
 
         let ms_bom_req = json!({
             "jsonrpc": "2.0", "id": 19, "method": "tools/call",

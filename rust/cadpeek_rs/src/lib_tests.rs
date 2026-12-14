@@ -127,7 +127,7 @@ fn test_phase1_consistency_determinism_stitch_depth_and_instances() {
     assert!(ins.texts.iter().any(|t| t.text == "LineA\nLineB"));
     assert!(q.entities.iter().any(|e| e.text.as_deref() == Some("LineA\nLineB")));
     // Repeated block instances have distinct insert_handle_path
-    let pump_paths: HashSet<Vec<String>> = q
+    let pump_paths: HashSet<_> = q
         .entities
         .iter()
         .filter(|e| e.text.as_deref() == Some("PUMP"))
@@ -319,6 +319,7 @@ fn test_search_inspect_output_returns_all_table_rows_and_handles() {
         file_size_bytes: 128,
         skipped_records: 0,
         recovered_errors: 0,
+        preserved_auxiliary_records: None,
         unknown_entities: 0,
         extended_entities: 0,
         diag_count: 0,
@@ -586,6 +587,7 @@ fn test_doc_cache_byte_budget_lru_eviction() {
             file_size_bytes: 100,
             skipped_records: 0,
             recovered_errors: 0,
+            preserved_auxiliary_records: None,
             unknown_entities: 0,
             extended_entities: 0,
             diag_count: 0,
@@ -636,6 +638,29 @@ fn test_doc_cache_byte_budget_lru_eviction() {
     let evicted_zero = cache.insert_with_budget(make_entry("z", 10), 0);
     assert_eq!(evicted_zero.iter().map(|e| e.raw_path.as_str()).collect::<Vec<_>>(), ["c", "b", "z"]);
     assert!(cache.entries.is_empty());
+
+    let mut alias = make_entry("old", 20);
+    alias.raw_path = "link".into();
+    cache.insert_with_budget(alias, budget);
+    cache.insert_with_budget(make_entry("target", 30), budget);
+    let mut moved = make_entry("target", 40);
+    moved.raw_path = "link".into();
+    let discarded = cache.insert_with_budget(moved, budget);
+    assert_eq!(discarded.len(), 2);
+    assert_eq!(cache.total_bytes(), 40);
+    assert!(cache.get_matching("link", "old", version(42)).is_none());
+    assert!(cache.get_matching("target", "target", version(42)).is_none());
+    assert!(cache.get_matching("link", "target", version(42)).is_some());
+    assert_eq!(cache.clear().len(), 1);
+    assert_eq!(cache.generation, 1);
+
+    for name in ["a", "b", "c", "d", "e", "f", "g", "h"] {
+        assert!(cache.insert_with_budget(make_entry(name, 1), budget).is_empty());
+    }
+    assert!(cache.get_matching("a", "a", version(42)).is_some());
+    let discarded = cache.insert_with_budget(make_entry("i", 1), budget);
+    assert_eq!(discarded.len(), 1);
+    assert_eq!(discarded[0].raw_path, "b");
 }
 
 #[test]
@@ -2103,7 +2128,7 @@ fn test_audit_fixes_scale_date_horizontal_tb_upright_guard_and_geometry_invarian
     }));
     h.paths.push(p_degen);
     assert!(
-        hatch_boundary_points_2d(&h).is_empty(),
+        hatch_boundary_points_2d(&h).next().is_none(),
         "zero-extent hatch loop at non-origin (5000,3000) must be dropped"
     );
 

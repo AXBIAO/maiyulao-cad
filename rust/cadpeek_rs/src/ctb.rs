@@ -47,10 +47,10 @@ fn verify_ctb_decompression_budget(raw: &[u8]) -> Result<(), String> {
         }
     }
     for off in offsets {
-        let mut dec = ZlibDecoder::new(&raw[off..]).take(MAX_CTB_UNCOMPRESSED as u64 + 1);
-        let mut buf = Vec::new();
-        if dec.read_to_end(&mut buf).is_ok() {
-            if buf.len() > MAX_CTB_UNCOMPRESSED {
+        let limit = MAX_CTB_UNCOMPRESSED as u64;
+        let mut dec = ZlibDecoder::new(&raw[off..]).take(limit + 1);
+        if let Ok(bytes) = std::io::copy(&mut dec, &mut std::io::sink()) {
+            if bytes > limit {
                 return Err("CTB decompressed stream exceeds 16 MB safety limit".to_string());
             }
             return Ok(());
@@ -153,27 +153,20 @@ pub fn parse_ctb_bytes(name: &str, raw: &[u8]) -> Result<PlotStyleTable, String>
         use flate2::write::ZlibEncoder;
         use flate2::Compression;
         use std::io::Write;
-        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        let mut enc = ZlibEncoder::new(vec![0; 60], Compression::default());
         enc.write_all(raw).map_err(|e| e.to_string())?;
-        let compressed = enc.finish().map_err(|e| e.to_string())?;
-        let mut adler_a: u32 = 1;
-        let mut adler_b: u32 = 0;
-        for &b in &compressed {
-            adler_a = (adler_a + b as u32) % 65521;
-            adler_b = (adler_b + adler_a) % 65521;
-        }
-        let checksum = (adler_b << 16) | adler_a;
-        let mut wrapped = Vec::with_capacity(60 + compressed.len());
+        let mut wrapped = enc.finish().map_err(|e| e.to_string())?;
+        let checksum = adler2::adler32_slice(&wrapped[60..]);
+        let compressed_len = (wrapped.len() - 60) as u32;
         let prefix = if name.to_ascii_lowercase().ends_with(".stb") {
             b"PIAFILEVERSION_2.0,STBVER1,compress\r\npmzlibcodec"
         } else {
             b"PIAFILEVERSION_2.0,CTBVER1,compress\r\npmzlibcodec"
         };
-        wrapped.extend_from_slice(prefix);
-        wrapped.extend_from_slice(&checksum.to_le_bytes());
-        wrapped.extend_from_slice(&(raw.len() as u32).to_le_bytes());
-        wrapped.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
-        wrapped.extend_from_slice(&compressed);
+        wrapped[..48].copy_from_slice(prefix);
+        wrapped[48..52].copy_from_slice(&checksum.to_le_bytes());
+        wrapped[52..56].copy_from_slice(&(raw.len() as u32).to_le_bytes());
+        wrapped[56..60].copy_from_slice(&compressed_len.to_le_bytes());
         return PlotStyleTable::from_bytes(name, &wrapped).map_err(|e| e.to_string());
     }
     Err("Failed to parse CTB/STB plot style table".to_string())

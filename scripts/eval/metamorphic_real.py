@@ -20,6 +20,7 @@ import tempfile
 from collections import Counter
 from pathlib import Path
 
+import common
 import ezdxf
 from ezdxf.math import Matrix44
 
@@ -37,10 +38,11 @@ def _run_cli(binary: str, *args: object) -> dict:
         text=True,
         timeout=300,
     )
-    try:
-        return json.loads(p.stdout)
-    except Exception:
-        return {}
+    p.check_returncode()
+    result = json.loads(p.stdout)
+    if not common.valid_payload(args[0], result):
+        raise ValueError(f"invalid {args[0]} response")
+    return result
 
 
 def _facts(binary: str, f: Path) -> dict:
@@ -48,9 +50,9 @@ def _facts(binary: str, f: Path) -> dict:
     q = _run_cli(binary, "query", f, "--type", "ANY_TEXT", "--limit", "100000", "--layout", "Model")
     i = _run_cli(binary, "inspect", f, "--layout", "Model", "--no-rotate").get("inspect") or {}
     return {
-        "len": m.get("total_linear_length") or 0.0,
-        "gross": m.get("total_gross_area") or 0.0,
-        "net": m.get("total_net_area") or 0.0,
+        "len": common.quantity(m, "total_linear_length"),
+        "gross": common.quantity(m, "total_gross_area"),
+        "net": common.quantity(m, "total_net_area"),
         "texts": Counter(e.get("text") for e in q.get("entities", [])),
         "dims": Counter(round(d.get("measured_cad") or 0.0, 3) for d in i.get("dims", [])),
         "tb": (i.get("title_block") or {}).get("drawing_no"),
@@ -62,6 +64,7 @@ def main(argv: list[str]) -> int:
     if len(argv) < 2:
         print("Usage: metamorphic_real.py <maiyulao-cad-bin> <dwg>...", file=sys.stderr)
         return 2
+    failed = False
     binary = argv[0]
     dwgs = argv[1:]
     transforms = {
@@ -72,8 +75,9 @@ def main(argv: list[str]) -> int:
     td = Path(tempfile.mkdtemp(prefix="cadpeek_metamorphic_"))
     try:
         for dwg in dwgs:
-            src = REPO / ".oracle_eval" / "dxf" / f"{sha16(dwg)}.dxf"
+            src = common.dxf_for(dwg)
             if not src.is_file():
+                failed = True
                 print(Path(dwg).name, "NO_DXF")
                 continue
             base = _facts(binary, src)
@@ -101,6 +105,8 @@ def main(argv: list[str]) -> int:
                         min(c, t["dims"].get(round(v * k, 3), 0))
                         for v, c in base["dims"].items()
                     ) / max(sum(base["dims"].values()), 1)
+                if bad or max(rl, rg, rn) > 1e-3 or t["texts"] != base["texts"]:
+                    failed = True
                 dims_str = (
                     f"{dims_ok:.2f}"
                     if not isinstance(dims_ok, bool)
@@ -120,7 +126,7 @@ def main(argv: list[str]) -> int:
             print(Path(dwg).name[:34].ljust(36), " || ".join(row))
     finally:
         shutil.rmtree(td, ignore_errors=True)
-    return 0
+    return int(failed)
 
 
 if __name__ == "__main__":

@@ -197,7 +197,7 @@ def eval_dev_ablation(binary: str, ds_name: str) -> dict | None:
                 timeout=45,
             )
             if cp.returncode != 0:
-                return None, ""
+                raise RuntimeError(f"ablation inspect failed rc={cp.returncode}")
             return json.loads(cp.stdout)["inspect"].get("title_block"), cp.stdout
 
         tb0, _ = get()
@@ -251,8 +251,8 @@ def main() -> int:
         and gt["candidate_recall"] >= 0.85
         and gt["dual_switch_mismatches"] == 0
     )
-    if dev_ab is not None:
-        ok = ok and dev_ab["ablation_drop_pp"] <= 10.0 and dev_ab["dual_switch_byte_mismatches"] == 0
+    if not args.quick:
+        ok = ok and dev_ab is not None and dev_ab["ablation_drop_pp"] <= 10.0 and dev_ab["dual_switch_byte_mismatches"] == 0
     if not ok:
         print("T4 TITLEBLOCK GATE FAILED", file=sys.stderr)
         return 1

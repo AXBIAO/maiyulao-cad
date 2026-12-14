@@ -8,25 +8,56 @@ type Wire3 = (Box<[Vector3]>, bool);
 type Wire2 = (Vec<[f64; 2]>, bool);
 
 pub(crate) enum LocalGeometry {
-    Original(Vec<EntityType>),
+    Original(Vec<EntityType>, Vec<usize>),
     Wires(Rc<[Wire3]>),
 }
 
 impl LocalGeometry {
+    pub(crate) fn sub_id(&self, part: usize, fragment: usize) -> String {
+        if let Self::Original(_, ids) = self {
+            if let Some(record) = ids.get(part) {
+                return format!("sat/{record}/{fragment}");
+            }
+        }
+        format!("part/{part}/{fragment}")
+    }
+
+    pub(crate) fn conics(&self) -> impl Iterator<Item = (usize, &acadrust::entities::Ellipse)> {
+        let parts: &[EntityType] = match self {
+            Self::Original(items, _) => items,
+            Self::Wires(_) => &[],
+        };
+        parts.iter().enumerate().filter_map(|(i, e)| match e {
+            EntityType::Ellipse(el) => Some((i, el)),
+            _ => None,
+        })
+    }
+
     pub(crate) fn projected<'a>(
         &'a self,
         cam: &'a OrthoCamera3D,
-    ) -> Box<dyn Iterator<Item = Wire2> + 'a> {
+        separate_conics: bool,
+    ) -> Box<dyn Iterator<Item = (usize, usize, Wire2)> + 'a> {
         match self {
-            Self::Original(items) => Box::new(
+            Self::Original(items, _) => Box::new(
                 items
                     .iter()
-                    .flat_map(|e| project_exploded_entity_2d(e, cam)),
+                    .enumerate()
+                    .filter(move |(_, e)| !separate_conics || !matches!(e, EntityType::Ellipse(_)))
+                    .flat_map(move |(part, e)| {
+                        project_exploded_entity_2d(e, cam)
+                            .into_iter()
+                            .enumerate()
+                            .map(move |(fragment, wire)| (part, fragment, wire))
+                    }),
             ),
-            Self::Wires(items) => Box::new(items.iter().filter_map(|(wire, closed)| {
-                let points: Vec<_> = wire.iter().filter_map(|v| project_vec3(cam, *v)).collect();
-                (points.len() >= 2).then_some((points, *closed))
-            })),
+            Self::Wires(items) => Box::new(items.iter().enumerate().filter_map(
+                |(part, (wire, closed))| {
+                    let points: Vec<_> =
+                        wire.iter().filter_map(|v| project_vec3(cam, *v)).collect();
+                    (points.len() >= 2).then_some((part, 0, (points, *closed)))
+                },
+            )),
         }
     }
 }
@@ -47,17 +78,18 @@ impl SurfaceCache {
         }
     }
 
-    pub(crate) fn expand(&mut self, e: &EntityType) -> LocalGeometry {
+    pub(crate) fn expand(&mut self, e: &EntityType) -> (LocalGeometry, bool) {
         if !matches!(e, EntityType::Surface(_)) {
-            return LocalGeometry::Original(super::explode_acis_or_mline(e));
+            let (items, complete, ids) = expand_checked(None, e);
+            return (LocalGeometry::Original(items, ids), complete);
         }
         let key = std::ptr::from_ref(e);
         if let Some(wires) = self.wires.get(&key) {
             crate::cad_trace!("surface.reuse", "parts" => wires.len());
-            return LocalGeometry::Wires(Rc::clone(wires));
+            return (LocalGeometry::Wires(Rc::clone(wires)), true);
         }
         let start = std::time::Instant::now();
-        let (items, complete) = expand_checked(None, e);
+        let (items, complete, ids) = expand_checked(None, e);
         let packed = if complete && !crate::mcp_stdio::request_cancelled() {
             self.pack(&items)
         } else {
@@ -67,9 +99,9 @@ impl SurfaceCache {
             "us" => start.elapsed().as_micros(), "cached" => packed.is_some(), "remaining" => self.remaining);
         if let Some(wires) = packed {
             self.wires.insert(key, Rc::clone(&wires));
-            LocalGeometry::Wires(wires)
+            (LocalGeometry::Wires(wires), true)
         } else {
-            LocalGeometry::Original(items)
+            (LocalGeometry::Original(items, ids), complete)
         }
     }
 
@@ -126,7 +158,7 @@ mod tests {
         assert!(cache.pack(&parts).is_none());
         cache.remaining = 4096;
         let packed = LocalGeometry::Wires(cache.pack(&parts).unwrap());
-        let original = LocalGeometry::Original(parts);
+        let original = LocalGeometry::Original(parts, vec![]);
         for cam in [
             OrthoCamera3D::top_down(),
             OrthoCamera3D {
@@ -137,8 +169,8 @@ mod tests {
             },
         ] {
             assert_eq!(
-                packed.projected(&cam).collect::<Vec<_>>(),
-                original.projected(&cam).collect::<Vec<_>>()
+                packed.projected(&cam, false).collect::<Vec<_>>(),
+                original.projected(&cam, false).collect::<Vec<_>>()
             );
         }
     }

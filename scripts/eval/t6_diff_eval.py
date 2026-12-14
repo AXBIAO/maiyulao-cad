@@ -40,7 +40,12 @@ def _run_diff(binary: str, a: Path, b: Path, tol: float = 0.5) -> dict:
     )
     if cp.returncode != 0:
         raise RuntimeError(f"diff failed rc={cp.returncode}:\n{cp.stderr[-400:]}")
-    return json.loads(cp.stdout)
+    result = json.loads(cp.stdout)
+    if not common.valid_payload("diff", result) or not any(
+        isinstance(result.get(k), list) for k in ("added", "removed", "modified", "changes", "items")
+    ):
+        raise ValueError("incomplete diff response")
+    return result
 
 
 def _extract_reported_centers(diff_json: dict) -> list[tuple[str, float, float]]:

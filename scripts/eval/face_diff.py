@@ -22,6 +22,7 @@ import shapely
 from shapely.geometry import Polygon
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import common
 import t5_oracle  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
@@ -35,7 +36,7 @@ def analyze_drawing(
     include_dimensions: bool = False,
     top_k: int = 5,
 ) -> dict:
-    dxf = REPO / ".oracle_eval" / "dxf" / f"{t5_oracle.sha16(dwg_path)}.dxf"
+    dxf = common.dxf_for(dwg_path)
     if not dxf.is_file():
         return {"file": dwg_path.name, "error": "NO_ORACLE_DXF"}
 
@@ -64,6 +65,10 @@ def analyze_drawing(
         cmd.append("--include-nonplot-layers")
     raw = json.loads(subprocess.check_output(cmd, text=True, timeout=300))
 
+    if (not common.valid_payload("measure", raw) or raw.get("truncated") is not False
+            or raw.get("loops_incomplete") or len(raw["loops"]) != raw["total"]):
+        raise ValueError("Incomplete loop evidence")
+    gross = common.quantity(raw, "total_gross_area")
     tool_polys: list[Polygon] = []
     for lp in raw.get("loops") or []:
         vs = lp.get("vertices") or []
@@ -71,6 +76,8 @@ def analyze_drawing(
             p = Polygon(vs).buffer(0)
             if p.area > 0:
                 tool_polys.append(p)
+        else:
+            raise ValueError("Loop lacks polygon vertices")
     tool_union = shapely.unary_union(tool_polys) if tool_polys else Polygon()
 
     missing_geom = oracle_union.difference(tool_union)
@@ -87,7 +94,7 @@ def analyze_drawing(
         ]
 
     rel_diff_pct = (
-        abs((raw.get("total_gross_area") or 0.0) - oracle_gross) / oracle_gross * 100.0
+        abs(gross - oracle_gross) / oracle_gross * 100.0
         if oracle_gross > 0
         else 0.0
     )
@@ -102,7 +109,7 @@ def analyze_drawing(
         "tool_gross": raw.get("total_gross_area"),
         "tool_net": raw.get("total_net_area"),
         "tool_loops_union": round(tool_union.area, 3),
-        "gross_rel_diff_pct": round(rel_diff_pct, 4),
+        "gross_rel_diff_pct": round(rel_diff_pct, 4) if oracle_gross > 0 or gross == 0 else None,
         "missing_area": round(missing_geom.area, 3),
         "missing_pct": round(missing_pct, 4),
         "extra_area": round(extra_geom.area, 3),
@@ -138,12 +145,14 @@ def main(argv: list[str]) -> int:
             if "error" in r:
                 print(f"{r['file']:38s} {r['error']}")
                 continue
+            pct = r["gross_rel_diff_pct"]
+            diff = f"{pct:.4f}%" if pct is not None else "undefined"
             print(
                 f"{r['file']:38s} oracle={r['oracle_gross']:14.3f} tool={r['tool_gross']!s:>14s} "
-                f"diff={r['gross_rel_diff_pct']:.4f}% missing={r['missing_area']:.3f} ({r['missing_pct']:.3f}%) "
+                f"diff={diff} missing={r['missing_area']:.3f} ({r['missing_pct']:.3f}%) "
                 f"extra={r['extra_area']:.3f} ({r['extra_pct']:.3f}%)"
             )
-    return 0
+    return int(any("error" in result for result in results))
 
 
 if __name__ == "__main__":

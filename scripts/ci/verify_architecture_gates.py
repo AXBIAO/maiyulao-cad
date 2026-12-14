@@ -24,6 +24,7 @@ and `#[cfg(test)]` modules), compiled release binary size, and Python shim limit
     9. Physical `rust/crates/cad-kernel` crate with zero domain dependencies.
    10. Production `EntityType::Insert(` expansion confined to <= 1 kernel module (`expander.rs`).
    11. `rust/cadpeek_rs/src/lib.rs <= 6000` lines.
+   12. Model and viewport area paths use shared preparation and stitching.
 """
 from __future__ import annotations
 
@@ -44,6 +45,7 @@ MAX_PY_SHIM_LINES = 200
 PURE_KERNEL_NO_DOMAINS = [
     "decode_ctx.rs",
     "scene_ir.rs",
+    "scene_ir/stitch.rs",
     "rich_ir/mod.rs",
     "rich_ir/normalize.rs",
     "rich_ir/style.rs",
@@ -68,6 +70,7 @@ PURE_KERNEL_NO_DOMAINS = [
 STRICT_ZERO_CJK_KERNEL = [
     "decode_ctx.rs",
     "scene_ir.rs",
+    "scene_ir/stitch.rs",
     "rich_ir/mod.rs",
     "rich_ir/normalize.rs",
     "rich_ir/style.rs",
@@ -289,8 +292,37 @@ def check_p1() -> list[str]:
     return errors
 
 
+def check_area_paths(source: Path) -> list[str]:
+    """Check production call sites, excluding comments, declarations and test modules."""
+    def code(name: str) -> str:
+        path = source / name
+        if not path.is_file():
+            return ""
+        return "\n".join(line for _, line in strip_tests_and_comments(path.read_text(encoding="utf-8")))
+
+    errors = []
+    scene = code("scene_ir.rs")
+    stitch = code("scene_ir/stitch.rs")
+    for name in ("compute_closed_loops_with_all_opts_budgeted", "prepare_model_region_contours"):
+        body = re.search(rf"^fn {name}\b.*?^\}}", scene, re.M | re.S)
+        for call in ("collect_scene_area_inputs", "stitch_open_segments_for_space"):
+            if not body or len(re.findall(rf"\b{call}\s*\(", body[0])) != 1:
+                errors.append(f"[P2-AREA-PATH] {name} must use shared {call} exactly once")
+    extraction = r"\bextract_cycles_from_open_segments_local(?:_with_limits)?\s*\("
+    if len(re.findall(extraction, stitch)) != 1:
+        errors.append("[P2-AREA-STITCH] expected one cycle extraction site in scene_ir/stitch.rs")
+    if re.search(r"\bextract_cycles_from_open_segments_local\s*\(",
+                 re.sub(r"\bfn\s+extract_cycles_from_open_segments_local", "", scene)):
+        errors.append("[P2-AREA-STITCH] direct cycle extraction bypasses the stitch scheduler")
+    for name in ("measure_search.rs", "topology.rs"):
+        if re.search(r"\b(?:i_overlay|FloatOverlay|FillRule|stitch_open_segments_for_space|"
+                     r"extract_cycles_from_open_segments_local(?:_with_limits)?)\b", code(name)):
+            errors.append(f"[P2-AREA-ADAPTER] {name} must consume the scene area API")
+    return errors
+
+
 def check_p2() -> list[str]:
-    errors: list[str] = []
+    errors = check_area_paths(SRC_ROOT)
     kernel_toml = KERNEL_CRATE_ROOT / "Cargo.toml"
     if not kernel_toml.is_file():
         errors.append("[P2-KERNEL] rust/crates/cad-kernel/Cargo.toml does not exist")
@@ -349,8 +381,22 @@ def check_p2() -> list[str]:
             prod_text = "\n".join(code for _, code in strip_tests_and_comments(p.read_text(encoding="utf-8")))
             if "evaluate_entity_annotative_mat2d" not in prod_text and "evaluate_entity_annotative_shift" not in prod_text:
                 errors.append(f"[P2-PARITY-ANNO] {rel} must consume scene_ir::evaluate_entity_annotative_mat2d")
-            if "world_polygon_for_insert" not in prod_text:
-                errors.append(f"[P2-PARITY-XCLIP] {rel} must consume scene_ir::XClipIndex::world_polygon_for_insert")
+            if ".world_polygon_for_insert(" in prod_text:
+                errors.append(f"[P2-PARITY-XCLIP] {rel} must not reuse cell (0, 0) for an array")
+
+    # XCLIP follows each cell's geometry transform. Block and paper annotations
+    # have separate root traversals and a shared nested traversal.
+    for rel, transforms in {
+        "scene_ir.rs": ("child_world.apply_xy",),
+        "rich_ir/normalize.rs": ("sub_mat.apply",),
+        "inspect_engine.rs": ("affine_apply(next_mat", "cell.mat4.apply_xy", "cell.mat4.apply_xy"),
+    }.items():
+        source = (SRC_ROOT / rel).read_text(encoding="utf-8")
+        code = "".join(line for _, line in strip_tests_and_comments(source))
+        compact = "".join(code.split())
+        for transform in sorted(set(transforms)):
+            if compact.count("clip.placed(|x,y|" + transform) < transforms.count(transform):
+                errors.append(f"[P2-PARITY-XCLIP] {rel} missing per-cell XClipPoly::placed via {transform}")
 
     # Anti-bypass Cut 1 guards: forbid resurrection of XClipMap or duplicate PaperSpace viewport math
     for p in sorted((REPO / "rust").rglob("*.rs")):

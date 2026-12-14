@@ -8,7 +8,7 @@ Implements the T5 contract in `docs/agent_requirements.md`:
   Part B (Real-Drawing Independent Shapely/ezdxf Oracle when `.oracle_eval/dxf/` cache exists):
     - Compares `maiyulao-cad measure` / `measure --loops` / `audit` against independent
       `t5_oracle.py` (visible plottable planar union, excluding non-plotting layers &
-      DIMENSION/ACAD_TABLE annotations) and `probes.py::oracle_length`.
+      DIMENSION/ACAD_TABLE annotations) and the same linework's XY length.
     - Enforces cross-verb conservation (`measure == loops == audit` net area diff == 0).
 
 Usage:
@@ -37,7 +37,10 @@ def _run_json(binary: str, args: list[str], timeout: int = 90) -> dict:
     cp = subprocess.run([binary, *args], capture_output=True, text=True, timeout=timeout)
     if cp.returncode != 0:
         raise RuntimeError(f"Command failed rc={cp.returncode}: {args}\n{cp.stderr[-400:]}")
-    return json.loads(cp.stdout)
+    value = json.loads(cp.stdout)
+    if not isinstance(value, dict) or value.get("ok") is not True:
+        raise ValueError("invalid CLI result")
+    return value
 
 
 def _rel_err(got: float, exp: float) -> float:
@@ -113,14 +116,14 @@ def eval_analytic_closed_form(binary: str) -> dict:
             lp = _run_json(binary, ["measure", str(fp), "--loops", "--layout", "Model", "--no-rotate", "--json"])
             au = _run_json(binary, ["audit", str(fp), "--layout", "Model", "--no-rotate", "--json"])
 
-            got_g = float(m.get("total_gross_area") or 0.0)
-            got_n = float(m.get("total_net_area") or 0.0)
-            lp_n = float(lp.get("total_net_area") or 0.0)
+            got_g = common.quantity(m, "total_gross_area")
+            got_n = common.quantity(m, "total_net_area")
+            lp_n = common.quantity(lp, "total_net_area")
             au_n = float(au.get("total_net_area_cad") if au.get("total_net_area_cad") is not None else -1.0)
 
             eg = _rel_err(got_g, exp_gross)
             en = _rel_err(got_n, exp_net)
-            el = _rel_err(float(m.get("total_linear_length") or 0.0), exp_len) if exp_len is not None else 0.0
+            el = _rel_err(common.quantity(m, "total_linear_length"), exp_len) if exp_len is not None else 0.0
             max_rel_err = max(max_rel_err, eg, en, el)
             conserved = abs(got_n - lp_n) <= 1e-6 * max(abs(got_n), 1.0) and abs(got_n - au_n) <= 1e-6 * max(abs(got_n), 1.0)
             if not conserved:
@@ -143,6 +146,21 @@ def eval_analytic_closed_form(binary: str) -> dict:
     }
 
 
+def compare_quantity(rec, key, expected, limit, errors):
+    got = rec["tool_" + key]
+    if not all(type(x) in (int, float) and math.isfinite(x) and x >= 0 for x in (got, expected)):
+        rec["issues"].append(key + "_unavailable")
+        return
+    rec["oracle_" + key] = expected
+    if got == expected == 0:
+        rec[key + "_both_zero"] = True
+    error = _rel_err(got, expected)
+    rec[key + "_rel_err"] = error
+    errors.append(error)
+    if error > limit:
+        rec["issues"].append(key + "_mismatch")
+
+
 def eval_real_corpus(binary: str, ds_name: str, use_oracle: bool) -> dict:
     files = common.dataset(ds_name)
     has_ezdxf = False
@@ -150,7 +168,6 @@ def eval_real_corpus(binary: str, ds_name: str, use_oracle: bool) -> dict:
     if use_oracle:
         try:
             import ezdxf  # noqa: F401
-            import probes  # noqa: E402
             has_ezdxf = True
         except Exception:
             has_ezdxf = False
@@ -165,9 +182,7 @@ def eval_real_corpus(binary: str, ds_name: str, use_oracle: bool) -> dict:
     conservation_mismatches = 0
     gross_errs: list[float] = []
     len_errs: list[float] = []
-    compared_area = 0
-    within_0_5pct = 0
-    within_1pct_len = 0
+    net_errs: list[float] = []
 
     for fp in files:
         try:
@@ -183,7 +198,7 @@ def eval_real_corpus(binary: str, ds_name: str, use_oracle: bool) -> dict:
         an = au.get("total_net_area_cad")
         if an is None:
             an = (au.get("loops_summary") or {}).get("total_net_area")
-        comparable = all(type(n) in (float, int) and math.isfinite(n) for n in (mn, ln, an))
+        comparable = all(type(n) in (float, int) and math.isfinite(n) and n >= 0 for n in (mn, ln, an))
         conserved = comparable and all(
             abs(mn - n) <= 1e-4 * max(abs(mn), 1.0) for n in (ln, an)
         )
@@ -197,42 +212,40 @@ def eval_real_corpus(binary: str, ds_name: str, use_oracle: bool) -> dict:
             "tool_len": m.get("total_linear_length"),
             "comparable": comparable,
             "conserved": conserved,
+            "issues": [] if conserved else ["net_conservation"],
         }
 
-        if has_ezdxf and common.DXF_CACHE.exists():
-            dxf = common.dxf_for(fp)
-            if dxf.is_file():
+        if use_oracle:
+            dxf = Path(fp) if Path(fp).suffix.lower() == ".dxf" else common.dxf_for(fp)
+            if not has_shapely or not dxf.is_file():
+                rec["incomplete"] = "missing_dependency" if not has_shapely else "missing_reference"
+            else:
                 try:
-                    if has_shapely:
-                        import ezdxf
-                        doc = ezdxf.readfile(str(dxf))
-                        _, oa = t5_oracle.linework_faces(
-                            doc,
-                            check_invisible=True,
-                            include_nonplot=False,
-                            include_dimensions=False,
-                            grid_size=1e-6,
-                        )
-                        tg = float(m.get("total_gross_area") or 0.0)
-                        if oa > 1e-6 or tg > 1e-6:
-                            re_a = _rel_err(tg, oa)
-                            compared_area += 1
-                            gross_errs.append(re_a)
-                            if re_a <= 0.005:
-                                within_0_5pct += 1
-                            rec["oracle_gross"] = round(oa, 4)
-                            rec["gross_rel_err"] = round(re_a, 6)
-                    olen, _, _ = probes.oracle_length(str(dxf))
-                    tl = float(m.get("total_linear_length") or 0.0)
-                    if olen > 1e-6 or tl > 1e-6:
-                        re_l = _rel_err(tl, olen)
-                        len_errs.append(re_l)
-                        if re_l <= 0.01:
-                            within_1pct_len += 1
-                        rec["oracle_len"] = round(olen, 2)
-                        rec["len_rel_err"] = round(re_l, 6)
+                    doc = ezdxf.readfile(str(dxf))
+                    evidence = t5_oracle.drawing_reference(doc, fp)
+                    rec["reference"] = {k: v for k, v in evidence.items() if k != "samples"}
+                    if evidence["gross"] is not None:
+                        compare_quantity(rec, "gross", evidence["gross"], 0.005, gross_errs)
+                    else:
+                        rec["gross_reference"] = evidence["reason"]
+                        rec["incomplete"] = evidence["reason"]
+                    rec["net_samples"] = evidence["samples"]
+                    net = evidence["net"]
+                    if net is not None:
+                        compare_quantity(rec, "net", net, 0.0001, net_errs)
+                    else:
+                        rec["net_reference"] = evidence["reason"]
+                        rec["incomplete"] = rec["net_reference"]
+                    if evidence["length"] is not None:
+                        compare_quantity(rec, "len", evidence["length"], 0.01, len_errs)
+                    else:
+                        rec["length_reference"] = "unverified_projected_length"
+                        rec.setdefault("incomplete", rec["length_reference"])
+                except t5_oracle.IncompleteReference as exc:
+                    rec["incomplete"] = str(exc)
                 except Exception as exc:
                     rec["oracle_err"] = type(exc).__name__
+                    rec["issues"].append("reference_error")
         rows.append(rec)
 
     summary = {
@@ -242,15 +255,19 @@ def eval_real_corpus(binary: str, ds_name: str, use_oracle: bool) -> dict:
         "conservation_compared": sum(bool(r.get("comparable")) for r in rows),
         "oracle_requested": use_oracle,
         "oracle_errors": sum("oracle_err" in r for r in rows),
-        "failed": [r for r in rows if not r.get("conserved") or "oracle_err" in r],
+        "incomplete": sum("incomplete" in r for r in rows),
+        "failed": [r for r in rows if r.get("issues") or "error" in r],
+        "rows": rows,
         "conservation_mismatches": conservation_mismatches,
         "oracle_length_available": has_ezdxf and common.DXF_CACHE.exists(),
         "oracle_shapely_available": has_shapely and common.DXF_CACHE.exists(),
-        "area_compared": compared_area,
-        "area_within_0_5pct": within_0_5pct,
+        "net_compared": len(net_errs),
+        "net_within_0_01pct": sum(e <= 0.0001 for e in net_errs),
+        "area_compared": len(gross_errs),
+        "area_within_0_5pct": sum(e <= 0.005 for e in gross_errs),
         "area_median_rel_err": round(statistics.median(gross_errs), 6) if gross_errs else None,
         "len_compared": len(len_errs),
-        "len_within_1pct": within_1pct_len,
+        "len_within_1pct": sum(e <= 0.01 for e in len_errs),
         "len_median_rel_err": round(statistics.median(len_errs), 6) if len_errs else None,
     }
     return summary
@@ -276,17 +293,23 @@ def main() -> int:
     ok = (
         analytic["passed"] == analytic["total"] > 0
         and analytic["conservation_mismatches"] == 0
+        and not corpus["failed"]
         and corpus["conservation_mismatches"] == 0
         and corpus["conservation_compared"] == corpus["files"] > 0
-        and (args.quick or (
-            corpus["area_compared"] > 0 and corpus["len_compared"] > 0
-            and corpus["oracle_errors"] == 0
-        ))
+        and corpus["oracle_errors"] == 0
     )
     if not ok:
         print("T5 QUANTITIES GATE FAILED", file=sys.stderr)
         return 1
+    if not args.quick and (corpus["incomplete"] or any(
+        corpus[field + "_compared"] != corpus["files"] for field in ("net", "area", "len")
+    )):
+        print(f"T5 INCOMPLETE: net={corpus['net_compared']}/{corpus['files']}, "
+              f"gross={corpus['area_compared']}/{corpus['files']}, "
+              f"length={corpus['len_compared']}/{corpus['files']}", file=sys.stderr)
+        return 2
     independent = "skipped (--quick)" if args.quick else (
+        f"net_within_0_01pct={corpus['net_within_0_01pct']}/{corpus['net_compared']}, "
         f"area_within_0_5pct={corpus['area_within_0_5pct']}/{corpus['area_compared']}, "
         f"length_within_1pct={corpus['len_within_1pct']}/{corpus['len_compared']}"
     )

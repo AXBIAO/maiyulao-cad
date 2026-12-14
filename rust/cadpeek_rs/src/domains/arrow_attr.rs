@@ -44,24 +44,7 @@ fn r3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
 }
 
-#[inline]
-pub(crate) fn dist_pt_seg_pub(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
-    dist_pt_seg(p, a, b)
-}
-
-#[inline]
-fn dist_pt_seg(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
-    let dx = b[0] - a[0];
-    let dy = b[1] - a[1];
-    let len2 = dx * dx + dy * dy;
-    if len2 <= 1e-18 {
-        return (p[0] - a[0]).hypot(p[1] - a[1]);
-    }
-    let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2).clamp(0.0, 1.0);
-    let px = a[0] + t * dx;
-    let py = a[1] + t * dy;
-    (p[0] - px).hypot(p[1] - py)
-}
+use crate::dist_pt_seg;
 
 fn is_structural_or_border_layer(layer: &str) -> bool {
     let up = layer.trim().to_ascii_uppercase();

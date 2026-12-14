@@ -495,6 +495,27 @@ def test_v6_19_query_text_schema_invariant_and_schema_flags(tmp_path: Path):
         assert fl in sch_text
 
 
+def test_inspect_only_reports_missing_font_when_geometry_needs_text(tmp_path: Path):
+    doc = ezdxf.new("R2010")
+    font = "missing_synthetic_44a6.shx"
+    doc.styles.add("Label", font=font)
+    doc.modelspace().add_circle((0, 0), radius=5)
+    geometry = tmp_path / "geometry.dxf"
+    doc.saveas(geometry)
+    info = _run_cli("inspect", geometry, "--json")[3]["inspect"]
+    assert not info["missing_shx_fonts"]
+    assert info["degraded"] is False
+
+    block = doc.blocks.new("LabelBlock")
+    block.add_text("label", dxfattribs={"style": "Label"})
+    doc.modelspace().add_blockref("LabelBlock", (0, 0))
+    annotated = tmp_path / "with_label.dxf"
+    doc.saveas(annotated)
+    info = _run_cli("inspect", annotated, "--json")[3]["inspect"]
+    assert info["missing_shx_fonts"] == [font]
+    assert "missing_shx_fonts(1)" in info["degraded_reasons"]
+
+
 def test_v6_20_bundled_shx_auto_discovered_without_env(tmp_path: Path):
     buf = bytearray(b"AutoCAD-86 unifont 1.0\r\n\x1a")
     rb_g = bytes([0x00, 0x02, 0x08, 4, 2, 0x01, 0x0A, 3, 0x00, 0x02, 0x08, 0, 254, 0x01, 0x08, 0, 10, 0x02, 0x08, 6, 0, 0x00])

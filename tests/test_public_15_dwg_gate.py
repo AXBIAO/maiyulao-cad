@@ -14,6 +14,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import common
 
 from cadpeek import (
     annotate_drawing,
@@ -89,12 +90,12 @@ def test_public_15_dwgs_match_regression_snapshot(tmp_path: Path):
         st = stats_drawing(dwg)
         lp = extract_loops(dwg, include_vertices=False, limit=50)
         aud = audit_drawing(dwg)
-        net_stats = float(st.get("total_net_area") or 0.0)
-        net_loops = float(lp.get("total_net_area") or 0.0)
-        net_audit = float(aud.get("total_net_area_cad") or 0.0)
-        gross_stats = float(st.get("total_gross_area") or 0.0)
-        gross_loops = float(lp.get("total_gross_area") or 0.0)
-        gross_audit = float(aud.get("total_gross_area_cad") or 0.0)
+        net_stats = common.quantity(st, "total_net_area")
+        net_loops = common.quantity(lp, "total_net_area")
+        net_audit = common.quantity(aud, "total_net_area_cad")
+        gross_stats = common.quantity(st, "total_gross_area")
+        gross_loops = common.quantity(lp, "total_gross_area")
+        gross_audit = common.quantity(aud, "total_gross_area_cad")
 
         assert net_stats == pytest.approx(exp["total_net_area"], rel=1e-3, abs=1e-2), rel
         assert gross_stats == pytest.approx(exp["total_gross_area"], rel=1e-3, abs=1e-2), rel
@@ -103,7 +104,7 @@ def test_public_15_dwgs_match_regression_snapshot(tmp_path: Path):
         assert net_audit == pytest.approx(net_stats, rel=1e-4, abs=1e-2), f"{rel} measure!=audit net"
         assert gross_loops == pytest.approx(gross_stats, rel=1e-4, abs=1e-2), f"{rel} measure!=loops gross"
         assert gross_audit == pytest.approx(gross_stats, rel=1e-4, abs=1e-2), f"{rel} measure!=audit gross"
-        assert float(st.get("total_linear_length") or 0.0) == pytest.approx(exp["total_linear_length"], rel=1e-3, abs=1e-2), rel
+        assert common.quantity(st, "total_linear_length") == pytest.approx(exp["total_linear_length"], rel=1e-3, abs=1e-2), rel
         assert aud.get("total_dims") == exp["audit_total_dims"], rel
         assert aud.get("drawing_regime") == exp["drawing_regime"], rel
 
@@ -184,8 +185,8 @@ def test_public_15_dwgs_match_regression_snapshot(tmp_path: Path):
 
 
 def test_public_native_dwg_annotate_and_xref_bbox(tmp_path: Path):
-    src = PUBLIC_DIR / "sample_AC1018.dwg"
-    out_dwg = tmp_path / "annotated_AC1018.dwg"
+    src = PUBLIC_DIR / "lineweights.dwg"
+    out_dwg = tmp_path / "annotated_lineweights.dwg"
     before = inspect_cad(src)
     res = annotate_drawing(
         src,

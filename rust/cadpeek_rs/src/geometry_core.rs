@@ -29,6 +29,26 @@ use crate::inspect_engine::*;
 use crate::titleblock_tables::*;
 use crate::measure_search::*;
 
+/// Preserve the caller's short-segment policy and the original endpoint bits.
+#[inline]
+pub(crate) fn nearest_segment_point(
+    p: [f64; 2], a: [f64; 2], b: [f64; 2], min_len_sq: f64,
+) -> [f64; 2] {
+    let line = rstar::primitives::Line::new(a, b);
+    if line.length_2() <= min_len_sq {
+        return a;
+    }
+    line.nearest_point(&p)
+}
+
+pub(crate) const MATCH_MIN_LEN_SQ: f64 = 1e-18;
+
+#[inline]
+pub(crate) fn dist_pt_seg(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let [x, y] = nearest_segment_point(p, a, b, MATCH_MIN_LEN_SQ);
+    (p[0] - x).hypot(p[1] - y)
+}
+
 pub fn ocs_xy(normal_z: f64, x: f64, y: f64) -> (f64, f64) {
     if normal_z < -0.999 {
         (-x, y)
@@ -55,142 +75,150 @@ pub(crate) fn proxy_text_etype(class_name: &str) -> &'static str {
     }
 }
 
-/// Sample a single bulge segment `(p0 -> p1, bulge)` in OCS 2D, appending intermediate points
-/// (excluding `p0`, including `p1`) into `out`.
-pub(crate) fn push_ocs_bulge_segment(
-    out: &mut Vec<(f64, f64)>,
-    p0: (f64, f64),
-    p1: (f64, f64),
-    bulge: f64,
-) {
-    if !bulge.is_finite() || bulge.abs() < 1e-6 {
-        out.push(p1);
-        return;
+/// Include both source endpoints and the extrema of each projected arc.
+/// Transforming the sampled OCS box would overestimate rotated inserts.
+fn bulge_poly_bounds(
+    mut vertices: impl Iterator<Item = ([f64; 2], f64)>,
+    closed: bool, normal: acadrust::types::Vector3, elevation: f64,
+    parent: &crate::transform::Mat4,
+) -> Option<(f64, f64, f64, f64)> {
+    let first = vertices.next()?;
+    let m = parent.mul(&crate::transform::Mat4::from_ocs_arbitrary_axis(normal));
+    let point = |[x, y]: [f64; 2]| kurbo::Point::from(m.apply_xyz_xy(x, y, elevation));
+    let p = point(first.0);
+    let mut bounds = kurbo::Rect::from_points(p, p);
+    let mut prev = first;
+    for next in vertices.chain(closed.then_some(first)) {
+        bounds = bounds.union_pt(point(next.0));
+        if let Some(arc) = curves::bulge_arc(prev.0, next.0, prev.1) {
+            let r = arc.radii.x;
+            let projected = crate::transform::ProjectedArc {
+                center: m.apply_xyz_xy(arc.center.x, arc.center.y, elevation),
+                u: (m.0[0] * r, m.0[4] * r),
+                v: (m.0[1] * r, m.0[5] * r),
+                start: arc.start_angle,
+                sweep: arc.sweep_angle,
+            };
+            if let Some((x0, y0, x1, y1)) = projected.bbox() {
+                bounds = bounds.union(kurbo::Rect::new(x0, y0, x1, y1));
+            }
+        }
+        prev = next;
     }
-    let dx = p1.0 - p0.0;
-    let dy = p1.1 - p0.1;
-    let chord = dx.hypot(dy);
-    if chord < 1e-9 {
-        out.push(p1);
-        return;
-    }
-    let theta = 4.0 * bulge.atan();
-    let half = 0.5 * theta;
-    let sin_h = half.sin();
-    if sin_h.abs() < 1e-9 {
-        out.push(p1);
-        return;
-    }
-    let r = (chord / (2.0 * sin_h)).abs();
-    let d_perp = r * half.cos() * if bulge >= 0.0 { 1.0 } else { -1.0 };
-    let mx = 0.5 * (p0.0 + p1.0);
-    let my = 0.5 * (p0.1 + p1.1);
-    let nx = -dy / chord;
-    let ny = dx / chord;
-    let cx = mx + nx * d_perp;
-    let cy = my + ny * d_perp;
-    let a0 = (p0.1 - cy).atan2(p0.0 - cx);
-    let steps = ((theta.abs() / (std::f64::consts::PI / 18.0)).ceil() as usize).clamp(4, 32);
-    for s in 1..=steps {
-        let a = a0 + theta * (s as f64) / (steps as f64);
-        out.push((cx + r * a.cos(), cy + r * a.sin()));
+    let b = (bounds.x0, bounds.y0, bounds.x1, bounds.y1);
+    is_finite_box(b).then_some(b)
+}
+
+#[cfg(test)]
+#[test]
+fn projected_bulge_bounds_include_extrema_between_samples() {
+    use crate::transform::Mat4;
+    use acadrust::types::Vector3;
+    // Rotated diameter of a radius-five circle. Neither extremum is on the ten-degree grid.
+    let pts = [([-3., -4.], 1.), ([3., 4.], 0.)];
+    for (mirror, expected) in [(1., (-3., -5., 5., 4.)), (-1., (-5., -5., 3., 4.))] {
+        let normal = Vector3::new(0., 0., mirror);
+        let b = bulge_poly_bounds(pts.into_iter(), false, normal, 0., &Mat4::IDENTITY).unwrap();
+        for (v, want) in [(b.0, expected.0), (b.1, expected.1), (b.2, expected.2), (b.3, expected.3)] {
+            assert!((v - want).abs() < 1e-12, "{b:?}");
+        }
     }
 }
 
-/// Sample exact 2D WCS boundary loops for a `HATCH` entity (one contour per non-degenerate boundary
-/// path), without inflating partial circular or elliptic arcs into full `center ± radius` circles.
-pub(crate) fn hatch_boundary_loops_2d(h: &acadrust::entities::Hatch) -> Vec<Vec<(f64, f64)>> {
+/// Project only after applying the full block placement. Boundary coordinates
+/// and pattern origins share the same object plane.
+pub(crate) fn hatch_plane(h: &acadrust::entities::Hatch, world: &crate::transform::Mat4) -> crate::transform::Mat4 {
+    let axes = crate::transform::Mat4::from_ocs_arbitrary_axis(h.normal);
+    let placed = if h.is_mpolygon {
+        let offset = h.mpolygon_x_direction;
+        world.mul(&crate::transform::Mat4::translation(offset.x, offset.y, 0.))
+    } else {
+        *world
+    };
+    placed.mul(&axes).mul(&crate::transform::Mat4::translation(0., 0., h.elevation))
+}
+
+/// The reader has already converted ellipse angles to parameters in radians.
+pub(crate) fn hatch_arc(edge: &acadrust::entities::BoundaryEdge) -> Option<kurbo::Arc> {
     use acadrust::entities::BoundaryEdge;
-    use std::f64::consts::TAU;
+    let (center, rx, ry, rotation, start, end, ccw) = match edge {
+        BoundaryEdge::CircularArc(e) => (e.center, e.radius.abs(), e.radius.abs(),
+            0., e.start_angle, e.end_angle, e.counter_clockwise),
+        BoundaryEdge::EllipticArc(e) => {
+            let axis = e.major_axis_endpoint;
+            let r = axis.x.hypot(axis.y);
+            (e.center, r, r * e.minor_axis_ratio.abs(), axis.y.atan2(axis.x),
+                e.start_angle, e.end_angle, e.counter_clockwise)
+        }
+        _ => return None,
+    };
+    if !rx.is_finite() || rx <= 1e-12 || !ry.is_finite() || !start.is_finite() || !end.is_finite() {
+        return None;
+    }
+    let span = end - start;
+    let tau = std::f64::consts::TAU;
+    // A full turn may differ by a few ulps after DXF ellipse conversion.
+    let sweep = if (span.abs() - tau).abs() <= 8. * f64::EPSILON * tau {
+        tau
+    } else {
+        span.rem_euclid(tau)
+    };
+    let sign = if ccw { 1. } else { -1. };
+    Some(kurbo::Arc::new((center.x, center.y), (rx, ry), sign * start, sign * sweep, rotation))
+}
 
-    let mut loops: Vec<Vec<(f64, f64)>> = Vec::with_capacity(h.paths.len());
+pub(crate) fn hatch_boundary_loops(
+    paths: &[acadrust::entities::BoundaryPath],
+    plane: &crate::transform::Mat4,
+    limit: usize,
+) -> Vec<Vec<[f64; 2]>> {
+    project_hatch_loops(paths, plane, limit, |_, n| n, |_| {})
+}
 
-    for path in &h.paths {
-        let mut path_pts: Vec<(f64, f64)> = Vec::new();
+pub(crate) fn project_hatch_loops(
+    paths: &[acadrust::entities::BoundaryPath],
+    plane: &crate::transform::Mat4,
+    limit: usize,
+    steps: impl Fn(f64, usize) -> usize,
+    mut accepted: impl FnMut(usize),
+) -> Vec<Vec<[f64; 2]>> {
+    use acadrust::entities::BoundaryEdge;
+    use kurbo::ParamCurve;
+
+    let mut loops = Vec::with_capacity(paths.len().min(limit));
+    for (index, path) in paths.iter().enumerate() {
+        if loops.len() >= limit {
+            break;
+        }
+        let mut path_pts: Vec<[f64; 2]> = Vec::new();
         let mut push_ocs = |x: f64, y: f64| {
             if x.is_finite() && y.is_finite() {
-                let (wx, wy) = ocs_to_wcs_xy(h.normal, x, y, h.elevation);
+                let (wx, wy) = plane.apply_xy(x, y);
                 if wx.is_finite() && wy.is_finite() {
-                    path_pts.push((wx, wy));
+                    path_pts.push([wx, wy]);
                 }
             }
         };
         for edge in &path.edges {
             match edge {
                 BoundaryEdge::Polyline(hp) => {
-                    let n = hp.vertices.len();
-                    if n == 0 {
-                        continue;
-                    }
-                    let mut local: Vec<(f64, f64)> = Vec::with_capacity(n + 8);
-                    local.push((hp.vertices[0].x, hp.vertices[0].y));
-                    let segs = if hp.is_closed { n } else { n.saturating_sub(1) };
-                    for i in 0..segs {
-                        let v0 = hp.vertices[i];
-                        let v1 = hp.vertices[(i + 1) % n];
-                        push_ocs_bulge_segment(&mut local, (v0.x, v0.y), (v1.x, v1.y), v0.z);
-                    }
-                    for (lx, ly) in local {
-                        push_ocs(lx, ly);
-                    }
+                    curves::visit_placed_bulge_poly(
+                        hp.vertices.iter().map(|v| ([v.x, v.y], v.z)), hp.is_closed, plane,
+                        |angle, r| steps(angle, curves::display_arc_steps(angle, r)),
+                        |[x, y]| push_ocs(x, y),
+                    );
                 }
                 BoundaryEdge::Line(l) => {
                     push_ocs(l.start.x, l.start.y);
                     push_ocs(l.end.x, l.end.y);
                 }
-                BoundaryEdge::CircularArc(a) => {
-                    let r = a.radius.abs();
-                    if !r.is_finite() || r <= 1e-12 || !a.start_angle.is_finite() || !a.end_angle.is_finite() {
-                        continue;
-                    }
-                    let raw_span = a.end_angle - a.start_angle;
-                    let mut sweep = raw_span.rem_euclid(TAU);
-                    if raw_span.abs() >= TAU - 1e-6 || (sweep < 1e-9 && raw_span.abs() > 1e-9) {
-                        sweep = TAU;
-                    }
-                    let steps = ((sweep * 8.0).ceil() as usize).clamp(4, 32);
-                    for s in 0..=steps {
-                        let frac = (s as f64) / (steps as f64);
-                        let ang = if a.counter_clockwise {
-                            a.start_angle + sweep * frac
-                        } else {
-                            -a.start_angle - sweep * frac
-                        };
-                        push_ocs(a.center.x + r * ang.cos(), a.center.y + r * ang.sin());
-                    }
-                }
-                BoundaryEdge::EllipticArc(el) => {
-                    let a_len = el.major_axis_endpoint.x.hypot(el.major_axis_endpoint.y);
-                    if !a_len.is_finite()
-                        || a_len <= 1e-12
-                        || !el.minor_axis_ratio.is_finite()
-                        || !el.start_angle.is_finite()
-                        || !el.end_angle.is_finite()
-                    {
-                        continue;
-                    }
-                    let b_len = a_len * el.minor_axis_ratio.abs();
-                    let rot = el.major_axis_endpoint.y.atan2(el.major_axis_endpoint.x);
-                    let (cr, sr) = (rot.cos(), rot.sin());
-                    let raw_span = el.end_angle - el.start_angle;
-                    let mut sweep = raw_span.rem_euclid(TAU);
-                    if raw_span.abs() >= TAU - 1e-6 || (sweep < 1e-9 && raw_span.abs() > 1e-9) {
-                        sweep = TAU;
-                    }
-                    let steps = ((sweep * 8.0).ceil() as usize).clamp(4, 32);
-                    for s in 0..=steps {
-                        let frac = (s as f64) / (steps as f64);
-                        let t = if el.counter_clockwise {
-                            el.start_angle + sweep * frac
-                        } else {
-                            -el.start_angle - sweep * frac
-                        };
-                        let ex = a_len * t.cos();
-                        let ey = b_len * t.sin();
-                        push_ocs(
-                            el.center.x + ex * cr - ey * sr,
-                            el.center.y + ex * sr + ey * cr,
-                        );
+                BoundaryEdge::CircularArc(_) | BoundaryEdge::EllipticArc(_) => {
+                    let Some(arc) = hatch_arc(edge) else { continue };
+                    let angle = arc.sweep_angle.abs();
+                    let n = steps(angle, ((angle * 8.).ceil() as usize).clamp(4, 32));
+                    for i in 0..=n {
+                        let p = arc.eval(i as f64 / n as f64);
+                        push_ocs(p.x, p.y);
                     }
                 }
                 BoundaryEdge::Spline(sp) => {
@@ -209,7 +237,7 @@ pub(crate) fn hatch_boundary_loops_2d(h: &acadrust::entities::Hatch) -> Vec<Vec<
         let mut py0 = f64::INFINITY;
         let mut px1 = f64::NEG_INFINITY;
         let mut py1 = f64::NEG_INFINITY;
-        for &(x, y) in &path_pts {
+        for &[x, y] in &path_pts {
             px0 = px0.min(x);
             py0 = py0.min(y);
             px1 = px1.max(x);
@@ -218,15 +246,24 @@ pub(crate) fn hatch_boundary_loops_2d(h: &acadrust::entities::Hatch) -> Vec<Vec<
         if (px1 - px0).abs() <= 1e-15 && (py1 - py0).abs() <= 1e-15 {
             continue;
         }
+        accepted(index);
         loops.push(path_pts);
     }
     loops
 }
 
-/// Sample exact 2D WCS boundary points for a `HATCH` entity without inflating partial circular
-/// or elliptic arcs into full `center ± radius` circles.
-pub(crate) fn hatch_boundary_points_2d(h: &acadrust::entities::Hatch) -> Vec<(f64, f64)> {
-    hatch_boundary_loops_2d(h).into_iter().flatten().collect()
+/// Sample boundary points for standalone WCS bounds.
+pub(crate) fn hatch_boundary_points_2d(h: &acadrust::entities::Hatch) -> impl Iterator<Item = (f64, f64)> {
+    let plane = hatch_plane(h, &crate::transform::Mat4::IDENTITY);
+    hatch_boundary_loops(&h.paths, &plane, usize::MAX).into_iter().flatten().map(Into::into)
+}
+
+fn point_bounds(mut pts: impl Iterator<Item = (f64, f64)>) -> Option<(f64, f64, f64, f64)> {
+    let (x, y) = pts.next()?;
+    let bbox = pts.fold((x, y, x, y), |(x0, y0, x1, y1), (x, y)| {
+        (x0.min(x), y0.min(y), x1.max(x), y1.max(y))
+    });
+    is_finite_box(bbox).then_some(bbox)
 }
 
 pub fn dxftype_name(e: &EntityType) -> &'static str {
@@ -394,10 +431,20 @@ pub fn resolve_active_layout_with_reason<'a>(
     }
 
     if !layout_arg.is_empty() && !layout_arg.eq_ignore_ascii_case("auto") {
-        for (raw_name, br_h, ents, _, _) in cached_ents {
-            if raw_name == layout_arg || decode_ctx.decode_text(&raw_name, "") == layout_arg {
-                return Ok((raw_name, br_h, ents, summaries, "explicit_arg".to_string()));
-            }
+        // Keep exact matches first. Some writers spell the standard model tab MODEL.
+        let index = summaries
+            .iter()
+            .position(|s| s.raw_name == layout_arg || s.name == layout_arg)
+            .or_else(|| {
+                if layout_arg.eq_ignore_ascii_case("Model") {
+                    summaries.iter().position(|s| s.raw_name.eq_ignore_ascii_case("Model"))
+                } else {
+                    None
+                }
+            });
+        if let Some(i) = index {
+            let (raw_name, br_h, ents, _, _) = cached_ents.swap_remove(i);
+            return Ok((raw_name, br_h, ents, summaries, "explicit_arg".to_string()));
         }
         let avail: Vec<String> = summaries.iter().map(|s| s.name.clone()).collect();
         return Err(format!("Layout '{layout_arg}' not found. Available: {avail:?}"));
@@ -905,88 +952,15 @@ pub(crate) fn entity_raw_bbox_2d_with_ctx(
         EntityType::AttributeEntity(att) => {
             return attrib_visual_corners_2d(att, decode_ctx).and_then(|pts| aabb_of_4(&pts));
         }
-        EntityType::LwPolyline(lp) => {
-            let n = lp.vertices.len();
-            if n == 0 {
-                return None;
-            }
-            let mut local: Vec<(f64, f64)> = Vec::with_capacity(n + 8);
-            local.push((lp.vertices[0].location.x, lp.vertices[0].location.y));
-            let segs = if lp.is_closed { n } else { n.saturating_sub(1) };
-            for i in 0..segs {
-                let v0 = &lp.vertices[i];
-                let v1 = &lp.vertices[(i + 1) % n];
-                push_ocs_bulge_segment(
-                    &mut local,
-                    (v0.location.x, v0.location.y),
-                    (v1.location.x, v1.location.y),
-                    v0.bulge,
-                );
-            }
-            let mut xmin = f64::INFINITY;
-            let mut ymin = f64::INFINITY;
-            let mut xmax = f64::NEG_INFINITY;
-            let mut ymax = f64::NEG_INFINITY;
-            for (lx, ly) in local {
-                let (x, y) = ocs_to_wcs_xy(lp.normal, lx, ly, lp.elevation);
-                xmin = xmin.min(x);
-                ymin = ymin.min(y);
-                xmax = xmax.max(x);
-                ymax = ymax.max(y);
-            }
-            let b = (xmin, ymin, xmax, ymax);
-            return if is_finite_box(b) { Some(b) } else { None };
-        }
-        EntityType::Polyline2D(p) => {
-            let n = p.vertices.len();
-            if n == 0 {
-                return None;
-            }
-            let mut local: Vec<(f64, f64)> = Vec::with_capacity(n + 8);
-            local.push((p.vertices[0].location.x, p.vertices[0].location.y));
-            let segs = if p.flags.is_closed() { n } else { n.saturating_sub(1) };
-            for i in 0..segs {
-                let v0 = &p.vertices[i];
-                let v1 = &p.vertices[(i + 1) % n];
-                push_ocs_bulge_segment(
-                    &mut local,
-                    (v0.location.x, v0.location.y),
-                    (v1.location.x, v1.location.y),
-                    v0.bulge,
-                );
-            }
-            let mut xmin = f64::INFINITY;
-            let mut ymin = f64::INFINITY;
-            let mut xmax = f64::NEG_INFINITY;
-            let mut ymax = f64::NEG_INFINITY;
-            for (lx, ly) in local {
-                let (x, y) = ocs_to_wcs_xy(p.normal, lx, ly, p.elevation);
-                xmin = xmin.min(x);
-                ymin = ymin.min(y);
-                xmax = xmax.max(x);
-                ymax = ymax.max(y);
-            }
-            let b = (xmin, ymin, xmax, ymax);
-            return if is_finite_box(b) { Some(b) } else { None };
-        }
-        EntityType::Hatch(h) => {
-            let pts = hatch_boundary_points_2d(h);
-            if pts.is_empty() {
-                return None;
-            }
-            let mut xmin = f64::INFINITY;
-            let mut ymin = f64::INFINITY;
-            let mut xmax = f64::NEG_INFINITY;
-            let mut ymax = f64::NEG_INFINITY;
-            for (x, y) in pts {
-                xmin = xmin.min(x);
-                ymin = ymin.min(y);
-                xmax = xmax.max(x);
-                ymax = ymax.max(y);
-            }
-            let b = (xmin, ymin, xmax, ymax);
-            return if is_finite_box(b) { Some(b) } else { None };
-        }
+        EntityType::LwPolyline(lp) => return bulge_poly_bounds(
+            lp.vertices.iter().map(|v| ([v.location.x, v.location.y], v.bulge)),
+            lp.is_closed, lp.normal, lp.elevation, &crate::transform::Mat4::IDENTITY,
+        ),
+        EntityType::Polyline2D(pl) => return bulge_poly_bounds(
+            pl.vertices.iter().map(|v| ([v.location.x, v.location.y], v.bulge)),
+            pl.flags.is_closed(), pl.normal, pl.elevation, &crate::transform::Mat4::IDENTITY,
+        ),
+        EntityType::Hatch(h) => return point_bounds(hatch_boundary_points_2d(h)),
         EntityType::Spline(sp) => return spline_bbox(sp, crate::transform::Mat4::IDENTITY),
         EntityType::Solid3D(_)
         | EntityType::Region(_)
@@ -1679,22 +1653,7 @@ pub(crate) fn entity_bbox_rotated_indexed(
         }
     };
     let box_of_pts = |pts: &[(f64, f64)]| -> Option<(f64, f64, f64, f64)> {
-        if pts.is_empty() {
-            return None;
-        }
-        let mut xmin = f64::INFINITY;
-        let mut ymin = f64::INFINITY;
-        let mut xmax = f64::NEG_INFINITY;
-        let mut ymax = f64::NEG_INFINITY;
-        for &(x, y) in pts {
-            let (rx, ry) = apply_r(x, y);
-            xmin = xmin.min(rx);
-            ymin = ymin.min(ry);
-            xmax = xmax.max(rx);
-            ymax = ymax.max(ry);
-        }
-        let b = (xmin, ymin, xmax, ymax);
-        if is_finite_box(b) { Some(b) } else { None }
+        point_bounds(pts.iter().map(|&(x, y)| apply_r(x, y)))
     };
 
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
@@ -1780,8 +1739,7 @@ pub(crate) fn entity_bbox_rotated_indexed(
             };
         }
         EntityType::Hatch(h) if do_rot => {
-            let pts = hatch_boundary_points_2d(h);
-            return box_of_pts(&pts);
+            return point_bounds(hatch_boundary_points_2d(h).map(|(x, y)| apply_r(x, y)));
         }
         EntityType::Spline(sp) if do_rot => {
             return spline_bbox(sp, crate::transform::Mat4::rotation_z(sin_a.atan2(cos_a)));
@@ -1939,14 +1897,7 @@ pub(crate) fn compute_smart_bbox_with_stats(
             })
             .collect();
         let rt = RTree::bulk_load(rt_items);
-        let mut parent: Vec<usize> = (0..m).collect();
-        fn uf_find(p: &mut [usize], mut x: usize) -> usize {
-            while p[x] != x {
-                p[x] = p[p[x]];
-                x = p[x];
-            }
-            x
-        }
+        let mut groups = crate::components::UnionFind::new(m);
         for (i, s) in seeds.iter().enumerate() {
             let (x0, y0, x1, y1) = s.bb;
             let env = AABB::from_corners(
@@ -1956,22 +1907,19 @@ pub(crate) fn compute_smart_bbox_with_stats(
             for hit in rt.locate_in_envelope_intersecting(env) {
                 let j = hit.data;
                 if j > i {
-                    let ri = uf_find(&mut parent, i);
-                    let rj = uf_find(&mut parent, j);
-                    if ri != rj {
-                        parent[rj] = ri;
-                    }
+                    groups.union(i, j);
                 }
             }
         }
 
+        let labels = groups.into_labeling();
         struct CompBox {
             count: usize,
             bb: (f64, f64, f64, f64),
         }
         let mut comps: HashMap<usize, CompBox> = HashMap::new();
         for (i, s) in seeds.iter().enumerate() {
-            let root = uf_find(&mut parent, i);
+            let root = labels[i];
             let ent = comps.entry(root).or_insert(CompBox {
                 count: 0,
                 bb: s.bb,
@@ -2011,7 +1959,7 @@ pub(crate) fn compute_smart_bbox_with_stats(
         let remote_island_thresh = 20.0 * main_cluster_diag;
 
         for (i, &(x0, y0, x1, y1)) in boxes.iter().enumerate() {
-            let root = uf_find(&mut parent, box_to_seed[i]);
+            let root = labels[box_to_seed[i]];
             let comp = &comps[&root];
             let d = (x1 - x0).hypot(y1 - y0);
             let is_tiny_far =
@@ -2294,6 +2242,13 @@ pub(crate) fn exact_insert_bbox_mat4(
                             push_box!(b);
                         }
                     }
+                    EntityType::Hatch(hatch) if !hatch.is_mpolygon => {
+                        *leaf_budget = leaf_budget.saturating_sub(1);
+                        let plane = hatch_plane(hatch, &cell_m);
+                        for [x, y] in hatch_boundary_loops(&hatch.paths, &plane, usize::MAX).into_iter().flatten() {
+                            push_xy!(x, y);
+                        }
+                    }
                     EntityType::Line(l) => {
                         *leaf_budget = leaf_budget.saturating_sub(1);
                         let (x0, y0) = cell_m.apply_xyz_xy(l.start.x, l.start.y, l.start.z);
@@ -2301,54 +2256,22 @@ pub(crate) fn exact_insert_bbox_mat4(
                         push_xy!(x0, y0);
                         push_xy!(x1, y1);
                     }
-                    EntityType::LwPolyline(lp) => {
+                    EntityType::LwPolyline(pl) => {
                         *leaf_budget = leaf_budget.saturating_sub(1);
-                        let m_ocs = cell_m.mul(&crate::transform::Mat4::from_ocs_arbitrary_axis(lp.normal));
-                        let nv = lp.vertices.len();
-                        let segs = if lp.is_closed && nv >= 2 { nv } else { nv.saturating_sub(1) };
-                        for v in &lp.vertices {
-                            let (wx, wy) = m_ocs.apply_xyz_xy(v.location.x, v.location.y, lp.elevation);
-                            push_xy!(wx, wy);
+                        if let Some(b) = bulge_poly_bounds(
+                            pl.vertices.iter().map(|v| ([v.location.x, v.location.y], v.bulge)),
+                            pl.is_closed, pl.normal, pl.elevation, &cell_m,
+                        ) {
+                            push_box!(b);
                         }
-                        for i in 0..segs {
-                            let v0 = &lp.vertices[i];
-                            let b = v0.bulge;
-                            if b.abs() > 1e-6 && b.is_finite() {
-                                let v1 = &lp.vertices[(i + 1) % nv];
-                                let (x0, y0) = (v0.location.x, v0.location.y);
-                                let (x1, y1) = (v1.location.x, v1.location.y);
-                                let chord = (x1 - x0).hypot(y1 - y0);
-                                if chord > 1e-12 {
-                                    let theta = 4.0 * b.atan();
-                                    let half = theta * 0.5;
-                                    let sin_h = half.sin();
-                                    if sin_h.abs() > 1e-12 {
-                                        let r = (chord * 0.5 / sin_h).abs();
-                                        let h_c = chord * 0.5 / half.tan();
-                                        let mx = 0.5 * (x0 + x1);
-                                        let my = 0.5 * (y0 + y1);
-                                        let nx = -(y1 - y0) / chord;
-                                        let ny = (x1 - x0) / chord;
-                                        let cx = mx + nx * h_c;
-                                        let cy = my + ny * h_c;
-                                        let a0 = (y0 - cy).atan2(x0 - cx);
-                                        let (sa, ea) = if theta >= 0.0 {
-                                            (a0, a0 + theta)
-                                        } else {
-                                            (a0 + theta, a0)
-                                        };
-                                        if let Some(ab) = cell_m.transform_arc_bbox_xy(
-                                            acadrust::types::Vector3::new(cx, cy, lp.elevation),
-                                            r,
-                                            sa,
-                                            ea,
-                                            lp.normal,
-                                        ) {
-                                            push_box!(ab);
-                                        }
-                                    }
-                                }
-                            }
+                    }
+                    EntityType::Polyline2D(pl) => {
+                        *leaf_budget = leaf_budget.saturating_sub(1);
+                        if let Some(b) = bulge_poly_bounds(
+                            pl.vertices.iter().map(|v| ([v.location.x, v.location.y], v.bulge)),
+                            pl.flags.is_closed(), pl.normal, pl.elevation, &cell_m,
+                        ) {
+                            push_box!(b);
                         }
                     }
                     EntityType::Spline(sp) => {
@@ -2363,7 +2286,7 @@ pub(crate) fn exact_insert_bbox_mat4(
                         push_xy!(wx, wy);
                     }
                     _ => {
-                        // Fall back cleanly on complex entities (TEXT, HATCH, TABLE, etc.)
+                        // Fall back cleanly on complex entities (TEXT, TABLE, etc.)
                         // so block_bboxes path handles full visual corners & layer visibility.
                         visiting.remove(&key);
                         return None;

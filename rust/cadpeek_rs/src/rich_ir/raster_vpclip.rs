@@ -446,16 +446,6 @@ pub fn decode_raster_image_from_bytes(
     })
 }
 
-#[inline]
-fn tessellate_ocs_bulge_poly(
-    verts: &[([f64; 2], f64)],
-    closed: bool,
-    elevation: f64,
-    normal: Vector3,
-) -> Vec<[f64; 2]> {
-    cad_kernel::curves::tessellate_ocs_bulge_poly(verts, closed, elevation, normal)
-}
-
 fn sample_spline_2d(sp: &acadrust::entities::Spline) -> Vec<[f64; 2]> {
     let mut out = crate::curves::eval_spline_2d_arr(sp);
     if out.len() >= 3 {
@@ -478,20 +468,16 @@ pub fn extract_viewport_clip_polygon(doc: &CadDocument, vp: &Viewport) -> Option
     let entity = doc.get_entity(vp.clip_boundary_handle)?;
     let pts: Vec<[f64; 2]> = match entity {
         EntityType::LwPolyline(lp) => {
-            let raw: Vec<([f64; 2], f64)> = lp
-                .vertices
-                .iter()
-                .map(|v| ([v.location.x, v.location.y], v.bulge))
-                .collect();
-            tessellate_ocs_bulge_poly(&raw, lp.is_closed, lp.elevation, lp.normal)
+            crate::curves::viewport_bulge_poly(
+                lp.vertices.iter().map(|v| ([v.location.x, v.location.y], v.bulge)),
+                lp.is_closed, lp.elevation, lp.normal,
+            )
         }
         EntityType::Polyline2D(pl) => {
-            let raw: Vec<([f64; 2], f64)> = pl
-                .vertices
-                .iter()
-                .map(|v| ([v.location.x, v.location.y], v.bulge))
-                .collect();
-            tessellate_ocs_bulge_poly(&raw, pl.flags.is_closed(), pl.elevation, pl.normal)
+            crate::curves::viewport_bulge_poly(
+                pl.vertices.iter().map(|v| ([v.location.x, v.location.y], v.bulge)),
+                pl.flags.is_closed(), pl.elevation, pl.normal,
+            )
         }
         EntityType::Circle(ci) => {
             if !ci.radius.is_finite() || ci.radius <= 1e-9 {

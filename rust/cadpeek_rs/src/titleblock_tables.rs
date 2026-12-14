@@ -315,14 +315,7 @@ pub(crate) fn extract_grid_tables_rs(
         .collect();
     let seg_tree = RTree::bulk_load(seg_items);
 
-    let mut parent: Vec<usize> = (0..n_segs).collect();
-    fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
-        while parent[x] != x {
-            parent[x] = parent[parent[x]];
-            x = parent[x];
-        }
-        x
-    }
+    let mut parent = crate::components::UnionFind::new(n_segs);
     for (i, &(a, b, _)) in ortho_segs.iter().enumerate() {
         let env = AABB::from_corners(
             [a.0.min(b.0) - snap_tol, a.1.min(b.1) - snap_tol],
@@ -331,23 +324,15 @@ pub(crate) fn extract_grid_tables_rs(
         for cand in seg_tree.locate_in_envelope_intersecting(env) {
             let j = cand.data;
             if j > i {
-                let ri = uf_find(&mut parent, i);
-                let rj = uf_find(&mut parent, j);
-                if ri != rj {
-                    parent[ri] = rj;
-                }
+                parent.union(i, j);
             }
         }
     }
-    let mut seg_comps: HashMap<usize, Vec<usize>> = HashMap::new();
-    for i in 0..n_segs {
-        let r = uf_find(&mut parent, i);
-        seg_comps.entry(r).or_default().push(i);
-    }
+    let seg_comps = crate::components::groups(parent);
 
     // Polygonize each component into rectangular cell faces!
     let mut raw_cells: Vec<(f64, f64, f64, f64, f64)> = Vec::new(); // (x0, y0, x1, y1, area)
-    for (_root, idxs) in &seg_comps {
+    for idxs in &seg_comps {
         if idxs.len() < 6 || idxs.len() > 8_000 {
             continue;
         }
@@ -482,25 +467,17 @@ pub(crate) fn extract_grid_tables_rs(
         .map(|(i, &(x0, y0, x1, y1))| GeomWithData::new(Rectangle::from_corners([x0, y0], [x1, y1]), i))
         .collect();
     let cell_tree = RTree::bulk_load(cell_items);
-    let mut c_parent: Vec<usize> = (0..nc).collect();
+    let mut c_parent = crate::components::UnionFind::new(nc);
     for (i, &(x0, y0, x1, y1)) in cell_boxes.iter().enumerate() {
         let env = AABB::from_corners([x0 - cell_buf, y0 - cell_buf], [x1 + cell_buf, y1 + cell_buf]);
         for cand in cell_tree.locate_in_envelope_intersecting(env) {
             let j = cand.data;
             if j > i {
-                let ri = uf_find(&mut c_parent, i);
-                let rj = uf_find(&mut c_parent, j);
-                if ri != rj {
-                    c_parent[ri] = rj;
-                }
+                c_parent.union(i, j);
             }
         }
     }
-    let mut tbl_comps: HashMap<usize, Vec<usize>> = HashMap::new();
-    for i in 0..nc {
-        let r = uf_find(&mut c_parent, i);
-        tbl_comps.entry(r).or_default().push(i);
-    }
+    let tbl_comps = crate::components::groups(c_parent);
 
     let cluster_coords = |mut vals: Vec<f64>, tol: f64| -> Vec<f64> {
         vals.sort_by(|a, b| a.total_cmp(b));
@@ -542,7 +519,7 @@ pub(crate) fn extract_grid_tables_rs(
     // Split off internal drawing-frame cavities inside each connected component purely by
     // local component geometry (no full-sheet bbox dependency and no text-keyword blacklists).
     let mut clean_comps: Vec<Vec<usize>> = Vec::with_capacity(tbl_comps.len());
-    for (_root, comp) in tbl_comps {
+    for comp in tbl_comps {
         if comp.len() < 4 {
             continue;
         }
@@ -625,7 +602,7 @@ pub(crate) fn extract_grid_tables_rs(
         let s_buf = (s_min_dim * 0.15)
             .max(snap_tol * 2.0)
             .min((med_th * 0.8).max(s_min_dim * 0.25));
-        let mut sub_parent: Vec<usize> = (0..surviving.len()).collect();
+        let mut sub_parent = crate::components::UnionFind::new(surviving.len());
         if surviving.len() >= 32 {
             let sub_tree = RTree::bulk_load(
                 surviving
@@ -645,11 +622,7 @@ pub(crate) fn extract_grid_tables_rs(
                     if b <= a {
                         continue;
                     }
-                    let ra = uf_find(&mut sub_parent, a);
-                    let rb = uf_find(&mut sub_parent, b);
-                    if ra != rb {
-                        sub_parent[ra] = rb;
-                    }
+                    sub_parent.union(a, b);
                 }
             }
         } else {
@@ -662,22 +635,16 @@ pub(crate) fn extract_grid_tables_rs(
                         && ay0 - s_buf <= by1
                         && ay1 + s_buf >= by0
                     {
-                        let ra = uf_find(&mut sub_parent, a);
-                        let rb = uf_find(&mut sub_parent, b);
-                        if ra != rb {
-                            sub_parent[ra] = rb;
-                        }
+                        sub_parent.union(a, b);
                     }
                 }
             }
         }
-        let mut sub_map: HashMap<usize, Vec<usize>> = HashMap::new();
-        for a in 0..surviving.len() {
-            let r = uf_find(&mut sub_parent, a);
-            sub_map.entry(r).or_default().push(surviving[a]);
-        }
-        for (_, sc) in sub_map {
+        for mut sc in crate::components::groups(sub_parent) {
             if sc.len() >= 4 {
+                for i in &mut sc {
+                    *i = surviving[*i];
+                }
                 clean_comps.push(sc);
             }
         }

@@ -37,6 +37,9 @@ pub struct ProbeInfo {
     pub file_size_bytes: u64,
     pub skipped_records: usize,
     pub recovered_errors: usize,
+    /// Raw auxiliary records retained by the reader, with no skipped geometry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserved_auxiliary_records: Option<usize>,
     pub unknown_entities: usize,
     pub extended_entities: usize,
     pub diag_count: usize,
@@ -357,6 +360,7 @@ pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
     }
 
     let _reading = crate::memory_budget::reading(size, ext == "dwg")?;
+    let mut preserved_auxiliary_records = None;
     let res = panic::catch_unwind(AssertUnwindSafe(|| -> Result<(CadDocument, usize, usize, usize), String> {
         if ext == "dwg" {
             let max_dwg_bytes = parse_cache_budget_bytes("CADPEEK_MAX_DWG_DECOMPRESSED_MB", 512);
@@ -370,6 +374,22 @@ pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
                 let rec = acadrust::RecoverOutcome::from_read_outcome(out).map_err(|e| {
                     format!("DwgRecoveryFailed: {e}")
                 })?;
+                let stats = &rec.stats;
+                if stats.stream_completed
+                    && stats.record_stream_read
+                    && stats.skipped_source_records == 0
+                    && stats.recovered_errors > 0
+                    && rec.repair.actions.is_empty()
+                    && stats.recovered_errors == stats.diagnostics.len()
+                    && stats.diagnostics.iter().all(|d| {
+                        d.code == "auxiliary-object-preserved"
+                            && matches!(d.record_type.as_deref(), Some(
+                                "ACDBVIEWREP" | "ACDBVIEWREPMODELSPACESOURCE" | "ACDBASSOCEDGEACTIONPARAM"
+                            ))
+                    })
+                {
+                    preserved_auxiliary_records = Some(stats.recovered_errors);
+                }
                 Ok((
                     rec.document,
                     rec.stats.skipped_source_records,
@@ -481,6 +501,7 @@ pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
                 file_size_bytes: size,
                 skipped_records: skipped,
                 recovered_errors: recovered,
+                preserved_auxiliary_records,
                 unknown_entities,
                 extended_entities,
                 diag_count,
@@ -497,7 +518,6 @@ pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
 // ---------------------------------------------------------------------------
 // Thread-safe 8-slot + byte-budgeted LRU CadDocument cache (keyed by path + mtime + size)
 // ---------------------------------------------------------------------------
-pub(crate) const DOC_CACHE_CAP: usize = 8;
 pub(crate) const DEFAULT_DOC_CACHE_MB: usize = 192;
 pub(crate) const TRIM_EVICT_THRESHOLD_BYTES: usize = 16 * 1024 * 1024;
 
@@ -591,23 +611,19 @@ pub(crate) struct DocCacheEntry {
     pub(crate) cached: Arc<CachedCadDoc>,
 }
 
-pub(crate) struct DocLruCache {
-    pub(crate) entries: Vec<DocCacheEntry>,
-    generation: u64,
+pub(crate) type DocLruCache = crate::cache_version::BudgetCache<DocCacheEntry>;
+
+impl crate::cache_version::CacheEntry for DocCacheEntry {
+    fn conflicts(&self, other: &Self) -> bool {
+        self.canon_path == other.canon_path || self.raw_path == other.raw_path
+    }
+
+    fn estimated_bytes(&self) -> usize {
+        self.est_bytes
+    }
 }
 
 impl DocLruCache {
-    pub(crate) fn new() -> Self {
-        Self {
-            entries: Vec::with_capacity(DOC_CACHE_CAP),
-            generation: 0,
-        }
-    }
-
-    pub(crate) fn total_bytes(&self) -> usize {
-        self.entries.iter().fold(0usize, |acc, e| acc.saturating_add(e.est_bytes))
-    }
-
     pub(crate) fn get_matching(
         &mut self,
         raw_path: &str,
@@ -615,43 +631,11 @@ impl DocLruCache {
         version: FileVersion,
     ) -> Option<Arc<CachedCadDoc>> {
         // Decode context can depend on the directory used to open a symlink.
-        let idx = self.entries.iter().position(|e| {
+        let entry = self.promote(|e| {
             e.canon_path == canon_path && e.raw_path == raw_path && e.version.same_content(version)
         })?;
-        let mut entry = self.entries.remove(idx);
         entry.version = version;
-        let cached = Arc::clone(&entry.cached);
-        self.entries.push(entry);
-        Some(cached)
-    }
-
-    pub(crate) fn insert_with_budget(&mut self, entry: DocCacheEntry, budget_bytes: usize) -> Vec<DocCacheEntry> {
-        let mut evicted = Vec::new();
-        if let Some(old_idx) = self
-            .entries
-            .iter()
-            .position(|e| e.canon_path == entry.canon_path || e.raw_path == entry.raw_path)
-        {
-            evicted.push(self.entries.remove(old_idx));
-        }
-        if budget_bytes == 0 {
-            evicted.extend(self.entries.drain(..));
-            evicted.push(entry);
-            return evicted;
-        }
-        // Refuse to pin an over-budget mega-drawing into the global cache.
-        if entry.est_bytes > budget_bytes {
-            evicted.push(entry);
-            return evicted;
-        }
-        while !self.entries.is_empty()
-            && (self.entries.len() >= DOC_CACHE_CAP
-                || self.total_bytes().saturating_add(entry.est_bytes) > budget_bytes)
-        {
-            evicted.push(self.entries.remove(0));
-        }
-        self.entries.push(entry);
-        evicted
+        Some(Arc::clone(&entry.cached))
     }
 }
 
@@ -682,11 +666,7 @@ pub(crate) fn doc_cache_contains_path_for_test(path_str: &str) -> bool {
 pub fn clear_cad_doc_cache() {
     let evicted = CORE_DOC_CACHE
         .get()
-        .map(|m| {
-            let mut g = lock_doc_cache(m);
-            g.generation = g.generation.wrapping_add(1);
-            std::mem::take(&mut g.entries)
-        })
+        .map(|m| lock_doc_cache(m).clear())
         .unwrap_or_default();
     let large_evicted = evicted
         .iter()
@@ -701,7 +681,57 @@ pub fn load_cad_doc_cached_with_hit(path_str: &str) -> Result<(Arc<CachedCadDoc>
     load_versioned_doc(path_str, None).map(|(doc, hit, _)| (doc, hit))
 }
 
+struct RequestSnapshot {
+    path: String,
+    loaded: Option<(Arc<CachedCadDoc>, FileVersion)>,
+}
+
+thread_local! {
+    static REQUEST_SNAPSHOT: std::cell::RefCell<Option<RequestSnapshot>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Reuse one host document during synchronous layout selection, query, measurement and
+/// result enrichment. XREFs and other requests retain normal LRU semantics.
+pub fn with_request_snapshot<T>(path: &str, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<RequestSnapshot>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            REQUEST_SNAPSHOT.replace(self.0.take());
+        }
+    }
+    let _restore = Restore(REQUEST_SNAPSHOT.replace(Some(RequestSnapshot {
+        path: path.to_owned(),
+        loaded: None,
+    })));
+    run()
+}
+
 pub(crate) fn load_versioned_doc(
+    path_str: &str,
+    known: Option<FileVersion>,
+) -> Result<(Arc<CachedCadDoc>, bool, FileVersion), String> {
+    let scoped = REQUEST_SNAPSHOT.with_borrow(|slot| {
+        slot.as_ref().filter(|s| s.path == path_str).map(|s| s.loaded.clone())
+    });
+    if let Some(Some((doc, version))) = scoped {
+        crate::cache_version::check_cancelled()?;
+        if !version.unchanged(Path::new(path_str)) {
+            return Err("InputChanged: drawing changed during request".into());
+        }
+        return Ok((doc, true, version));
+    }
+    let result = load_versioned_doc_inner(path_str, known)?;
+    if scoped.is_some() {
+        REQUEST_SNAPSHOT.with_borrow_mut(|slot| {
+            if let Some(s) = slot {
+                s.loaded = Some((Arc::clone(&result.0), result.2));
+            }
+        });
+    }
+    Ok(result)
+}
+
+fn load_versioned_doc_inner(
     path_str: &str,
     known: Option<FileVersion>,
 ) -> Result<(Arc<CachedCadDoc>, bool, FileVersion), String> {

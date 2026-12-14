@@ -44,6 +44,63 @@ pub(crate) struct FileVersion {
 
 pub(crate) const MAX_LOAD_ATTEMPTS: usize = 3;
 
+const CACHE_SLOTS: usize = 8;
+
+pub(crate) trait CacheEntry {
+    fn conflicts(&self, other: &Self) -> bool;
+    fn estimated_bytes(&self) -> usize;
+}
+
+/// Oldest first. Both caches invalidate in-flight builders on clear and
+/// return all discarded objects to the caller for destruction outside the lock.
+pub(crate) struct BudgetCache<T> {
+    pub(crate) entries: Vec<T>,
+    pub(crate) generation: u64,
+}
+
+impl<T: CacheEntry> BudgetCache<T> {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: Vec::with_capacity(CACHE_SLOTS),
+            generation: 0,
+        }
+    }
+
+    pub(crate) fn clear(&mut self) -> Vec<T> {
+        self.generation = self.generation.wrapping_add(1);
+        std::mem::take(&mut self.entries)
+    }
+
+    pub(crate) fn total_bytes(&self) -> usize {
+        self.entries.iter().fold(0usize, |sum, e| sum.saturating_add(e.estimated_bytes()))
+    }
+
+    pub(crate) fn promote(&mut self, matches: impl FnMut(&T) -> bool) -> Option<&mut T> {
+        let index = self.entries.iter().position(matches)?;
+        self.entries[index..].rotate_left(1);
+        self.entries.last_mut()
+    }
+
+    pub(crate) fn insert_with_budget(&mut self, entry: T, budget: usize) -> Vec<T> {
+        let mut evicted = Vec::new();
+        // A retargeted symlink can conflict with two different cached paths.
+        evicted.extend(self.entries.extract_if(.., |old| old.conflicts(&entry)));
+        let bytes = entry.estimated_bytes();
+        if budget == 0 {
+            evicted.append(&mut self.entries);
+        }
+        if budget == 0 || bytes > budget {
+            evicted.push(entry);
+            return evicted;
+        }
+        while self.entries.len() >= CACHE_SLOTS || self.total_bytes() > budget - bytes {
+            evicted.push(self.entries.remove(0));
+        }
+        self.entries.push(entry);
+        evicted
+    }
+}
+
 impl FileVersion {
     /// Reuse a previously verified digest only when the complete stamp still matches.
     /// Full checks stream the entire file even for inputs larger than 64 MiB.

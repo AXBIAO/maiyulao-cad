@@ -747,21 +747,7 @@ fn extract_sub_views_in_frame(
 
     let gap = (frame_diag * 0.015).max(med_h * 2.8);
     let n = geom_boxes.len();
-    let mut parent: Vec<usize> = (0..n).collect();
-    fn find(p: &mut [usize], mut x: usize) -> usize {
-        while p[x] != x {
-            p[x] = p[p[x]];
-            x = p[x];
-        }
-        x
-    }
-    let union = |p: &mut [usize], a: usize, b: usize| {
-        let ra = find(p, a);
-        let rb = find(p, b);
-        if ra != rb {
-            p[rb] = ra;
-        }
-    };
+    let mut sets = crate::components::UnionFind::new(n);
 
     let rt_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = geom_boxes
         .iter()
@@ -773,7 +759,7 @@ fn extract_sub_views_in_frame(
         let env = AABB::from_corners([b[0] - gap, b[1] - gap], [b[2] + gap, b[3] + gap]);
         for hit in rt.locate_in_envelope_intersecting(env) {
             if hit.data > i {
-                union(&mut parent, i, hit.data);
+                sets.union(i, hit.data);
             }
         }
     }
@@ -784,7 +770,7 @@ fn extract_sub_views_in_frame(
     }
     let mut comps: HashMap<usize, CompAcc> = HashMap::new();
     for (i, b) in geom_boxes.iter().enumerate() {
-        let root = find(&mut parent, i);
+        let root = sets.find_mut(i);
         let entry = comps.entry(root).or_insert_with(|| CompAcc {
             bbox: *b,
             count: 0,

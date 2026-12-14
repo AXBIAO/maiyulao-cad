@@ -4,7 +4,7 @@
 //! - `rstar 0.14` R*-tree spatial index (leader→entity binding, 3-tier diff matching)
 //! - Planar half-edge minimal-cycle face extractor + `i_overlay 9.3` exact integer-snapped
 //!   boolean polygon overlay (NO 8,000-segment Shapely cap!)
-//! - `krilla 0.8` + `tiny-skia 0.11` for batch frame exports and redline diff PDFs/JPEGs
+//! - `krilla 0.8` + `tiny-skia 0.12` for batch frame exports and redline diff PDFs/JPEGs
 
 use crate::pdf_export::{export_diff_redline_pdf, export_pdf_frames};
 use crate::render::{load_cached_doc, render_file_ex, render_file_with_revclouds};
@@ -224,8 +224,12 @@ pub struct AuditOutcome {
     pub open_segments_processed: usize,
     pub stitched_open_cycles: usize,
     pub closed_loops_count: usize,
+    pub clustered_loop_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub touching_hole_candidate_count: Option<std::num::NonZeroUsize>,
     pub overlay_shapes_count: usize,
     pub total_net_area_cad: Option<f64>,
+    pub net_area_error: crate::scene_ir::NetAreaError,
     pub total_gross_area_cad: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_net_area_cad_lower_bound: Option<f64>,
@@ -243,6 +247,8 @@ pub struct AuditOutcome {
     pub excluded_nonplot_layers: Vec<crate::scene_ir::ExcludedNonplotLayer>,
     pub top_loops: Vec<TopologyLoop>,
     pub area_checks: Vec<AreaCheckItem>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub area_checks_unavailable_reason: Option<&'static str>,
     #[serde(default)]
     pub leaders_total: usize,
     #[serde(default)]
@@ -263,8 +269,6 @@ pub struct AuditOutcome {
     pub unit_mismatch_warning: Option<crate::UnitMismatchWarning>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paper_space_breakdown: Option<crate::scene_ir::PaperSpaceMeasureBreakdown>,
-    #[serde(skip)]
-    pub(crate) active_missing_xref_blocks: Vec<String>,
 }
 
 fn parse_first_number(s: &str) -> Option<f64> {
@@ -461,7 +465,7 @@ pub fn audit_impl_opts_with_gap_tol(
     gap_tol: Option<f64>,
 ) -> Result<AuditOutcome, String> {
     let p = Path::new(path_str);
-    let (doc, probe, _) = load_cached_doc(p)?;
+    let (doc, _, _) = load_cached_doc(p)?;
     let mut out = audit_doc_filtered_with_source(
         &doc,
         Some(p),
@@ -471,13 +475,6 @@ pub fn audit_impl_opts_with_gap_tol(
         bbox_filter,
         layers,
     )?;
-    let xref_status = crate::fidelity_ext::collect_xref_status_rs(&doc, p);
-    crate::append_scene_doc_degraded_reasons(
-        &mut out.degraded_reasons,
-        &probe,
-        &xref_status,
-        &out.active_missing_xref_blocks,
-    );
     if !out.degraded_reasons.is_empty() {
         out.degraded = true;
     }
@@ -486,6 +483,7 @@ pub fn audit_impl_opts_with_gap_tol(
             out.total_gross_area_cad_lower_bound = Some(g);
         }
         out.total_net_area_cad = None;
+        out.net_area_error = crate::scene_ir::NetAreaError::new(None, None, crate::scene_ir::AreaCertainty::Unavailable);
         out.total_net_area_cad_lower_bound = None;
         out.loops_incomplete = true;
         out.noding_skipped = true;
@@ -596,7 +594,7 @@ pub(crate) fn audit_doc_filtered_with_source(
     }
     let mut geom_metas: Vec<EntMeta> = Vec::new();
     let mut rtree_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = Vec::new();
-    let mut text_items: Vec<(f64, f64, String)> = Vec::new();
+    let mut text_items: Vec<(f64, f64, &str, bool)> = Vec::new();
     let mut raw_leaders: Vec<(&'static str, [f64; 2], [f64; 2], String)> = Vec::new();
 
     for ent in &scene.entities {
@@ -627,7 +625,7 @@ pub(crate) fn audit_doc_filtered_with_source(
             if !txt.trim().is_empty() {
                 let cx = 0.5 * (ent.bbox[0] + ent.bbox[2]);
                 let cy = 0.5 * (ent.bbox[1] + ent.bbox[3]);
-                text_items.push((cx, cy, txt.trim().to_string()));
+                text_items.push((cx, cy, txt.trim(), ent.space.eq_ignore_ascii_case(&raw_layout)));
             }
         }
         match ent.etype.as_str() {
@@ -962,7 +960,7 @@ pub(crate) fn audit_doc_filtered_with_source(
     let text_rtree_items: Vec<GeomWithData<[f64; 2], usize>> = text_items
         .iter()
         .enumerate()
-        .map(|(idx, &(tx, ty, _))| GeomWithData::new([tx, ty], idx))
+        .map(|(idx, &(tx, ty, _, _))| GeomWithData::new([tx, ty], idx))
         .collect();
     let text_rtree = RTree::bulk_load(text_rtree_items);
     let rtree = RTree::bulk_load(rtree_items);
@@ -971,7 +969,7 @@ pub(crate) fn audit_doc_filtered_with_source(
         if txt.is_empty() && !text_items.is_empty() {
             if let Some((item, d2)) = text_rtree.nearest_neighbor_with_distance_2(tail) {
                 if d2 <= max_leader_text_d2 {
-                    txt = text_items[item.data].2.clone();
+                    txt = text_items[item.data].2.to_owned();
                 }
             }
         }
@@ -1029,28 +1027,16 @@ pub(crate) fn audit_doc_filtered_with_source(
     // On explicit PaperSpace layouts, isolate native paper geometry from viewport model geometry via
     // `compute_paperspace_measure_breakdown` so paper units and model units are NEVER summed together.
     let is_paper_layout = !raw_layout.eq_ignore_ascii_case("Model");
-    let paper_space_breakdown = if is_paper_layout {
-        crate::scene_ir::compute_paperspace_measure_breakdown(
-            doc,
-            &raw_layout,
-            &scene,
-            layers,
-            bbox_filter,
-            false,
-            None,
-            None,
-        )
-        .ok()
+    let (paper_space_breakdown, loop_summary) = if is_paper_layout {
+        let (bd, native) = crate::scene_ir::paperspace_measure_with_visibility(
+            doc, &raw_layout, &scene, layers, bbox_filter, false, false, None, None, gap_tol_opt,
+        )?;
+        (Some(bd), native)
     } else {
-        None
+        (None, crate::scene_ir::compute_closed_loops_with_gap_tol(
+            &scene, layers, bbox_filter, gap_tol_opt,
+        ))
     };
-
-    let loop_summary = crate::scene_ir::compute_closed_loops_with_gap_tol(
-        &scene,
-        layers,
-        bbox_filter,
-        gap_tol_opt,
-    );
     let open_segments_processed = loop_summary.open_segments_processed;
     let stitched_open_cycles = loop_summary.stitched_open_cycles;
     let noding_skipped = if let Some(ref ps) = paper_space_breakdown {
@@ -1063,32 +1049,27 @@ pub(crate) fn audit_doc_filtered_with_source(
     } else {
         loop_summary.loops_incomplete
     };
-    let degraded = if let Some(ref ps) = paper_space_breakdown {
-        ps.paper_degraded
-    } else {
-        loop_summary.degraded
-    };
-    let degraded_reasons = if let Some(ref ps) = paper_space_breakdown {
+    let mut degraded_reasons = if let Some(ref ps) = paper_space_breakdown {
         ps.paper_degraded_reasons.clone()
     } else {
         loop_summary.degraded_reasons.clone()
     };
+    scene.append_doc_reasons(&mut degraded_reasons);
+    let degraded = noding_skipped || !degraded_reasons.is_empty();
     let excluded_nonplot_layers = if let Some(ref ps) = paper_space_breakdown {
         ps.paper_excluded_nonplot_layers.clone()
     } else {
         loop_summary.excluded_nonplot_layers.clone()
     };
-    let closed_loops_count = if let Some(ref ps) = paper_space_breakdown {
-        ps.paper_rows.len()
-    } else {
-        loop_summary.rows.len()
-    };
+    let closed_rows = paper_space_breakdown.as_ref().map_or(&loop_summary.rows, |ps| &ps.paper_rows);
+    let closed_loops_count = closed_rows.len();
+    let (clustered_loop_count, touching_holes) = crate::scene_ir::loop_evidence_counts(closed_rows);
     let overlay_shapes_count = loop_summary.overlay_shapes_count;
-    let total_net_area_cad = if let Some(ref ps) = paper_space_breakdown {
-        ps.paper.total_net_area.map(crate::round_sig12)
-    } else {
-        loop_summary.total_net_area.map(crate::round_sig12)
-    };
+    let (net_raw, net_certainty) = paper_space_breakdown.as_ref().map_or(
+        (loop_summary.total_net_area, loop_summary.area_certainty),
+        |ps| (ps.paper.net_before_rounding, ps.paper.area_certainty),
+    );
+    let total_net_area_cad = net_raw.map(crate::round_sig12);
     let total_gross_area_cad = if let Some(ref ps) = paper_space_breakdown {
         ps.paper.total_gross_area.map(crate::round_sig12)
     } else {
@@ -1111,7 +1092,7 @@ pub(crate) fn audit_doc_filtered_with_source(
         bbox_filter.is_some(),
     );
     let header_to_m = unit_to_m2.map(|u| u.sqrt());
-    let local_dim_samples = scene.dim_samples_for_bbox(bbox_filter);
+    let local_dim_samples = scene.dim_samples_view(bbox_filter);
     let (resolved_to_m, _cal_scale, _scale_source, _m2_reason, emit_unit_warn) =
         crate::resolve_m_per_cad_with_vote(
             None,
@@ -1136,19 +1117,11 @@ pub(crate) fn audit_doc_filtered_with_source(
     };
 
     const MAX_TOP_LOOPS: usize = 500;
-    let loops_total = loop_summary.rows.len();
+    let loops_total = closed_loops_count;
     let loops_truncated = loops_total > MAX_TOP_LOOPS;
 
-    let text_rtree = RTree::bulk_load(
-        text_items
-            .iter()
-            .enumerate()
-            .map(|(ti, &(tx, ty, _))| GeomWithData::new([tx, ty], ti))
-            .collect::<Vec<_>>(),
-    );
-
     let mut top_loops: Vec<TopologyLoop> = Vec::with_capacity(loops_total.min(MAX_TOP_LOOPS));
-    for (i, row) in loop_summary.rows.iter().take(MAX_TOP_LOOPS).enumerate() {
+    for (i, row) in closed_rows.iter().take(MAX_TOP_LOOPS).enumerate() {
         let lbl = row
             .contained_texts
             .first()
@@ -1158,12 +1131,15 @@ pub(crate) fn audit_doc_filtered_with_source(
                 text_rtree
                     .locate_in_envelope_intersecting(env)
                     .map(|nb| nb.data)
+                    .filter(|&ti| !is_paper_layout || text_items[ti].3)
                     .min()
-                    .map(|ti| text_items[ti].2.clone())
+                    .map(|ti| text_items[ti].2.to_owned())
             });
-        let area_m2 = effective_unit_to_m2
-            .map(|f| r3(row.area * f))
-            .or_else(|| row.area_m2.map(r3));
+        let area_m2 = if is_paper_layout {
+            None
+        } else {
+            effective_unit_to_m2.map(|f| r3(row.area * f)).or_else(|| row.area_m2.map(r3))
+        };
         let src: &'static str = match row.source.as_str() {
             "lwpolyline" => "lwpolyline",
             "polyline" | "polyline2d" => "polyline2d",
@@ -1191,10 +1167,14 @@ pub(crate) fn audit_doc_filtered_with_source(
 
     // Cross-check claimed m² areas in drawing texts using R*-Tree spatial lookup
     const MAX_AREA_CHECKS: usize = 100;
+    // Sheet units cannot validate a real-world square-metre claim.
+    let (check_rows, check_texts) = if is_paper_layout {
+        (&[][..], &[][..])
+    } else {
+        (closed_rows.as_slice(), text_items.as_slice())
+    };
     let loop_rtree = RTree::bulk_load(
-        loop_summary
-            .rows
-            .iter()
+        check_rows.iter()
             .enumerate()
             .map(|(ri, f)| {
                 let w = (f.bbox[2] - f.bbox[0]).abs();
@@ -1212,7 +1192,7 @@ pub(crate) fn audit_doc_filtered_with_source(
     );
     let mut area_checks: Vec<AreaCheckItem> = Vec::new();
     let mut area_checks_truncated = false;
-    for (tx, ty, txt) in &text_items {
+    for (tx, ty, txt, _) in check_texts {
         if let Some(claimed) = parse_claimed_area_m2(txt) {
             if claimed <= 0.0 {
                 continue;
@@ -1229,7 +1209,7 @@ pub(crate) fn audit_doc_filtered_with_source(
             near_ids.sort_unstable();
             let containing: Vec<&crate::scene_ir::ClosedLoopRow> = near_ids
                 .iter()
-                .map(|&ri| &loop_summary.rows[ri])
+                .map(|&ri| &check_rows[ri])
                 .filter(|f| {
                     *tx >= f.bbox[0]
                         && *tx <= f.bbox[2]
@@ -1243,7 +1223,7 @@ pub(crate) fn audit_doc_filtered_with_source(
             } else {
                 near_ids
                     .iter()
-                    .map(|&ri| &loop_summary.rows[ri])
+                    .map(|&ri| &check_rows[ri])
                     .filter(|f| {
                         let w = (f.bbox[2] - f.bbox[0]).abs();
                         let h = (f.bbox[3] - f.bbox[1]).abs();
@@ -1289,7 +1269,7 @@ pub(crate) fn audit_doc_filtered_with_source(
                 (None, None, "no_loop")
             };
             area_checks.push(AreaCheckItem {
-                text: txt.clone(),
+                text: (*txt).to_owned(),
                 claimed_m2: claimed,
                 matched_loop_area_m2: matched,
                 rel_diff_pct: diff_pct,
@@ -1316,8 +1296,12 @@ pub(crate) fn audit_doc_filtered_with_source(
         open_segments_processed,
         stitched_open_cycles,
         closed_loops_count,
+        clustered_loop_count,
+        touching_hole_candidate_count: std::num::NonZeroUsize::new(touching_holes),
         overlay_shapes_count,
         total_net_area_cad,
+        net_area_error: crate::scene_ir::NetAreaError::new(net_raw, total_net_area_cad, net_certainty)
+            .with_union(loop_summary.overlay_error, 1.),
         total_gross_area_cad,
         total_net_area_cad_lower_bound,
         total_gross_area_cad_lower_bound,
@@ -1332,6 +1316,8 @@ pub(crate) fn audit_doc_filtered_with_source(
         excluded_nonplot_layers,
         top_loops,
         area_checks,
+        area_checks_unavailable_reason: is_paper_layout
+            .then_some("paperspace_sheet_units_not_building_m2"),
         leaders_total,
         leaders_truncated,
         loops_total,
@@ -1342,7 +1328,6 @@ pub(crate) fn audit_doc_filtered_with_source(
         insunits_name,
         unit_mismatch_warning,
         paper_space_breakdown,
-        active_missing_xref_blocks: scene.missing_xref_blocks.clone(),
     })
 }
 
@@ -2139,24 +2124,23 @@ fn hash_insert_attributes(
 }
 
 /// Booth's O(n) lexicographically minimal cyclic rotation index for a sequence.
-fn booth_min_rotation<T: Ord>(seq: &[T]) -> usize {
-    let n = seq.len();
+fn booth_min_rotation<T: Ord>(n: usize, at: &impl Fn(usize) -> T, f: &mut [isize]) -> usize {
     if n <= 1 {
         return 0;
     }
-    let mut f = vec![-1_isize; 2 * n];
+    f[0] = -1;
     let mut k = 0usize;
     for j in 1..(2 * n) {
-        let sj = &seq[j % n];
+        let sj = at(j % n);
         let mut i = f[j - k - 1];
-        while i != -1 && sj != &seq[(k + (i as usize) + 1) % n] {
-            if sj < &seq[(k + (i as usize) + 1) % n] {
+        while i != -1 && sj != at((k + (i as usize) + 1) % n) {
+            if sj < at((k + (i as usize) + 1) % n) {
                 k = j - (i as usize) - 1;
             }
             i = f[i as usize];
         }
-        if sj != &seq[(k + ((i + 1) as usize)) % n] {
-            if sj < &seq[k % n] {
+        if sj != at((k + ((i + 1) as usize)) % n) {
+            if sj < at(k % n) {
                 k = j;
             }
             f[j - k] = -1;
@@ -2167,17 +2151,46 @@ fn booth_min_rotation<T: Ord>(seq: &[T]) -> usize {
     k % n
 }
 
+/// Read the canonical traversal without materializing either direction.
+/// The caller maps directed edge data (e.g. bulges) when reversing.
+pub(crate) fn canonical_traversal<T: Ord>(
+    n: usize,
+    closed: bool,
+    forward: impl Fn(usize) -> T,
+    reverse: impl Fn(usize) -> T,
+) -> impl Iterator<Item = T> {
+    let (start, back) = if closed && n > 1 {
+        let mut scratch = vec![-1; 2 * n];
+        (
+            booth_min_rotation(n, &forward, &mut scratch),
+            booth_min_rotation(n, &reverse, &mut scratch),
+        )
+    } else {
+        (0, 0)
+    };
+    let use_rev = (0..n)
+        .map(|i| reverse((back + i) % n))
+        .cmp((0..n).map(|i| forward((start + i) % n)))
+        .is_lt();
+    (0..n).map(move |i| {
+        if use_rev {
+            reverse((back + i) % n)
+        } else {
+            forward((start + i) % n)
+        }
+    })
+}
+
 /// Dihedral group `D_n` canonical orbit hash for directed polylines with bulges `[(qx, qy, qb)]`.
 /// For closed loops, computes the lexicographically minimal representative over all `2n` elements
 /// (`n` forward cyclic shifts + `n` reversed cyclic shifts with strictly negated directed edge bulges).
 /// For open chains, chooses the lexicographically smaller of forward vs reversed traversal.
 fn hash_polyline_canonical_dn(raw: &[(i64, i64, i64)], closed: bool) -> (usize, u64) {
-    let mut verts: Vec<(i64, i64, i64)> = raw.to_vec();
+    let mut verts = raw;
     if closed && verts.len() >= 2 {
-        let last = *verts.last().unwrap();
-        let first = verts[0];
-        if last.0 == first.0 && last.1 == first.1 && last.2 == 0 {
-            verts.pop();
+        let (x, y, _) = verts[0];
+        if verts.last() == Some(&(x, y, 0)) {
+            verts = &verts[..verts.len() - 1];
         }
     }
     let n = verts.len();
@@ -2187,72 +2200,19 @@ fn hash_polyline_canonical_dn(raw: &[(i64, i64, i64)], closed: bool) -> (usize, 
     }
     hash_i64(&mut h, closed as i64);
     hash_i64(&mut h, n as i64);
-    if closed {
-        let rot_f = booth_min_rotation(&verts);
-        let rev_at = |k: usize| -> (i64, i64, i64) {
-            let vi = (n - k) % n;
-            let bi = (n - 1 - k) % n;
-            (verts[vi].0, verts[vi].1, -verts[bi].2)
-        };
-        let mut rev: Vec<(i64, i64, i64)> = (0..n).map(rev_at).collect();
-        let rot_r = booth_min_rotation(&rev);
-        // Zero-alloc lexicographic comparison of rotated slices `rev[rot_r..]` vs `verts[rot_f..]`.
-        let mut use_rev = false;
-        for i in 0..n {
-            let a = rev[(rot_r + i) % n];
-            let b = verts[(rot_f + i) % n];
-            if a != b {
-                use_rev = a < b;
-                break;
-            }
-        }
-        if use_rev {
-            rev.rotate_left(rot_r);
-            for (x, y, b) in rev {
-                hash_i64(&mut h, x);
-                hash_i64(&mut h, y);
-                hash_i64(&mut h, b);
-            }
-        } else {
-            for i in 0..n {
-                let (x, y, b) = verts[(rot_f + i) % n];
-                hash_i64(&mut h, x);
-                hash_i64(&mut h, y);
-                hash_i64(&mut h, b);
-            }
-        }
-    } else {
-        if let Some(last) = verts.last_mut() {
-            last.2 = 0;
-        }
-        let rev_at = |k: usize| -> (i64, i64, i64) {
-            let vi = n - 1 - k;
-            let b = if k + 1 < n { -verts[vi - 1].2 } else { 0 };
-            (verts[vi].0, verts[vi].1, b)
-        };
-        let mut use_rev = false;
-        for k in 0..n {
-            let a = rev_at(k);
-            let b = verts[k];
-            if a != b {
-                use_rev = a < b;
-                break;
-            }
-        }
-        if use_rev {
-            for k in 0..n {
-                let (x, y, b) = rev_at(k);
-                hash_i64(&mut h, x);
-                hash_i64(&mut h, y);
-                hash_i64(&mut h, b);
-            }
-        } else {
-            for (x, y, b) in verts {
-                hash_i64(&mut h, x);
-                hash_i64(&mut h, y);
-                hash_i64(&mut h, b);
-            }
-        }
+    let forward = |i: usize| {
+        let (x, y, b) = verts[i];
+        (x, y, if !closed && i + 1 == n { 0 } else { b })
+    };
+    let reverse = |i: usize| {
+        let j = if closed { (n - i) % n } else { n - 1 - i };
+        let b = if !closed && j == 0 { 0 } else { -verts[(j + n - 1) % n].2 };
+        (verts[j].0, verts[j].1, b)
+    };
+    for (x, y, b) in canonical_traversal(n, closed, forward, reverse) {
+        hash_i64(&mut h, x);
+        hash_i64(&mut h, y);
+        hash_i64(&mut h, b);
     }
     (n, h.digest())
 }
@@ -3713,6 +3673,38 @@ pub fn diff_impl_opts_with_theme(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canonical_order_matches_exhaustive_rotations() {
+        for n in 0..=8 {
+            for mut code in 0..3usize.pow(n as u32) {
+                let points: Vec<_> = (0..n).map(|_| {
+                    let digit = code % 3;
+                    code /= 3;
+                    digit
+                }).collect();
+                let mut reversed = points.clone();
+                reversed.reverse();
+                for closed in [false, true] {
+                    let mut expected = points.clone();
+                    for mut candidate in [points.clone(), reversed.clone()] {
+                        for _ in 0..if closed { n } else { 1 } {
+                            expected = expected.min(candidate.clone());
+                            if closed {
+                                candidate.rotate_left(1);
+                            }
+                        }
+                    }
+                    let actual = canonical_traversal(n, closed, |i| points[i], |i| reversed[i]);
+                    assert_eq!(actual.collect::<Vec<_>>(), expected, "{points:?} closed={closed}");
+                }
+            }
+        }
+        let hash = hash_polyline_canonical_dn;
+        let path = [(1, 2, 3), (4, 5, -6), (7, 8, 9)];
+        assert_eq!(hash(&path, false), hash(&[(7, 8, 6), (4, 5, -3), (1, 2, 0)], false));
+        assert_eq!(hash(&path, true), hash(&[(7, 8, 6), (4, 5, -3), (1, 2, -9), (7, 8, 0)], true));
+    }
     use acadrust::entities::{
         Arc, Circle, Dimension, DimensionAligned, Ellipse, Insert, Leader, Line, LwPolyline,
         LwVertex, Polyline2D, Spline, Table, Text, Vertex2D,

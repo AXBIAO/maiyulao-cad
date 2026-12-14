@@ -177,6 +177,49 @@ def test_p0_degraded_spline_hole_never_emits_false_lower_bound_or_layer_csv_area
     assert row0_b["closed_area"] == "", f"degraded layers.csv closed_area must be empty, got {row0_b['closed_area']!r}"
 
 
+def test_relative_xref_host_has_one_source_and_cursor(tmp_path: Path, monkeypatch) -> None:
+    host, child = _build_host_with_relative_xref(tmp_path)
+    handle = next(iter(ezdxf.readfile(child).modelspace())).dxf.handle
+    monkeypatch.setenv("MAIYULAO_CAD_BIN", str(_cli_bin().resolve()))
+    monkeypatch.chdir(tmp_path)
+    rc, page, _, err = _run_cli("query", host.name, "--source", handle, "--json")
+    assert rc == 0 and page, err
+    entity, = [e for e in page["entities"] if e["insert_handle_path"]]
+    ref = entity["source_ref"]
+    if os.name == "posix":
+        rc, _, _, _ = _run_cli("query", host.name + "/", "--source", ref, "--json")
+        assert rc != 0
+    for name in (str(host), f"./{host.name}"):
+        rc, resolved, _, err = _run_cli("query", name, "--source", ref, "--json")
+        assert rc == 0 and resolved["entity"] == entity, err
+        assert resolved["snapshot_version"] == page["snapshot_version"]
+        rc, texts, _, err = _run_cli("query", name, "--type", "ANY_TEXT", "--limit", "1",
+                                     "--offset", "1", "--snapshot-version", page["snapshot_version"], "--json")
+        assert rc == 0 and len(texts["entities"]) == 1, err
+    child.unlink()
+    rc, _, out, err = _run_cli("query", str(host), "--source", ref, "--json")
+    assert rc != 0 and "StaleSource" in out + err
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires symlinks")
+def test_host_symlink_keeps_its_own_relative_xref_base(tmp_path: Path) -> None:
+    host, _ = _build_host_with_relative_xref(tmp_path)
+    other = tmp_path / "other"
+    other.mkdir()
+    link = other / host.name
+    link.symlink_to(host)
+    different = ezdxf.new("R2010")
+    different.modelspace().add_text("SECOND_CHILD", dxfattribs={"height": 5.})
+    different.saveas(other / "child_ref.dxf")
+    versions = set()
+    for name, text in [(host, "XREF_ENTITY_ONE"), (link, "SECOND_CHILD")]:
+        rc, data, _, err = _run_cli("query", str(name), "--type", "ANY_TEXT", "--json")
+        assert rc == 0 and data, err
+        assert {e["text"] for e in data["entities"]} == {"HOST_ENTITY_ONE", text}
+        versions.add(data["snapshot_version"])
+    assert len(versions) == 2
+
+
 def test_p1_pagination_snapshot_covers_attached_xrefs_cli_and_mcp(tmp_path: Path) -> None:
     host_path, xref_path = _build_host_with_relative_xref(tmp_path)
     host_bytes_before = host_path.read_bytes()
@@ -550,6 +593,12 @@ def test_p1_uninserted_sandbox_xref_does_not_degrade_area_and_inserted_clears_de
     assert lb.get("header_insunits_area_m2") is None
     assert ab["degraded"] is True and ab["area_certainty"] == "partial"
     assert ab["total_net_area_cad"] is None
+    for result in (mb, lb, ab):
+        assert result["net_area_error"] == {
+            "before_output_rounding": None,
+            "absolute_output_rounding": None,
+            "bound_unavailable_reason": "net_area_unavailable",
+        }
 
 
 def test_p0_real_dwg_wall_layer_invariance_across_layer_combos_and_csv(tmp_path: Path) -> None:

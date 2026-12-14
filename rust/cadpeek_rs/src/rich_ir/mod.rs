@@ -95,50 +95,44 @@ impl<'a> SortOrderIndex<'a> {
         self.by_block_handle.get(&block_record_handle.value()).copied()
     }
 
-    /// Return entity handles ordered by AutoCAD `DRAWORDER` (`SORTENTSTABLE`) if present,
-    /// preserving original creation order for ties or blocks without a sort table.
-    pub fn ordered_handles(&self, block_record_handle: Handle, handles: &[Handle]) -> Vec<Handle> {
-        let Some(st) = self.get(block_record_handle) else {
-            return handles.to_vec();
-        };
-        if st.is_empty() || handles.len() <= 1 {
-            return handles.to_vec();
+    // Preserve creation order for ties. Borrow unsorted input, and reuse an
+    // owned layout's allocation when the caller no longer needs creation order.
+    fn ordered<'b, T: Clone>(
+        &self,
+        block: Handle,
+        mut rows: std::borrow::Cow<'b, [T]>,
+        handle: impl Fn(&T) -> Handle,
+    ) -> std::borrow::Cow<'b, [T]> {
+        if let Some(table) = self.get(block).filter(|t| !t.is_empty() && rows.len() > 1) {
+            rows.to_mut().sort_by_cached_key(|row| table.effective_sort_handle(handle(row)).value());
         }
-        let mut keyed: Vec<(u64, usize, Handle)> = handles
-            .iter()
-            .enumerate()
-            .map(|(idx, &h)| {
-                let sort_key = st.get_sort_handle(h).unwrap_or(h).value();
-                (sort_key, idx, h)
-            })
-            .collect();
-        keyed.sort_unstable_by_key(|&(k, idx, _)| (k, idx));
-        keyed.into_iter().map(|(_, _, h)| h).collect()
+        rows
     }
 
-    /// Reorder a borrowed slice of `&EntityType` for a layout/block according to `SORTENTSTABLE`.
-    pub fn ordered_entities<'b>(
+    pub(crate) fn handle_view<'b>(
         &self,
-        block_record_handle: Handle,
-        ents: &[&'b EntityType],
-    ) -> Vec<&'b EntityType> {
-        let Some(st) = self.get(block_record_handle) else {
-            return ents.to_vec();
-        };
-        if st.is_empty() || ents.len() <= 1 {
-            return ents.to_vec();
-        }
-        let mut keyed: Vec<(u64, usize, &'b EntityType)> = ents
-            .iter()
-            .enumerate()
-            .map(|(idx, &e)| {
-                let h = e.common().handle;
-                let sort_key = st.get_sort_handle(h).unwrap_or(h).value();
-                (sort_key, idx, e)
-            })
-            .collect();
-        keyed.sort_unstable_by_key(|&(k, idx, _)| (k, idx));
-        keyed.into_iter().map(|(_, _, e)| e).collect()
+        block: Handle,
+        handles: &'b [Handle],
+    ) -> std::borrow::Cow<'b, [Handle]> {
+        self.ordered(block, handles.into(), |h| *h)
+    }
+
+    pub(crate) fn entity_view<'b, 'doc>(
+        &self,
+        block: Handle,
+        entities: std::borrow::Cow<'b, [&'doc EntityType]>,
+    ) -> std::borrow::Cow<'b, [&'doc EntityType]> {
+        self.ordered(block, entities, |e| e.common().handle)
+    }
+
+    /// Owned draw-order handles for callers that retain or modify the list.
+    pub fn ordered_handles(&self, block: Handle, handles: &[Handle]) -> Vec<Handle> {
+        self.handle_view(block, handles).into_owned()
+    }
+
+    /// Owned entity references in draw order.
+    pub fn ordered_entities<'b>(&self, block: Handle, ents: &[&'b EntityType]) -> Vec<&'b EntityType> {
+        self.entity_view(block, ents.into()).into_owned()
     }
 }
 
@@ -326,6 +320,24 @@ pub struct ClipRegion {
     pub inverted: bool,
     /// Optional enclosing clip region index (e.g. XCLIP nested inside a PaperSpace VPCLIP).
     pub parent_clip: Option<u32>,
+}
+
+/// Return the declared XCLIP ancestors and optional paper viewport, outermost first.
+/// Normalization appends children after parents. Ignore forward links and cycles.
+pub(crate) fn clip_chain(
+    clips: &[ClipRegion],
+    mut current: Option<u32>,
+) -> impl Iterator<Item = u32> {
+    let mut ids = [0u32; crate::MAX_BLOCK_DEPTH + 1];
+    let mut len = 0;
+    while let Some(id) = current {
+        let Some(region) = clips.get(id as usize) else { break };
+        let Some(slot) = ids.get_mut(len) else { break };
+        *slot = id;
+        len += 1;
+        current = region.parent_clip.filter(|&parent| parent < id);
+    }
+    ids.into_iter().take(len).rev()
 }
 
 impl ClipRegion {
@@ -641,6 +653,28 @@ impl Default for RichBuildOptions {
     }
 }
 
+// Append-only ranges. A complex linetype can emit many strokes and labels.
+#[derive(Debug, Clone, Default)]
+struct Origins {
+    paths: Vec<(usize, String, String)>,
+    ranges: Vec<(std::ops::Range<usize>, u64, usize)>,
+}
+
+impl Origins {
+    fn path(&self, mut id: usize) -> (Arc<[String]>, Arc<[String]>) {
+        let (mut blocks, mut inserts) = (Vec::new(), Vec::new());
+        while id != 0 {
+            let (parent, name, key) = &self.paths[id - 1];
+            blocks.push(name.clone());
+            inserts.push(key.clone());
+            id = *parent;
+        }
+        blocks.reverse();
+        inserts.reverse();
+        (blocks.into(), inserts.into())
+    }
+}
+
 /// Unified style-aware Rich Scene IR produced by the single frontend normalizer.
 #[derive(Debug, Clone)]
 pub struct RichSceneIR {
@@ -656,6 +690,7 @@ pub struct RichSceneIR {
     /// `$MEASUREMENT == 1` (true = Metric ISO mm `.lin`, false = Imperial ANSI inch `.lin`).
     pub measurement_metric: bool,
     pub primitives: Vec<RichPrimitive>,
+    origins: Origins,
     pub visible_entities: usize,
     pub visible_texts: usize,
     pub has_image: bool,
@@ -701,17 +736,27 @@ impl RichSceneIR {
                 }
             })
             .collect();
+        let mut invalid_parents = 0;
         let clips: Vec<cad_kernel::CanonicalClipRegion> = self
             .clips
             .iter()
-            .map(|cl| cad_kernel::CanonicalClipRegion {
+            .enumerate()
+            .map(|(index, cl)| cad_kernel::CanonicalClipRegion {
                 polygon: cl.polygon_world.clone(),
                 inverted: cl.inverted,
+                parent_clip: cl.parent_clip.filter(|&parent| {
+                    let valid = (parent as usize) < index;
+                    invalid_parents += usize::from(!valid);
+                    valid
+                }),
             })
             .collect();
+        let mut invalid_clips = 0usize;
         let mut entities: Vec<cad_kernel::CanonicalEntity> =
             Vec::with_capacity(self.primitives.len());
-        for prim in &self.primitives {
+        let mut ranges = self.origins.ranges.iter().peekable();
+        let mut paths = rustc_hash::FxHashMap::default();
+        for (index, prim) in self.primitives.iter().enumerate() {
             let Some(bbox) = prim.world_bbox() else {
                 continue;
             };
@@ -721,10 +766,14 @@ impl RichSceneIR {
                 .get(prim.style_id())
                 .map(|s| s.layer_name.clone())
                 .unwrap_or_default();
-            let clip_id = prim
-                .clip_id()
-                .map(|c| (c + 1).min(u16::MAX as u32) as u16)
-                .unwrap_or(0);
+            let clip_id = match prim.clip_id() {
+                None => 0,
+                Some(c) if (c as usize) < clips.len() && c < u16::MAX as u32 => c as u16 + 1,
+                Some(_) => {
+                    invalid_clips += 1;
+                    0
+                }
+            };
             let (etype, text, handle_hex, flags) = match prim {
                 RichPrimitive::StrokePolyline { closed, .. } => (
                     "POLYLINE",
@@ -764,7 +813,15 @@ impl RichSceneIR {
                     cad_kernel::canonical_scene::FLAG_IS_TEXT,
                 ),
             };
-            let handle = u64::from_str_radix(&handle_hex, 16).unwrap_or(0);
+            while ranges.peek().is_some_and(|r| r.0.end <= index) {
+                ranges.next();
+            }
+            let source = ranges.peek().filter(|r| r.0.contains(&index));
+            let handle = source.map(|r| r.1)
+                .or_else(|| u64::from_str_radix(&handle_hex, 16).ok()).unwrap_or(0);
+            let path_id = source.map_or(0, |r| r.2);
+            let (block_path, insert_handle_path) =
+                paths.entry(path_id).or_insert_with(|| self.origins.path(path_id)).clone();
             entities.push(cad_kernel::CanonicalEntity {
                 handle,
                 etype: etype.to_string(),
@@ -773,11 +830,19 @@ impl RichSceneIR {
                 length: 0.0,
                 area: 0.0,
                 text,
-                block_path: Vec::new(),
+                block_path,
+                insert_handle_path,
                 style_id,
                 clip_id,
                 flags,
             });
+        }
+        let mut degraded_reasons = Vec::new();
+        if invalid_parents != 0 {
+            degraded_reasons.push(format!("canonical_invalid_clip_parent({invalid_parents})"));
+        }
+        if invalid_clips != 0 {
+            degraded_reasons.push(format!("canonical_unresolved_clip({invalid_clips})"));
         }
         cad_kernel::CanonicalScene::from_entities(
             String::new(),
@@ -792,7 +857,7 @@ impl RichSceneIR {
                 invalid_entities_skipped: 0,
                 occluded_entities_count: 0,
                 bbox_outliers_excluded: 0,
-                degraded_reasons: Vec::new(),
+                degraded_reasons,
             },
         )
     }
@@ -806,6 +871,65 @@ mod tests {
     use acadrust::tables::{LineType, LineTypeComplexContent, LineTypeComplexData, LineTypeElement};
     use acadrust::types::Vector3;
     use std::path::Path;
+
+    #[test]
+    fn canonical_keeps_clip_chain_without_aliasing_invalid_indices() {
+        let doc = acadrust::CadDocument::new();
+        let mut rich = build_rich_scene_ir(&doc, Path::new(""), "Model", false, None).unwrap();
+        let clip = |parent_clip: Option<u32>| ClipRegion {
+            polygon_world: vec![[0., 0.], [3., 0.], [3., 2.], [0., 2.]],
+            inverted: parent_clip.is_some(),
+            parent_clip,
+        };
+        rich.clips = vec![clip(None), clip(Some(0)), clip(Some(2))];
+        assert!(clip_chain(&rich.clips, Some(1)).eq([0, 1]));
+        assert!(clip_chain(&rich.clips, Some(2)).eq([2]));
+        assert!(clip_chain(&rich.clips, Some(u32::MAX)).next().is_none());
+        rich.primitives = [1, 3, u16::MAX as u32, u32::MAX].map(|id| RichPrimitive::PointMarker {
+            pos: [1., 1.], style: StyleId(0), clip_id: Some(id),
+        }).into();
+        let view = rich.to_canonical_scene();
+        assert_eq!(view.clip_regions[1].parent_clip, Some(0));
+        assert!(view.clip_regions[1].inverted);
+        assert_eq!(view.clip_regions[2].parent_clip, None);
+        assert_eq!(view.entities.iter().map(|e| e.clip_id).collect::<Vec<_>>(), [2, 0, 0, 0]);
+        assert_eq!(view.diagnostics.degraded_reasons, [
+            "canonical_invalid_clip_parent(1)", "canonical_unresolved_clip(3)"
+        ]);
+    }
+
+    #[test]
+    fn draw_order_borrows_unsorted_rows_and_reuses_owned_layouts() {
+        use std::borrow::Cow;
+        let block = Handle::new(21);
+        let handles = [8, 3, 6, 2].map(Handle::new);
+        let empty = SortOrderIndex::default();
+        let view = empty.handle_view(block, &handles);
+        assert!(matches!(view, Cow::Borrowed(_)));
+        assert_eq!(view.as_ptr(), handles.as_ptr());
+
+        let mut table = SortEntitiesTable::for_block(block);
+        table.add_entry(handles[0], Handle::new(3));
+        table.add_entry(handles[2], Handle::new(1));
+        let index = SortOrderIndex { by_block_handle: HashMap::from([(block.value(), &table)]) };
+        let expected = [6, 2, 8, 3].map(Handle::new);
+        assert_eq!(index.handle_view(block, &handles).as_ref(), &expected);
+        assert_eq!(index.ordered_handles(block, &handles), expected);
+        assert_eq!(handles, [8, 3, 6, 2].map(Handle::new));
+        assert!(matches!(index.handle_view(block, &handles[..1]), Cow::Borrowed(_)));
+
+        let lines = handles.map(|h| {
+            let mut line = Line::from_coords(0., 0., 0., 1., 1., 0.);
+            line.common.handle = h;
+            EntityType::Line(line)
+        });
+        let refs: Vec<_> = lines.iter().collect();
+        let ptr = refs.as_ptr();
+        assert_eq!(empty.entity_view(block, refs.as_slice().into()).as_ptr(), ptr);
+        let sorted = index.entity_view(block, refs.into()).into_owned();
+        assert_eq!(sorted.as_ptr(), ptr);
+        assert_eq!(sorted.iter().map(|e| e.common().handle).collect::<Vec<_>>(), expected);
+    }
 
     #[test]
     fn test_sort_entities_table_orders_hatch_behind_text() {

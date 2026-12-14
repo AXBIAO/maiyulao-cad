@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import json
-import shutil
+import common
 import subprocess
 import sys
 from pathlib import Path
@@ -20,10 +20,7 @@ SCRIPTS_DIR = REPO_ROOT / "scripts"
 FIXTURE_DXF = REPO_ROOT / "tests" / "fixtures" / "torture_master.dxf"
 GENERATOR_PY = SCRIPTS_DIR / "make_torture_master.py"
 GATE_PY = SCRIPTS_DIR / "golden_parity_gate.py"
-CAD_BIN = Path(
-    shutil.which("maiyulao-cad")
-    or str(Path.home() / ".local" / "bin" / "maiyulao-cad")
-)
+CAD_BIN = Path(common.cad_bin())
 
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))

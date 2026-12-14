@@ -47,6 +47,8 @@ def _run_cli(binary: str, args: list[str], cache: dict[tuple[str, ...], dict]) -
     if cp.returncode != 0:
         raise RuntimeError(f"CLI failed rc={cp.returncode}: {args}\n{cp.stderr[-400:]}")
     data = json.loads(cp.stdout)
+    if not common.valid_payload(args[0], data):
+        raise ValueError("missing CLI payload")
     cache[key] = data
     return data
 
@@ -57,8 +59,8 @@ def _eval_one(binary: str, qa: dict, cache: dict[tuple[str, ...], dict]) -> tupl
     if cmd[0] == "conserve_area":
         m = _run_cli(binary, ["measure", fp, "--json"], cache)
         a = _run_cli(binary, ["audit", fp, "--json"], cache)
-        mn = float(m.get("total_net_area") or 0.0)
-        an = float(a.get("total_net_area_cad") or 0.0)
+        mn = common.quantity(m, "total_net_area")
+        an = common.quantity(a, "total_net_area_cad")
         val = abs(mn - an)
     else:
         verb = cmd[0]
@@ -98,6 +100,10 @@ def main() -> int:
 
     binary = args.binary or common.cad_bin()
     qas = [json.loads(l) for l in QA_PATH.read_text(encoding="utf-8").splitlines() if l.strip()]
+    if not 0 <= args.min_accuracy <= 1:
+        ap.error("accuracy must be in [0, 1]")
+    if len(qas) != 60 or len({q["id"] for q in qas}) != 60:
+        raise ValueError("expected 60 distinct public QA cases")
     cache: dict[tuple[str, ...], dict] = {}
 
     passed = 0
@@ -142,7 +148,7 @@ def main() -> int:
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
 
-    if acc < args.min_accuracy:
+    if acc < args.min_accuracy or any(str(f["got"]).startswith("ERROR:") for f in failures):
         print(f"L3 AGENT QA GATE FAILED: {passed}/{total} ({acc:.4f} < {args.min_accuracy})", file=sys.stderr)
         return 1
     print(f"PASS L3 Agent QA: {passed}/{total} ({acc:.2%}, >= {args.min_accuracy:.0%})")

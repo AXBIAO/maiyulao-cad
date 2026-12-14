@@ -54,6 +54,8 @@ def main():
             fh.write(json.dumps(row, ensure_ascii=False) + "\n"); fh.flush()
             if i % 50 == 0: print(f"{i}/{len(files)}", file=sys.stderr)
     print("done", out, file=sys.stderr)
+    with out.open(encoding="utf-8") as fh:
+        return int(not files or any(row.get("rc") != 0 for row in map(json.loads, fh)))
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

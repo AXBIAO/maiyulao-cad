@@ -25,6 +25,16 @@ pub struct OrthoCamera3D {
 }
 
 impl OrthoCamera3D {
+    /// Linear rows of the composed block transform. Translation is added after projection.
+    pub(crate) fn from_linear_transform(world: &crate::transform::Mat4) -> Self {
+        let m = &world.0;
+        Self {
+            right: [m[0], m[1], m[2]],
+            up: [m[4], m[5], m[6]],
+            view_dir: [m[8], m[9], m[10]],
+            is_top_down: false,
+        }
+    }
     /// Canonical XY top-down camera (`+Z` view direction).
     pub fn top_down() -> Self {
         Self {
@@ -174,10 +184,6 @@ fn push_capped(items: Vec<EntityType>, out: &mut Vec<EntityType>) {
     }
 }
 
-/// Extract non-identity ACIS body placement transform (`world = s * (p · M) + T`) so
-/// primitives exploded from ACIS SAT/SAB body-local coordinates land in true WCS.
-/// Note: `acadrust`'s `explode_region()` already applies `body_placement(&doc)`, whereas
-/// `explode_solid3d`/`explode_body`/`explode_surface` (`modeler_regions`) do not — so skip `Region`.
 fn parse_entity_acis(ent: &EntityType) -> Option<acadrust::SatDocument> {
     match ent {
         EntityType::Solid3D(s) => s.acis_data.parse(),
@@ -188,8 +194,99 @@ fn parse_entity_acis(ent: &EntityType) -> Option<acadrust::SatDocument> {
     }
 }
 
-fn acis_placement_transform(ent: &EntityType) -> Option<Transform> {
-    let sat = parse_entity_acis(ent)?;
+// acadrust's face expansion visits shared edges twice and connects start vertices
+// even when the coedge is reversed. Reject the entire path on unsupported trims.
+fn solid_edges(sat: &acadrust::SatDocument) -> Option<(Vec<EntityType>, Vec<usize>)> {
+    use acadrust::entities::acis::{
+        SatCoedge, SatEdge, SatEllipseCurve, SatIntCurve, SatPoint, SatStraightCurve, SatVertex, Sense,
+    };
+    use acadrust::entities::{Ellipse, Line};
+    if sat.bodies().len() != 1 {
+        return None;
+    }
+    let point = |ptr| {
+        let vertex = SatVertex::from_record(sat.resolve(ptr)?)?;
+        let (x, y, z) = SatPoint::from_record(sat.resolve(vertex.point())?)?.position();
+        (x.is_finite() && y.is_finite() && z.is_finite()).then(|| Vector3::new(x, y, z))
+    };
+    let mut lines = Vec::new();
+    let mut records = Vec::new();
+    for record in &sat.records {
+        let Some(edge) = SatEdge::from_record(record) else { continue };
+        records.push(usize::try_from(record.index).ok()?);
+        let first = SatCoedge::from_record(sat.resolve(edge.coedge())?)?;
+        let other = SatCoedge::from_record(sat.resolve(first.partner())?)?;
+        if lines.len() >= MAX_EXPLODE_PRIMITIVES
+            || first.edge().index()? != usize::try_from(record.index).ok()?
+            || other.edge() != first.edge()
+            || other.partner() != edge.coedge()
+            || first.partner() == edge.coedge()
+        {
+            return None;
+        }
+        let curve = sat.resolve(edge.curve())?;
+        let start = point(edge.start_vertex())?;
+        let end = point(edge.end_vertex())?;
+        if SatStraightCurve::from_record(curve).is_some() {
+            lines.push(EntityType::Line(Line::from_points(start, end)));
+            continue;
+        }
+        let (lo, hi) = edge.parameters()?;
+        if !lo.is_finite() || !hi.is_finite() || hi <= lo {
+            return None;
+        }
+        if let Some(el) = SatEllipseCurve::from_record(curve) {
+            let (cx, cy, cz) = el.center();
+            let (x, y, z) = el.major_axis();
+            let (nx, ny, nz) = el.normal();
+            let axis = Vector3::new(x, y, z);
+            let normal = Vector3::new(nx, ny, nz);
+            if ![cx, cy, cz, axis.length(), normal.length(), el.ratio()].iter().all(|n| n.is_finite())
+                || axis.length() == 0.0 || normal.length() == 0.0 || el.ratio() <= 0.0
+                || hi - lo > TAU + 1e-9
+            {
+                return None;
+            }
+            let mut ellipse = Ellipse::from_center_axes(Vector3::new(cx, cy, cz), axis, el.ratio());
+            ellipse.normal = normal.normalize();
+            let (a, b) = if edge.sense() == Sense::Reversed { (-hi, -lo) } else { (lo, hi) };
+            if edge.start_vertex() == edge.end_vertex() {
+                if (hi - lo - TAU).abs() > 1e-9 {
+                    return None;
+                }
+            } else {
+                ellipse.start_parameter = a;
+                ellipse.end_parameter = b;
+            }
+            lines.push(EntityType::Ellipse(ellipse));
+        } else {
+            let spline = SatIntCurve::from_record(curve)?;
+            let (degree, knots, ctrl) = spline.bspline_in(sat)?;
+            let (a, b) = if (edge.sense() == Sense::Reversed) != (spline.sense() == Sense::Reversed) {
+                (-hi, -lo)
+            } else {
+                (lo, hi)
+            };
+            if degree == 0 || ctrl.len() <= degree || knots.len() != ctrl.len() + degree + 1
+                || (knots[degree] - a).abs() > 1e-9 || (knots[ctrl.len()] - b).abs() > 1e-9
+                || !knots.iter().all(|k| k.is_finite()) || !knots.is_sorted()
+                || ctrl.iter().any(|p| p[3] <= 0.0 || !p.iter().all(|v| v.is_finite()))
+            {
+                return None;
+            }
+            let mut sp = Spline::from_control_points(degree as i32, ctrl.iter().map(|p| {
+                Vector3::new(p[0], p[1], p[2]) / p[3]
+            }).collect());
+            sp.knots = knots;
+            sp.weights = ctrl.iter().map(|p| p[3]).collect();
+            sp.flags.rational = sp.weights.iter().any(|&w| w != 1.0);
+            lines.push(EntityType::Spline(sp));
+        }
+    }
+    (!lines.is_empty()).then_some((lines, records))
+}
+
+fn acis_placement_transform(sat: &acadrust::SatDocument) -> Option<Transform> {
     let (m, t, s) = sat.placement();
     let is_identity = (s - 1.0).abs() < 1e-12
         && t[0].abs() < 1e-12
@@ -238,7 +335,7 @@ pub fn explode_acis_or_mline_with_doc(
     expand_checked(doc, ent).0
 }
 
-fn expand_checked(doc: Option<&CadDocument>, ent: &EntityType) -> (Vec<EntityType>, bool) {
+fn expand_checked(doc: Option<&CadDocument>, ent: &EntityType) -> (Vec<EntityType>, bool, Vec<usize>) {
     if !matches!(
         ent,
         EntityType::Solid3D(_)
@@ -247,17 +344,24 @@ fn expand_checked(doc: Option<&CadDocument>, ent: &EntityType) -> (Vec<EntityTyp
             | EntityType::Body(_)
             | EntityType::MLine(_)
     ) {
-        return (Vec::new(), false);
+        return (Vec::new(), false, Vec::new());
     }
 
     let res = catch_unwind(AssertUnwindSafe(|| {
         let mut complete = true;
         let mut out: Vec<EntityType> = Vec::new();
-        let acis_xf = acis_placement_transform(ent);
+        let sat = parse_entity_acis(ent);
+        let acis_xf = sat.as_ref().and_then(acis_placement_transform);
         // For `MLine`, seed a lightweight scratch `CadDocument` with the referenced `MLineStyle`
         // so `CadDocument::explode_entity()` preserves element offsets, colors, fills, and caps
         // without mutating the shared `&CadDocument`.
+        let mut records = Vec::new();
         let mut top = match (doc, ent) {
+            (_, EntityType::Solid3D(_)) => sat
+                .as_ref()
+                .and_then(solid_edges)
+                .map(|(edges, ids)| { records = ids; edges })
+                .unwrap_or_else(|| ent.explode()),
             (Some(d), EntityType::MLine(ml)) => {
                 if let Some(style_obj) = ml.style_handle.and_then(|sh| d.objects.get(&sh)) {
                     let mut mini = CadDocument::new();
@@ -272,7 +376,7 @@ fn expand_checked(doc: Option<&CadDocument>, ent: &EntityType) -> (Vec<EntityTyp
             _ => ent.explode(),
         };
         if top.is_empty() {
-            if let Some(sat_doc) = parse_entity_acis(ent) {
+            if let Some(sat_doc) = sat {
                 let sat_text = acadrust::SatWriter::write(&sat_doc);
                 if !sat_text.is_empty() {
                     let bridged: Option<EntityType> = match ent {
@@ -420,7 +524,8 @@ fn expand_checked(doc: Option<&CadDocument>, ent: &EntityType) -> (Vec<EntityTyp
 
         complete &= !out.is_empty() && out.len() < MAX_EXPLODE_PRIMITIVES;
         out.truncate(MAX_EXPLODE_PRIMITIVES);
-        (out, complete)
+        debug_assert!(records.is_empty() || records.len() == out.len());
+        (out, complete, records)
     }));
 
     res.unwrap_or_default()
@@ -532,45 +637,17 @@ fn sample_spline_3d_parts(sp: &Spline) -> Vec<Vec<Vector3>> {
 }
 
 fn project_ocs_bulge_poly(
-    verts: &[([f64; 2], f64)],
+    verts: impl ExactSizeIterator<Item = ([f64; 2], f64)>,
     closed: bool,
     elevation: f64,
     normal: Vector3,
     cam: &OrthoCamera3D,
 ) -> Vec<(Vec<[f64; 2]>, bool)> {
-    let n = verts.len();
-    if n < 2 {
-        return Vec::new();
-    }
-    let to_wcs = if normal.length_squared() > 1e-20 {
-        Matrix3::arbitrary_axis(normal)
-    } else {
-        Matrix3::identity()
-    };
-    let mut ocs_pts: Vec<(f64, f64)> = Vec::with_capacity(n + 8);
-    ocs_pts.push((verts[0].0[0], verts[0].0[1]));
-    let segs = if closed { n } else { n - 1 };
-    for i in 0..segs {
-        let (p0, bulge) = verts[i];
-        let (p1, _) = verts[(i + 1) % n];
-        crate::push_ocs_bulge_segment(&mut ocs_pts, (p0[0], p0[1]), (p1[0], p1[1]), bulge);
-    }
-    if closed && ocs_pts.len() > 2 {
-        if let (Some(&first), Some(&last)) = (ocs_pts.first(), ocs_pts.last()) {
-            if (first.0 - last.0).hypot(first.1 - last.1) < 1e-9 {
-                ocs_pts.pop();
-            }
-        }
-    }
-    let pts2d: Vec<[f64; 2]> = ocs_pts
-        .into_iter()
-        .filter_map(|(x, y)| project_vec3(cam, to_wcs * Vector3::new(x, y, elevation)))
-        .collect();
-    if pts2d.len() >= 2 {
-        vec![(pts2d, closed)]
-    } else {
-        Vec::new()
-    }
+    let pts = crate::curves::project_bulge_poly(
+        verts, closed, elevation, normal, crate::curves::display_arc_steps,
+        |p| project_vec3(cam, p),
+    );
+    if pts.len() >= 2 { vec![(pts, closed)] } else { Vec::new() }
 }
 
 /// Project a 3D wireframe entity (`Line`, `Arc`, `Circle`, `Ellipse`, `Spline`, `Polyline`, `Polyline3D`)
@@ -708,20 +785,14 @@ pub fn project_exploded_entity_2d(
             }
         }
         EntityType::LwPolyline(lp) => {
-            let raw: Vec<([f64; 2], f64)> = lp
-                .vertices
-                .iter()
-                .map(|v| ([v.location.x, v.location.y], v.bulge))
-                .collect();
-            project_ocs_bulge_poly(&raw, lp.is_closed, lp.elevation, lp.normal, cam)
+            project_ocs_bulge_poly(
+                lp.vertices.iter().map(|v| ([v.location.x, v.location.y], v.bulge)),
+                lp.is_closed, lp.elevation, lp.normal, cam)
         }
         EntityType::Polyline2D(pl) => {
-            let raw: Vec<([f64; 2], f64)> = pl
-                .vertices
-                .iter()
-                .map(|v| ([v.location.x, v.location.y], v.bulge))
-                .collect();
-            project_ocs_bulge_poly(&raw, pl.flags.is_closed(), pl.elevation, pl.normal, cam)
+            project_ocs_bulge_poly(
+                pl.vertices.iter().map(|v| ([v.location.x, v.location.y], v.bulge)),
+                pl.flags.is_closed(), pl.elevation, pl.normal, cam)
         }
         EntityType::Face3D(face) => {
             let corners = [
@@ -1018,6 +1089,18 @@ mod tests {
         let top = OrthoCamera3D::top_down();
         assert!(top.is_top_down);
         assert_eq!(top.project(3.0, 4.0, 99.0), (3.0, 4.0));
+    }
+
+    #[test]
+    fn damaged_solid_must_not_emit_a_partial_edge_set() {
+        let mut sat = build_box([0.0, 0.0, 0.0], 3.0, 4.0, 5.0);
+        let (edges, ids) = solid_edges(&sat).unwrap();
+        assert_eq!(edges.len(), 12);
+        assert_eq!(ids.iter().collect::<std::collections::HashSet<_>>().len(), 12);
+        assert!(ids.iter().all(|&id| acadrust::entities::acis::SatEdge::from_record(&sat.records[id]).is_some()));
+        let last = sat.edges().last().unwrap().coedge().index().unwrap();
+        sat.record_mut(last).unwrap().tokens.clear();
+        assert!(solid_edges(&sat).is_none());
     }
 
     #[test]

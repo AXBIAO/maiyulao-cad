@@ -207,6 +207,30 @@ def _add_vp(
     return vp
 
 
+@pytest.mark.parametrize("model, paper, override, ratio", [
+    (0, 1, [], "unknown"), (6, 2, [], "unknown"), (0, 1, ["--unit", "m"], "1:100"),
+])
+def test_viewport_scale_requires_physical_units(tmp_path, model, paper, override, ratio):
+    doc, msp, psp = _make_ps_doc(model_insunits=model)
+    psp.dxf.plot_paper_units = paper
+    msp.add_lwpolyline([(0, 0), (10, 0), (10, 10), (0, 10)], close=True)
+    _add_vp(psp, center=(300, 300), size=(200, 200), view_center=(5, 5), view_height=20.)
+    drawing = tmp_path / "units.dxf"
+    doc.saveas(drawing)
+    for mode in ([], ["--loops"]):
+        row = _cli("measure", str(drawing), "--layout", "Layout1", "--json", *override, *mode)
+        vp, = row["viewports"]
+        assert vp["lambda"] == pytest.approx(10.)
+        assert vp["scale_ratio"] == ratio
+        assert row.get("total_net_area_m2") is None
+        assert row["area_m2_confidence"] == "unavailable"
+        assert vp["model"]["total_net_area"] == pytest.approx(100.)
+        if paper == 2:
+            assert row["units"]["name"] == "Pixels" and row["units"]["to_mm"] is None
+        if not model and not override:
+            assert vp["model"].get("total_net_area_m2") is None
+
+
 def test_v5_s2_real_blocks_and_tables_model_default_and_explicit_paperspace() -> None:
     dwg = PUBLIC_DIR / "blocks_and_tables_-_metric.dwg"
     # Default measure -> Model space (Meters, ~238.226)
@@ -361,6 +385,8 @@ def test_v5_s2_4_paperspace_viewport_nine_acceptance_cases(tmp_path: Path) -> No
     assert vp9["paper_projected_net_area"] is None
     assert "non_plan_viewport" in vp9["degraded_reasons"]
     assert "perspective_viewport" in vp9["degraded_reasons"]
+    assert vp9["model"]["total_net_area"] is None
+    assert r9["model_visible_union"]["total_net_area"] is None
 
 
 # ---------------------------------------------------------------------------
@@ -482,11 +508,16 @@ def test_v5_s5_nonplot_layers_and_sample_ac1015_circle(tmp_path: Path) -> None:
 
     m_def = _cli("measure", str(f), "--json")
     assert m_def["total_gross_area"] == pytest.approx(100.0, rel=1e-6)
+    assert m_def["total_linear_length"] == pytest.approx(40)
+    assert sum(r["total_length"] for r in m_def["by_layer"]) == pytest.approx(40)
+    selected = _cli("measure", str(f), "--layer", "AUX_NOPLOT", "--json")
+    assert selected["total_linear_length"] == pytest.approx(60)
     excluded_names = {row["layer"].lower() for row in m_def["excluded_nonplot_layers"]}
     assert excluded_names == {"defpoints", "aux_noplot"}
 
     m_inc = _cli("measure", str(f), "--include-nonplot-layers", "--json")
     assert m_inc["total_gross_area"] == pytest.approx(400.0, rel=1e-6)
+    assert m_inc["total_linear_length"] == pytest.approx(140)
     assert m_inc["excluded_nonplot_layers"] == []
 
     # Real sample_AC1015.dwg XCLIP circle inside `my_block` recovered

@@ -32,9 +32,45 @@ jobs:
       - name: Smoke test CLI
         run: |
           ./rust/cadpeek_rs/target/release/maiyulao-cad --version
-          ./rust/cadpeek_rs/target/release/maiyulao-cad --version --json
-          ./rust/cadpeek_rs/target/release/maiyulao-cad doctor --json
-          ./rust/cadpeek_rs/target/release/maiyulao-cad schema --json
+          python3 scripts/ci/verify_standalone.py rust/cadpeek_rs/target/release/maiyulao-cad
+
+  standalone:
+    name: Standalone CLI (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            binary: maiyulao-cad.exe
+            rustflags: "-C target-feature=+crt-static"
+          - os: macos-15
+            target: aarch64-apple-darwin
+            binary: maiyulao-cad
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            binary: maiyulao-cad
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/cadpeek_rs
+          key: standalone-${{ matrix.target }}
+      - name: Build standalone CLI
+        working-directory: rust/cadpeek_rs
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+          RUSTFLAGS: ${{ matrix.rustflags || '' }}
+        run: cargo build --locked --release --no-default-features --features cli --bin maiyulao-cad --target ${{ matrix.target }}
+      - name: Verify copied CLI on DXF and DWG
+        run: python scripts/ci/verify_standalone.py "rust/cadpeek_rs/target/${{ matrix.target }}/release/${{ matrix.binary }}"
 
   python-suite:
     name: Python + PyO3 Suite
@@ -50,14 +86,25 @@ jobs:
           workspaces: rust/cadpeek_rs
       - name: Install system CJK fonts & Python dependencies
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-cjk poppler-utils
+          sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-cjk poppler-utils time util-linux
           python -m venv .venv
-          .venv/bin/pip install --upgrade pip maturin pytest ezdxf pikepdf pymupdf Pillow numpy
+          .venv/bin/pip install --upgrade pip maturin pytest ezdxf pikepdf pymupdf Pillow numpy 'shapely>=2'
       - name: Build standalone CLI for CLI/agent integration tests
         working-directory: rust/cadpeek_rs
         run: cargo build --release --no-default-features --features cli --bin maiyulao-cad
       - name: Build & install PyO3 extension into .venv
         run: VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release
+      - name: Verify runtime, API contracts, conservation and independent public controls
+        env:
+          CAD_BIN: ${{ github.workspace }}/rust/cadpeek_rs/target/release/maiyulao-cad
+        run: .venv/bin/python scripts/eval/verify_layers.py --out verification
+      - name: Upload verification results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: verification
+          path: verification/**/*.json
+          if-no-files-found: warn
       - name: Verify Rust PyO3 core & run full zero-ODA pytest suite
         run: |
           .venv/bin/python -c "import cadpeek; from cadpeek import _rust_core; print('PyO3 core:', _rust_core.version(), _rust_core.build_id()); assert '-pure-rust-' in _rust_core.version()"

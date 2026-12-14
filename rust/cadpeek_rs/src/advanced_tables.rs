@@ -546,37 +546,18 @@ pub fn stitch_split_tables_rs(
     }
 
     let n = chunks.len();
-    let mut parent: Vec<usize> = (0..n).collect();
-    fn find(parent: &mut [usize], mut x: usize) -> usize {
-        while parent[x] != x {
-            parent[x] = parent[parent[x]];
-            x = parent[x];
-        }
-        x
-    }
-    fn unite(parent: &mut [usize], a: usize, b: usize) {
-        let ra = find(parent, a);
-        let rb = find(parent, b);
-        if ra != rb {
-            parent[rb] = ra;
-        }
-    }
+    let mut sets = crate::components::UnionFind::new(n);
 
     for i in 0..n {
         for j in (i + 1)..n {
             if are_sibling_table_chunks(&chunks[i], &chunks[j]) {
-                unite(&mut parent, i, j);
+                sets.union(i, j);
             }
         }
     }
 
-    let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
-    for i in 0..n {
-        groups.entry(find(&mut parent, i)).or_default().push(i);
-    }
-
     let mut out = Vec::new();
-    for (_, mut idxs) in groups {
+    for mut idxs in crate::components::groups(sets) {
         if idxs.len() < 2 {
             continue;
         }

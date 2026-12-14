@@ -15,12 +15,14 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import hashlib
 import math
 import sys
 from pathlib import Path
 
 import ezdxf
+from ezdxf import xref
 import shapely
 from ezdxf import disassemble
 from ezdxf import path as zpath
@@ -101,6 +103,322 @@ def closed_polys(
     return polys
 
 
+class IncompleteReference(ValueError):
+    """Only stable, non-identifying reason strings are exposed in reports."""
+
+
+def _embed_xref(block, drawing):
+    """Use the source directory, never the cache directory or an arbitrary DXF path."""
+    import common
+
+    if drawing is None:
+        raise IncompleteReference("external_reference")
+    root = Path(drawing).resolve().parent
+    relative = Path(block.block.dxf.xref_path.replace("\\", "/"))
+    target = (root / relative).resolve()
+    if (relative.is_absolute() or not target.is_relative_to(root)
+            or target.suffix.lower() not in (".dwg", ".dxf") or not target.is_file()):
+        raise IncompleteReference("external_reference")
+    converted = target if target.suffix.lower() == ".dxf" else common.dxf_for(target)
+    if not converted.is_file():
+        raise IncompleteReference("missing_external_conversion")
+    child = ezdxf.readfile(converted)
+    if any(b.block.is_xref for b in child.blocks):
+        raise IncompleteReference("nested_external_reference")
+    original = Counter(e.dxftype() for e in child.modelspace())
+    block.block.dxf.xref_path = str(target)
+    xref.embed(block, load_fn=lambda _: child)
+    if Counter(e.dxftype() for e in block) != original:
+        raise IncompleteReference("incomplete_external_reference")
+
+
+# Reserve a quarter of the path tolerance for native arc chord error.
+_BULGE_SAGITTA_FACTOR = 0.25
+
+
+def _bulge_vertices(entity, sagitta):
+    """Keep original WCS joins while ezdxf samples each native arc directly."""
+    vertices = list(entity.vertices_in_wcs())
+    if len(vertices) < 2:
+        raise IncompleteReference("incomplete_polyline")
+    if entity.closed:
+        vertices.append(vertices[0])
+    bulges = entity.get_points("b")
+    segments = iter(entity.virtual_entities())
+    yield vertices[0]
+    for i, end in enumerate(vertices[1:]):
+        segment = next(segments, None)
+        bulge = bulges[i][0]
+        if segment is None or segment.dxftype() != ("ARC" if bulge else "LINE"):
+            raise IncompleteReference("incomplete_polyline")
+        if bulge:
+            # Virtual ARC entities always run counterclockwise in OCS.
+            points = list(segment.flattening(sagitta * _BULGE_SAGITTA_FACTOR))
+            if len(points) < 2:
+                raise IncompleteReference("incomplete_arc")
+            if bulge < 0:
+                points.reverse()
+            yield from points[1:-1]
+        yield end
+    if next(segments, None) is not None:
+        raise IncompleteReference("unexpected_polyline_segment")
+
+
+def visible_paths(doc, *, include_nonplot=False, include_dimensions=False,
+                  check_invisible=True, strict=False, sagitta=0.01, drawing=None,
+                  area_only=False, excluded=None, direct_keys=None):
+    """Expand visible inserts before building a common XY reference for length and faces."""
+    layers = {layer.dxf.name.lower(): layer for layer in doc.layers}
+    mask = None
+
+    def skipped(entity, reason):
+        if strict:
+            raise IncompleteReference("incomplete_block")
+
+    def walk(entities, parent="0", ancestry=()):
+        nonlocal mask
+        for entity in entities:
+            kind = entity.dxftype()
+            name = entity.dxf.get("layer", "0")
+            name = parent if name == "0" else name
+            layer = layers.get(name.lower())
+            if layer is not None and (layer.is_off() or layer.is_frozen()):
+                continue
+            if check_invisible and entity.dxf.get("invisible", 0):
+                continue
+            if strict and kind == "WIPEOUT":
+                if ancestry:
+                    raise IncompleteReference("nested_wipeout")
+                boundary = Polygon([(p.x, p.y) for p in entity.boundary_path_wcs()])
+                if not boundary.is_valid or boundary.area <= 0:
+                    raise IncompleteReference("invalid_wipeout")
+                mask = shapely.union(boundary, mask) if mask is not None else boundary
+                continue
+            if not include_nonplot and not is_layer_plottable(name, layers):
+                continue
+            if kind == "INSERT":
+                block = entity.dxf.name.lower()
+                if block in ancestry or len(ancestry) >= 64 or entity.block() is None:
+                    if strict:
+                        raise IncompleteReference("unresolved_block")
+                    continue
+                if strict and entity.block().block.is_xref:
+                    _embed_xref(entity.block(), drawing)
+                    layers.update({layer.dxf.name.lower(): layer for layer in doc.layers})
+                for ref in entity.multi_insert() if entity.mcount > 1 else (entity,):
+                    yield from walk(ref.virtual_entities(skipped_entity_callback=skipped),
+                                    name, ancestry + (block,))
+                continue
+            if kind in ("DIMENSION", "ACAD_TABLE"):
+                if include_dimensions:
+                    yield from walk(disassemble.recursive_decompose([entity]), name, ancestry)
+                continue
+            # T5 does not stitch projected wireframes or multiline strokes into
+            # planar boundaries. Record their absence from the independent length.
+            if strict and (kind in ("3DSOLID", "BODY", "REGION", "SURFACE", "LOFTEDSURFACE",
+                                    "EXTRUDEDSURFACE", "REVOLVEDSURFACE", "SWEPTSURFACE",
+                                    "MLINE", "MESH") or (kind == "POLYLINE" and
+                                    (entity.is_polygon_mesh or entity.is_poly_face_mesh))):
+                if not area_only:
+                    raise IncompleteReference("unverified_projected_length")
+                if excluded is not None:
+                    excluded[kind] += 1
+                continue
+            try:
+                if kind == "LINE":
+                    points = (entity.dxf.start, entity.dxf.end)
+                elif kind in ("LWPOLYLINE", "POLYLINE", "ARC", "CIRCLE", "ELLIPSE", "SPLINE"):
+                    if kind == "POLYLINE" and not (entity.is_2d_polyline or entity.is_3d_polyline):
+                        if strict:
+                            raise IncompleteReference("mesh_projection")
+                        continue
+                    if strict and kind == "LWPOLYLINE" and entity.has_arc:
+                        points = _bulge_vertices(entity, sagitta)
+                    elif kind in ("LWPOLYLINE", "POLYLINE"):
+                        points = zpath.make_path(entity).flattening(sagitta)
+                    else:
+                        points = entity.flattening(sagitta)
+                else:
+                    if strict and kind not in (
+                        "TEXT", "MTEXT", "ATTDEF", "ATTRIB", "POINT", "HATCH", "SOLID",
+                        "LEADER", "MULTILEADER", "TOLERANCE", "RAY", "XLINE", "IMAGE",
+                        "3DFACE", "PDFREFERENCE",
+                    ):
+                        raise IncompleteReference("unsupported_geometry")
+                    continue
+                xy = [(p[0], p[1]) for p in points]
+                if len(xy) >= 2:
+                    line = LineString(xy)
+                    if mask is not None and mask.intersects(line):
+                        shape = Polygon(line) if line.is_ring else line
+                        if mask.covers(shape):
+                            continue
+                        overlap = mask.intersection(shape)
+                        fraction = (overlap.area / shape.area if line.is_ring
+                                    else overlap.length / shape.length if shape.length else 0)
+                        if fraction >= 0.85:
+                            continue
+                    if direct_keys is not None:
+                        handle = entity.dxf.get("handle")
+                        if ancestry or not handle or handle == "0":
+                            raise IncompleteReference("requires_instance_identity")
+                        direct_keys.append((handle.upper(), kind))
+                    yield line
+                elif strict:
+                    raise ValueError("incomplete curve")
+            except Exception:
+                if strict:
+                    raise
+
+    # Process front to back so masks affect earlier entities only.
+    model = doc.modelspace()
+    yield from walk(model.entities_in_redraw_order(reverse=True) if strict else model)
+
+
+def closed_net(paths):
+    """Accept simple contours, including unambiguous endpoint-connected chains."""
+    if not paths:
+        return None
+    polygons = []
+    chains = []
+    for path in paths:
+        if not path.is_valid or path.length == 0:
+            return None
+        if path.is_ring:
+            polygons.append(Polygon(path))
+        else:
+            chains.append(path)
+    if chains:
+        merged = shapely.line_merge(shapely.MultiLineString(chains))
+        if merged.is_empty or not merged.is_simple:
+            return None
+        for ring in shapely.get_parts(merged):
+            if not ring.is_ring:
+                return None
+            polygons.append(Polygon(ring))
+    return _nested_areas(polygons)[0]
+
+
+def _nested_areas(polygons, *, audit=None):
+    if any(not p.is_valid or p.area <= 0 for p in polygons):
+        return None, None
+    levels = []
+    tree = shapely.STRtree(polygons)
+    depths = {}
+    for i in sorted(range(len(polygons)), key=lambda i: -polygons[i].area):
+        poly = polygons[i]
+        parents = tree.query(poly, predicate="covered_by")
+        depth = 1 + max((depths[j] for j in parents if polygons[j].area > poly.area), default=-1)
+        depths[i] = depth
+        if depth == len(levels):
+            levels.append([])
+        levels[depth].append(poly)
+    areas = [shapely.union_all(level).area for level in levels]
+    if audit is not None:
+        audit.update(counts=[len(level) for level in levels], areas=areas)
+    return math.fsum((-1) ** i * area for i, area in enumerate(areas)), areas[0] if areas else 0.0
+
+
+def _planar_net(paths, grid, *, capture=None, ring_paths=None, graph=None, audit=None):
+    """T5 keeps explicit boundaries intact. Only open linework forms a planar graph."""
+    rings, edges = [], []
+    if any(not line.is_valid and line.length != 0 for line in paths):
+        raise IncompleteReference("invalid_path")
+    nonzero = [line for line in paths if line.length != 0]
+    linear_rings = 0
+    for index, (raw, line) in enumerate(zip(nonzero, shapely.set_precision(nonzero, grid))):
+        # A rank-one projection encloses no XY area. Check the original
+        # coordinates, before a precision grid could erase a narrow region.
+        if raw.is_closed and raw.convex_hull.geom_type == "LineString":
+            linear_rings += 1
+            continue
+        if line.is_empty:
+            raise IncompleteReference("collapsed_path")
+        if not line.is_closed:
+            edges.append(line)
+            if graph is not None:
+                graph.setdefault("inputs", []).append((index, line))
+            continue
+        if raw.is_closed and line.convex_hull.geom_type == "LineString":
+            line = raw
+        if len(line.coords) < 4:
+            raise IncompleteReference("collapsed_ring")
+        # GEOS linework repair uses even-odd filling for an individual crossing ring.
+        repaired = shapely.make_valid(Polygon(line))
+        start = len(rings)
+        for part in shapely.get_parts(repaired):
+            if part.geom_type != "Polygon":
+                raise IncompleteReference("ambiguous_ring")
+            rings.extend(Polygon(r) for r in (part.exterior, *part.interiors))
+        if ring_paths is not None:
+            # Only an intact simple ring can be replayed against its pre-grid path.
+            intact = raw.is_ring and line.is_ring and len(rings) == start + 1
+            ring_paths.extend([index if intact else None] * (len(rings) - start))
+    noded = shapely.union_all(edges, grid_size=grid)
+    if graph is not None:
+        graph.update(noded=noded, first_face=len(rings))
+    faces, cuts, dangles, invalid = shapely.polygonize_full(shapely.get_parts(noded))
+    if not invalid.is_empty:
+        raise IncompleteReference("invalid_polygonization")
+    # Cuts and dangling edges do not bound faces. Each enclosed face contributes
+    # its shell exactly once, including the shells of islands in larger faces.
+    rings.extend(Polygon(face.exterior) for face in faces.geoms)
+    if ring_paths is not None:
+        ring_paths.extend([None] * len(faces.geoms))
+    if capture is not None:
+        capture.extend(rings)
+    net, gross = _nested_areas(rings, audit=audit)
+    if net is None or not math.isfinite(net) or net < 0:
+        raise IncompleteReference("invalid_contours")
+    return dict(net=net, gross=gross, grid=grid, rings=len(rings), faces=len(faces.geoms),
+                zero_length=len(paths) - len(nonzero), linear_rings=linear_rings,
+                cuts=len(cuts.geoms), dangles=len(dangles.geoms))
+
+
+def net_reference(doc, *, drawing=None):
+    """Check convergence independently of CLI output, including the T5 snap grid."""
+    from common import REFERENCE_GRIDS, REFERENCE_SAGITTAS, net_converged
+
+    samples = []
+    try:
+        for sagitta in REFERENCE_SAGITTAS:
+            paths = list(visible_paths(doc, strict=True, sagitta=sagitta, drawing=drawing,
+                                       area_only=True))
+            for grid in REFERENCE_GRIDS:
+                samples.append(dict(sagitta=sagitta, bulge_sagitta=sagitta * _BULGE_SAGITTA_FACTOR,
+                                    **_planar_net(paths, grid)))
+        values = [s["net"] for s in samples]
+        if not net_converged(values):
+            # Keep fixed-grid estimates for diagnosis only. A numerically
+            # stable curve approximation cannot certify an unstable graph.
+            estimates = []
+            for coarse, fine in zip(samples[:len(REFERENCE_GRIDS)], samples[-len(REFERENCE_GRIDS):]):
+                if net_converged([coarse["net"], fine["net"]]):
+                    estimates.append(dict(grid=fine["grid"], net=fine["net"],
+                                          faces=fine["faces"], dangles=fine["dangles"]))
+            return dict(net=None, reason="unstable_net_reference", samples=samples,
+                        fixed_grid_estimates=estimates)
+        return dict(net=values[-1], samples=samples)
+    except IncompleteReference as exc:
+        return dict(net=None, reason=str(exc), samples=samples)
+
+
+def drawing_reference(doc, drawing):
+    excluded = Counter()
+    paths = list(visible_paths(doc, strict=True, drawing=drawing, area_only=True, excluded=excluded))
+    try:
+        initial = _planar_net(paths, 1e-6)
+        gross = initial["gross"]
+        evidence = net_reference(doc, drawing=drawing)
+    except IncompleteReference as exc:
+        gross = None
+        evidence = dict(net=None, reason=str(exc), samples=[])
+    return dict(**evidence, gross=gross, projected_entities=dict(excluded),
+                length=None if excluded else math.fsum(line.length for line in paths),
+                zero_length=sum(line.length == 0 for line in paths),
+                source_entities=len(doc.modelspace()), visible_paths=len(paths))
+
+
 def extract_linework_faces(
     doc,
     *,
@@ -108,42 +426,14 @@ def extract_linework_faces(
     include_nonplot: bool = False,
     include_dimensions: bool = False,
     grid_size: float | None = 1e-6,
+    strict: bool = False,
+    paths=None,
 ) -> tuple[list[Polygon], float]:
     """Planar arrangement of visible block-expanded linework (independent of cadpeek's loop builder)."""
-    layers = {l.dxf.name.lower(): l for l in doc.layers}
-    src = (
-        doc.modelspace()
-        if include_dimensions
-        else [e for e in doc.modelspace() if e.dxftype() not in ("DIMENSION", "ACAD_TABLE")]
-    )
-    lines: list[LineString] = []
-    for e in disassemble.recursive_decompose(src):
-        try:
-            ly_name = e.dxf.get("layer", "0")
-            ly = layers.get(ly_name.lower())
-            if ly is not None and (ly.is_off() or ly.is_frozen()):
-                continue
-            if check_invisible and e.dxf.get("invisible", 0):
-                continue
-            if not include_nonplot and not is_layer_plottable(ly_name, layers):
-                continue
-            t = e.dxftype()
-            if t == "LINE":
-                pts = [e.dxf.start, e.dxf.end]
-            elif t in ("ARC", "CIRCLE", "ELLIPSE", "SPLINE", "LWPOLYLINE", "POLYLINE"):
-                if t == "POLYLINE" and not e.is_2d_polyline:
-                    continue
-                if t in ("LWPOLYLINE", "POLYLINE"):
-                    pts = list(zpath.make_path(e).flattening(0.01))
-                else:
-                    pts = list(e.flattening(0.01))
-            else:
-                continue
-            xy = [(p[0], p[1]) for p in pts]
-            if len(xy) >= 2:
-                lines.append(LineString(xy))
-        except Exception:
-            continue
+    lines = paths if paths is not None else list(visible_paths(
+        doc, include_nonplot=include_nonplot, include_dimensions=include_dimensions,
+        check_invisible=check_invisible, strict=strict,
+    ))
     if not lines:
         return [], 0.0
     noded = (

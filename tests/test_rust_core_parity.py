@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 import math
-import shutil
+import common
 import subprocess
 from pathlib import Path
 
@@ -28,10 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_synthetic_binary_dwg import compile_dxf_to_binary_dwg
 
 ROOT = Path(__file__).resolve().parents[1]
-RUST_BIN = Path(
-    shutil.which("maiyulao-cad")
-    or str(ROOT / "rust" / "cadpeek_rs" / "target" / "release" / "maiyulao-cad")
-)
+RUST_BIN = Path(common.cad_bin())
 
 
 def _build_ground_truth_dxf(path: Path) -> Path:

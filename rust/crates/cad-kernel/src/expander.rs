@@ -241,6 +241,16 @@ pub struct InsertCellSe3 {
 }
 
 impl InsertCellSe3 {
+    /// Stable path component shared by the measurement and display traversals.
+    pub fn instance_key(&self, ins: &Insert) -> String {
+        let h = ins.common.handle.value();
+        if ins.row_count > 1 || ins.column_count > 1 {
+            format!("{h:X}[{},{}]", self.row, self.col)
+        } else {
+            format!("{h:X}")
+        }
+    }
+
     /// Extract the projected 2D affine `[a, b, c, d, tx, ty]` from `mat4`.
     #[inline]
     pub fn mat2d(&self) -> [f64; 6] {

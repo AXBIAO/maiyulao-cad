@@ -12,6 +12,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import common
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -115,15 +116,15 @@ def test_enabler_provenance_unmatched_and_proxy_zero_net_area_cli(tmp_path: Path
     # 2. Custom/proxy-only drawing MUST produce 0.0 net area across measure / loops / audit
     rc_m, jm, err_m = _run_cli("measure", str(dxf_custom_only), "--json")
     assert rc_m == 0, err_m
-    assert jm is not None and (jm.get("total_net_area") or 0.0) == pytest.approx(0.0, abs=1e-9)
+    assert jm is not None and common.quantity(jm, "total_net_area") == pytest.approx(0.0, abs=1e-9)
 
     rc_l, jl, err_l = _run_cli("measure", str(dxf_custom_only), "--loops", "--json")
     assert rc_l == 0, err_l
-    assert jl is not None and (jl.get("total_net_area") or 0.0) == pytest.approx(0.0, abs=1e-9)
+    assert jl is not None and common.quantity(jl, "total_net_area") == pytest.approx(0.0, abs=1e-9)
 
     rc_a, ja, err_a = _run_cli("audit", str(dxf_custom_only), "--json")
     assert rc_a == 0, err_a
-    assert ja is not None and (ja.get("total_net_area_cad") or 0.0) == pytest.approx(0.0, abs=1e-9)
+    assert ja is not None and common.quantity(ja, "total_net_area_cad") == pytest.approx(0.0, abs=1e-9)
 
     # 3. Mixed with native 100x50 closed rectangle -> exact 5000.0 across measure / loops / audit
     dxf_mixed = tmp_path / "custom_plus_native.dxf"

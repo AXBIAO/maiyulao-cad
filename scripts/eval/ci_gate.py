@@ -14,7 +14,6 @@ Runs deterministically in GitHub Actions without ODA or private corpora:
 from __future__ import annotations
 
 import json
-import math
 import os
 import subprocess
 import sys
@@ -25,9 +24,6 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common
 import probes
-from saferun import safe_run
-
-BIN = common.cad_bin()
 
 
 def check_l1_crafted() -> None:
@@ -45,26 +41,9 @@ def check_l1_crafted() -> None:
         raise RuntimeError(f"libprobes.py crafted failed rc={cp.returncode}:\n{cp.stderr}\n{cp.stdout}")
     out_file = common.PROBES / "crafted_ci.jsonl"
     rows = [json.loads(l) for l in out_file.read_text(encoding="utf-8").splitlines() if l.strip()]
-    assert len(rows) >= 15, f"Expected >= 15 crafted cases, got {len(rows)}"
-    failures = []
-    for r in rows:
-        name = r.get("case")
-        for verb, info in (r.get("res") or {}).items():
-            if not isinstance(info, dict):
-                continue
-            if info.get("timeout") or info.get("rc") == "TIMEOUT":
-                failures.append(f"{name}/{verb}: TIMEOUT ({info.get('sec')}s)")
-            if (info.get("rss_mb") or 0) > 1024:
-                failures.append(f"{name}/{verb}: RSS {info.get('rss_mb')} MB > 1024 MB")
-            if (info.get("sec") or 0) > 10.0:
-                failures.append(f"{name}/{verb}: slow {info.get('sec')}s > 10s")
-            rc = info.get("rc")
-            # Process must either succeed (0) or return a structured non-signal error (1-2), never SIGSEGV/SIGABRT (<0 or >=128)
-            if rc is not None and (not isinstance(rc, int) or rc < 0 or rc >= 128):
-                failures.append(f"{name}/{verb}: killed by signal rc={rc}")
-    if failures:
-        raise AssertionError("L1a crafted failures:\n  " + "\n  ".join(failures))
-    print(f"  PASS L1a: {len(rows)} crafted hostile cases bounded (0 timeouts, max RSS <= 1024 MB)")
+    from libprobes import validate_crafted
+    missing = validate_crafted(rows)
+    print(f"  PASS L1a: {len(rows)} cases, {missing} commands without RSS samples")
 
 
 def check_l1_geom() -> None:
@@ -79,20 +58,9 @@ def check_l1_geom() -> None:
     if cp.returncode != 0:
         raise RuntimeError(f"geomprobes.py failed rc={cp.returncode}:\n{cp.stderr}\n{cp.stdout}")
     rows = [json.loads(l) for l in cp.stdout.splitlines() if l.strip().startswith("{")]
-    eo_rows = [r for r in rows if "expected_net" in r]
-    clip_rows = [r for r in rows if str(r.get("case", "")).startswith("pdf_clamp_long_line")]
-    assert len(eo_rows) == 21, f"Expected 21 Even-Odd cases, got {len(eo_rows)}"
-    assert len(clip_rows) == 5, f"Expected 5 clip cases, got {len(clip_rows)}"
-    for r in eo_rows:
-        ok = r.get("ok") or {}
-        if not all(ok.values()):
-            raise AssertionError(f"L1b Even-Odd failure: {r}")
-    for r in clip_rows:
-        if r.get("pdf_rc") != 0 or r.get("jpg_rc") != 0:
-            raise AssertionError(f"L1b clip rc failure: {r}")
-        if abs((r.get("pdf_slope") or 0) - 0.3) > 0.01 or abs((r.get("jpg_slope") or 0) - 0.3) > 0.01:
-            raise AssertionError(f"L1b clip slope failure: {r}")
-    print(f"  PASS L1b: 21/21 Even-Odd nested hole/island cases + 5/5 long-line clipping cases")
+    from geomprobes import validate_geometry
+    validate_geometry(rows)
+    print("  PASS L1b: 21 area, 5 clipping and 1 point visibility cases")
 
 
 def check_l2_determinism() -> None:
@@ -220,6 +188,8 @@ def check_l3_agent_qa() -> None:
 
 
 def main() -> None:
+    if not __debug__:
+        raise RuntimeError("CI verification requires Python assertions")
     check_l1_crafted()
     check_l1_geom()
     check_l2_determinism()

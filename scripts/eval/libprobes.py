@@ -108,6 +108,36 @@ CASES = {
 }
 
 
+CRAFTED_VERBS = ("inspect", "query", "measure", "loops", "render_jpg", "render_pdf", "audit")
+
+
+def validate_crafted(rows):
+    if sorted(row["case"] for row in rows) != sorted(CASES):
+        raise AssertionError("missing or duplicate crafted cases")
+    missing_rss = 0
+    failures = []
+    for row in rows:
+        for verb in CRAFTED_VERBS:
+            info = row.get(verb) or {}
+            rc, sec, rss = info.get("rc"), info.get("sec"), info.get("rss")
+            valid = type(rc) is int and (
+                (rc == 0 and info.get("json") is True)
+                or (rc in (1, 2) and bool(info.get("error_code")))
+            )
+            if row["case"] in {"exp_fanout_4x12", "dxf_count_bomb", "ole_declared_bomb"}:
+                valid = valid and rc != 0 and info.get("error_code") == "RESOURCE_LIMIT"
+            if row["case"] == "ltype_negative_73":
+                valid = valid and rc != 0 and info.get("error_code") == "PARSE_ERROR"
+            if not valid or type(sec) not in (int, float) or not 0 <= sec <= 10:
+                failures.append(f"{row['case']}/{verb} rc={rc} sec={sec} json={info.get('json')}")
+            if "rss" not in info or (rss is not None and (type(rss) is not int or not 0 <= rss <= 1024)):
+                failures.append(f"{row['case']}/{verb} invalid RSS {rss}")
+            missing_rss += rss is None
+    if failures or missing_rss:
+        raise AssertionError(f"crafted failures {len(failures)}, RSS unavailable {missing_rss}: {failures[:5]}")
+    return missing_rss
+
+
 def p_crafted():
     rows = []
     with tempfile.TemporaryDirectory() as td:
@@ -125,7 +155,7 @@ def p_crafted():
                 if r.get("rc") == 0:
                     try:
                         j = json.loads(r["out"])
-                        ok_json = True
+                        ok_json = common.valid_payload(verb, j)
                         if verb == "inspect":
                             ins = j.get("inspect", {})
                             row["inspect_summary"] = {"vis": ins.get("visible_entities"), "bbox": ins.get("bbox"),
@@ -134,7 +164,9 @@ def p_crafted():
                             row["measure_summary"] = {"len": j.get("total_linear_length"), "area": j.get("total_net_area")}
                     except Exception:
                         ok_json = False
+                code = re.search(r"error \[([A-Z0-9_]+)\]", r["err"])
                 row[verb] = {"rc": r.get("rc"), "sec": r.get("sec"), "rss": r.get("rss_mb"), "json": ok_json,
+                             "error_code": code.group(1) if code else None,
                              "err": (r.get("err") or "")[-160:]}
             rows.append(row)
             print(name, {k: (v["rc"], v["sec"], v["rss"]) for k, v in row.items() if isinstance(v, dict) and "rc" in v}, file=sys.stderr)
@@ -204,6 +236,7 @@ if __name__ == "__main__":
         with open(OUT / f"crafted{TAG}.jsonl", "w") as fh:
             for r in rows:
                 fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+        validate_crafted(rows)
         sys.exit(0)
     if name == "escapes":
         files = common.dataset(os.environ.get("EVAL_SET", "public"))

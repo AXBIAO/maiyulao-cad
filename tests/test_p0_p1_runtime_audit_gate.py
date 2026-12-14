@@ -675,6 +675,37 @@ def test_g20_local_measure_bbox_calibrates_from_local_dimensions(tmp_path: Path)
     assert loc_m2 is not None and abs(loc_m2 - 80.0) <= 0.5
 
 
+def test_viewport_filter_preserves_earlier_instances_and_dimensions(tmp_path: Path) -> None:
+    doc = ezdxf.new("R2010", setup=True, units=4)
+    doc.blocks.new("B").add_line((-5, 0), (5, 0))
+    model, paper = doc.modelspace(), doc.layout("Layout1")
+    expected = []
+    for index, x in enumerate((0, 100, 200)):
+        insert = model.add_blockref("B", (x, 0))
+        dim = model.add_linear_dim(base=(x, 4), p1=(x - 4, 0), p2=(x + 4, 0),
+                                   override={"dimlfac": index + 1.0})
+        dim.render()
+        if index < 2:
+            center = 50 + index * 100
+            vp = paper.add_viewport(center=(center, 50), size=(16, 20),
+                                    view_center_point=(x, 0), view_height=20)
+            vp.dxf.id = vp.dxf.status = index + 2
+            expected.append((f"Layout1:VP{index + 2}", insert.dxf.handle, dim.dimension.dxf.handle, center))
+    path = tmp_path / "two_views.dxf"
+    doc.saveas(path)
+    options = ("--layout", "Layout1", "--json")
+    rc, _, err, blocks = _run_cli("measure", path, "--instances", *options)
+    assert rc == 0 and blocks["total"] == 2, err
+    rc, _, err, dims = _run_cli("query", path, "--type", "DIMENSION", *options)
+    assert rc == 0 and dims["total"] == 2, err
+    for space, handle, dim_handle, center in expected:
+        row, = [b for b in blocks["instances"] if b["space"] == space]
+        assert row["insert_handle_path"] == [handle]
+        assert row["bbox"] == pytest.approx([center - 5, 50, center + 5, 50])
+        sample, = [d for d in dims["entities"] if d["space"] == space]
+        assert sample["handle_hex"] == dim_handle
+
+
 def test_g21_paperspace_viewport_bom_clips_out_of_viewport_blocks(tmp_path: Path) -> None:
     doc = ezdxf.new("R2007")
     bd = doc.blocks.new(name="FIRE_DOOR")

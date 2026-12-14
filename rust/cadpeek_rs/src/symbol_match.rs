@@ -142,14 +142,14 @@ fn point_to_segment_dist_sq(p: [f64; 2], s: &Seg2) -> f64 {
     let dx = s.b[0] - s.a[0];
     let dy = s.b[1] - s.a[1];
     let len_sq = dx * dx + dy * dy;
-    if len_sq <= 1e-18 {
+    if len_sq <= crate::MATCH_MIN_LEN_SQ {
         let ex = p[0] - s.a[0];
         let ey = p[1] - s.a[1];
         return ex * ex + ey * ey;
     }
     let t = (((p[0] - s.a[0]) * dx + (p[1] - s.a[1]) * dy) / len_sq).clamp(0.0, 1.0);
-    let proj_x = s.a[0] + t * dx;
-    let proj_y = s.a[1] + t * dy;
+    // At t=1, reconstructing b as a + (b - a) can lose the endpoint.
+    let [proj_x, proj_y] = if t == 1.0 { s.b } else { [s.a[0] + t * dx, s.a[1] + t * dy] };
     let ex = p[0] - proj_x;
     let ey = p[1] - proj_y;
     ex * ex + ey * ey
@@ -931,6 +931,23 @@ mod tests {
     use super::*;
     use acadrust::entities::{Circle, Line};
     use acadrust::{CadDocument, EntityType, Vector3};
+
+    #[test]
+    fn segment_distances_agree_for_dimensions_and_symbols() {
+        for (a, b, p, distance) in [
+            ([0., 0.], [4., 4.], [2., 0.], 2_f64.sqrt()),
+            ([3., 4.], [3., 4.], [0., 0.], 5.),
+            ([0., 0.], [1e-10, 0.], [1e-10, 0.], 1e-10),
+            ([0., 0.], [2e-9, 0.], [2e-9, 0.], 0.),
+            ([1e16, 0.], [1., 0.], [-2., 0.], 3.),
+            ([1., 0.], [1e16, 0.], [-2., 0.], 3.),
+        ] {
+            let line = Seg2 { a, b, len: (b[0] - a[0]).hypot(b[1] - a[1]), mid: [0.; 2] };
+            let d = crate::point_to_segment_dist(p[0], p[1], a, b);
+            let squared = point_to_segment_dist_sq(p, &line);
+            assert_eq!((d, squared.sqrt()), (distance, distance), "{a:?} {b:?} {p:?}");
+        }
+    }
 
     /// Helper: draw a bow-tie valve symbol (two triangles meeting at origin + circle)
     /// rotated by `deg`, scaled by `scale`, mirrored across X if `mir`, translated to `(ox, oy)`.

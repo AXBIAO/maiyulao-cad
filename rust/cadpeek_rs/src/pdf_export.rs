@@ -489,20 +489,8 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
     }
 
     fn push_clip_chain(&mut self, clip_id: Option<u32>) -> usize {
-        let mut chain = Vec::new();
-        let mut cur = clip_id;
-        let mut guard = 0usize;
-        while let Some(id) = cur {
-            if guard >= 16 {
-                break;
-            }
-            guard += 1;
-            chain.push(id);
-            cur = self.ir.clips.get(id as usize).and_then(|c| c.parent_clip);
-        }
-        chain.reverse();
         let mut pushed = 0usize;
-        for id in chain {
+        for id in crate::rich_ir::clip_chain(&self.ir.clips, clip_id) {
             if let Some(Some((ref path, rule))) = self.clip_paths.get(id as usize) {
                 self.surface.push_clip_path(path, rule);
                 pushed += 1;
@@ -624,10 +612,8 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         if font_pt <= 0.0 || !font_pt.is_finite() {
             return;
         }
-        let (x, y) = self.vp.world_to_pt(anchor_world[0], anchor_world[1]);
-        if x < -50.0 || y < -50.0 || x > self.vp.width_pt + 50.0 || y > self.vp.height_pt + 50.0 {
-            return;
-        }
+        let (x, y) = self.vp.world_to_pt_f64(anchor_world[0], anchor_world[1]);
+        let (x, y) = (x as f32, y as f32);
         let total_rot = if self.vp.do_rot {
             rot_rad + self.vp.sin_a.atan2(self.vp.cos_a)
         } else {
@@ -636,6 +622,16 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         let deg_y_down = -(total_rot.to_degrees() as f32);
         let needs_rot = deg_y_down.abs() > 0.5;
         let needs_scale = (wf - 1.0).abs() > f32::EPSILON;
+        let lw_est = self.estimate_line_width_pt(cleaned, font_pt);
+        let Some(page) = tiny_skia::Rect::from_xywh(0., 0., self.vp.width_pt, self.vp.height_pt) else {
+            return;
+        };
+        if crate::rich_ir::text_layout::run_bounds(
+            (x, y), lw_est * wf, font_pt, (h_align, v_align),
+            if needs_rot { deg_y_down } else { 0. }, font_pt * wf.max(1.),
+        ).and_then(|r| r.intersect(&page)).is_none() {
+            return;
+        }
         if needs_rot {
             self.surface
                 .push_transform(&Transform::from_rotate_at(deg_y_down, x, y));
@@ -651,7 +647,6 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
             rule: FillRule::NonZero,
         }));
         let ly = y + font_pt * 0.85 * v_align;
-        let lw_est = self.estimate_line_width_pt(cleaned, font_pt);
         let lx = x - lw_est * h_align;
         // Preserve multi-space SHX column padding in TTF PDFs by advancing across runs of >=2 spaces
         if cleaned.contains("  ") {
@@ -747,30 +742,18 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                 .map(|p| self.vp.world_to_pt_f64(p[0], p[1]))
                 .filter(|&(x, y)| x.is_finite() && y.is_finite())
                 .collect();
-            let (runs, keep_closed) =
-                crate::render::clip_polyline_f64(&raw, chunk_closed, clip_rect);
-            if runs.is_empty() {
-                return;
-            }
             let mut pb = PathBuilder::new();
-            let mut moved = false;
-            for run in &runs {
-                if run.len() < 2 {
-                    continue;
-                }
+            crate::render::for_each_clipped_run(&raw, chunk_closed, clip_rect, |run, keep_closed| {
                 pb.move_to(run[0].0 as f32, run[0].1 as f32);
-                moved = true;
                 for &(px, py) in &run[1..] {
                     pb.line_to(px as f32, py as f32);
                 }
                 if keep_closed {
                     pb.close();
                 }
-            }
-            if moved {
-                if let Some(path) = pb.finish() {
-                    self.stroke_path(&path, rgb_col, width, alpha, dash.clone());
-                }
+            });
+            if let Some(path) = pb.finish() {
+                self.stroke_path(&path, rgb_col, width, alpha, dash.clone());
             }
         });
     }

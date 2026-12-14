@@ -30,10 +30,10 @@ import numpy as np
 from PIL import Image
 
 
-DEFAULT_BIN = (
-    shutil.which("maiyulao-cad")
-    or str(Path.home() / ".local" / "bin" / "maiyulao-cad")
-)
+sys.path.insert(0, str(Path(__file__).resolve().parent / "eval"))
+import common
+
+DEFAULT_BIN = common.cad_bin()
 SSIM_WIN = 7
 SSIM_C1 = (0.01 * 255.0) ** 2
 SSIM_C2 = (0.03 * 255.0) ** 2
@@ -334,8 +334,13 @@ def measure_drawing(
 
     # 6. loops --json
     ok_lp, lp_raw, err_lp = _run_json_cmd(
-        [bin_path, "loops", str(drawing_path), "--json"], timeout_s
+        [bin_path, "measure", str(drawing_path), "--loops", "--json"], timeout_s
     )
+    if ok_lp:
+        try:
+            common.quantity(lp_raw, "total_net_area")
+        except ValueError as exc:
+            ok_lp, err_lp = False, str(exc)
     if not ok_lp:
         record["ok"] = False
         record["errors"].append(f"loops: {err_lp}")
@@ -344,7 +349,7 @@ def measure_drawing(
         record["loops"] = {
             "ok": bool(lp_raw.get("ok", True)),
             "total": int(lp_raw.get("total") or 0),
-            "total_net_area": float(lp_raw.get("total_net_area") or 0.0),
+            "total_net_area": lp_raw["total_net_area"],
         }
 
     if not save_artifacts:
@@ -514,12 +519,13 @@ def _compare_entry(
                     notes.append(f"loops.total {bl}->{cl}")
                 else:
                     diffs.append(f"loops.total {bl} != {cl}")
-            ba = float(base_lp.get("total_net_area") or 0.0)
-            ca = float(cand_lp.get("total_net_area") or 0.0)
-            if not _approx_equal(ba, ca):
-                if allow_improved and ca >= ba:
-                    notes.append(f"loops.area {ba:.2f}->{ca:.2f}")
-                else:
+            try:
+                ba = common.quantity(base_lp, "total_net_area")
+                ca = common.quantity(cand_lp, "total_net_area")
+            except ValueError as exc:
+                diffs.append(str(exc))
+            else:
+                if not _approx_equal(ba, ca):
                     diffs.append(f"loops.total_net_area {ba:.4f} != {ca:.4f}")
 
     # 5. svg invariants

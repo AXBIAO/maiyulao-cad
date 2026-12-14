@@ -391,3 +391,124 @@ def test_a3_mixed_layer_name_vs_cross_layer_stitched_origin_disambiguation(tmp_p
     assert by_kind["mixed"]["source_layers"] == ["A", "B"]
 
 
+def _traced_area(path: Path, trace: Path, *args: str, threads: int = 1):
+    command, *options = args
+    result = subprocess.run(
+        [_resolve_cli_bin(), command, str(path), "--json", *options],
+        check=True, capture_output=True, text=True, timeout=30,
+        env=dict(os.environ, RAYON_NUM_THREADS=str(threads), CADPEEK_TRACE_JSONL=str(trace)),
+    )
+    events = [json.loads(line) for line in trace.read_text().splitlines()]
+    return json.loads(result.stdout), [e for e in events if e["node"].startswith("area.")]
+
+
+def test_a4_layer_jobs_match_isolated_input_and_skip_unused_work(tmp_path: Path) -> None:
+    doc = ezdxf.new("R2010")
+    m = doc.modelspace()
+    for layer in ("A", "B"):
+        doc.layers.add(layer)
+    for i in range(80):
+        x = 30 * i
+        points = [(x, 0), (x + 10, 0), (x + 10, 10), (x, 10), (x, 0)]
+        for a, b in zip(points, points[1:]):
+            m.add_line(a, b, dxfattribs={"layer": "AB"[i % 2]})
+    path = tmp_path / "components.dxf"
+    doc.saveas(path)
+    _, events = _traced_area(path, tmp_path / "disjoint", "measure")
+    summary = next(e["data"] for e in events if e["node"] == "area.loops_summary")
+    assert summary["restitch_segs"] == 0
+    # Only the first rectangle shares a component with a foreign edge.
+    m.add_line((5, -2), (5, 12), dxfattribs={"layer": "B"})
+    doc.saveas(path)
+    reference = None
+    for threads in (1, 4, 16):
+        result, events = _traced_area(path, tmp_path / str(threads), "measure", threads=threads)
+        summary = next(e["data"] for e in events if e["node"] == "area.loops_summary")
+        assert summary["compute_per_layer"]
+        assert (summary["restitch_layers"], summary["restitch_segs"]) == (1, 4)
+        areas = {r["layer"]: r["closed_area"] for r in result["by_layer"]}
+        assert areas == {"A": 4000, "B": 4000}
+        assert result["total_net_area"] == 8000
+        snapshot = (result["area_certainty"], result["by_layer"])
+        if reference is None:
+            reference = snapshot
+        assert snapshot == reference
+
+    for command in (("measure", "--loops"), ("audit",)):
+        result, events = _traced_area(path, tmp_path / (command[0] + ".log"), *command)
+        summaries = [e["data"] for e in events if e["node"] == "area.loops_summary"]
+        assert summaries
+        for summary in summaries:
+            assert not summary["compute_per_layer"]
+            assert summary["restitch_segs"] == 0
+            assert summary["overlay_calls"] == 1
+        assert result.get("total_net_area", result.get("total_net_area_cad")) == 8000
+
+
+def test_a4_prepare_once_per_visibility_set(tmp_path: Path) -> None:
+    path = _build_viewport_case(tmp_path, "LW", "halves")
+    result, events = _traced_area(path, tmp_path / "vp.log", "measure", "--layout", "Layout1")
+    viewport = [e["data"] for e in events if e["node"] == "area.viewport_summary"]
+    assert viewport == [{"viewports": 2, "preparations": 1, "peak_sets": 1}]
+    assert _close(result["model_visible_union"]["total_net_area"], 100 * math.pi)
+
+
+def test_a5_explicit_model_layout_accepts_case_variants(tmp_path: Path) -> None:
+    path = _build_viewport_case(tmp_path, "RECT", "full")
+    reference = _run_measure(path, "--layout", "Model")
+    for name in ("MODEL", "model"):
+        value = _run_measure(path, "--layout", name)
+        assert value["active_layout"] == reference["active_layout"]
+        assert value["total_net_area"] == reference["total_net_area"] == 100
+        assert value["layout_selection_reason"] == "explicit_arg"
+
+
+@pytest.mark.parametrize("options", [[], ["--instances"], ["--layout", "all"]])
+def test_query_reuses_document_without_global_cache(tmp_path, options):
+    path = _build_viewport_case(tmp_path, "RECT", "full")
+    trace = tmp_path / "reads.jsonl"
+    proc = subprocess.run(
+        [_resolve_cli_bin(), "query", str(path), "--json", *options],
+        text=True, capture_output=True, check=True, timeout=30,
+        env=dict(os.environ, CADPEEK_DOC_CACHE_MB="0", CADPEEK_TRACE_JSONL=str(trace)),
+    )
+    result = json.loads(proc.stdout)
+    assert result["ok"] and result["snapshot_version"]
+    nodes = [json.loads(line)["node"] for line in trace.read_text().splitlines()]
+    assert nodes.count("dwg.recover") == 1, nodes
+
+
+@pytest.mark.parametrize("options", [[], ["--loops"]])
+def test_a6_measure_shares_doc_without_global_cache(tmp_path, monkeypatch, options):
+    path = _build_viewport_case(tmp_path, "RECT", "full")
+    trace = tmp_path / "reads.jsonl"
+    monkeypatch.setenv("CADPEEK_DOC_CACHE_MB", "0")
+    monkeypatch.setenv("CADPEEK_TRACE_JSONL", str(trace))
+    value = _run_measure(path, "--layout", "Model", *options)
+    assert value["total_net_area"] == 100
+    nodes = [json.loads(line)["node"] for line in trace.read_text().splitlines()]
+    assert nodes.count("dwg.recover") == 1, nodes
+
+
+@pytest.mark.parametrize("verb,flag", [("cad_measure", "loops"), ("cad_query", "instances")])
+def test_a6_mcp_reuses_document_only_within_request(tmp_path, verb, flag):
+    path = _build_viewport_case(tmp_path, "RECT", "full")
+    trace = tmp_path / "reads.jsonl"
+    calls = [
+        {"jsonrpc": "2.0", "id": i, "method": "tools/call",
+         "params": {"name": verb, "arguments": {"file": str(path), flag: enabled}}}
+        for i, enabled in enumerate((False, True))
+    ]
+    proc = subprocess.run(
+        [_resolve_cli_bin(), "mcp"], text=True, capture_output=True, check=True, timeout=30,
+        input="".join(json.dumps(call) + "\n" for call in calls),
+        env=dict(os.environ, CADPEEK_DOC_CACHE_MB="0", CADPEEK_MCP_WORKERS="1",
+                 CADPEEK_TRACE_JSONL=str(trace)),
+    )
+    replies = [json.loads(line) for line in proc.stdout.splitlines()]
+    assert sorted(r["id"] for r in replies) == [0, 1]
+    assert all(not r["result"]["isError"] for r in replies)
+    nodes = [json.loads(line)["node"] for line in trace.read_text().splitlines()]
+    assert nodes.count("dwg.recover") == 2, nodes
+
+

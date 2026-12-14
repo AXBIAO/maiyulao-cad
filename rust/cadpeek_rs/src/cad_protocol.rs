@@ -220,13 +220,27 @@ impl LayoutPlotInfo {
         {
             return None;
         }
-        let scale = if self.plot_paper_units == 0 {
-            1.0 / 25.4
-        } else {
-            1.0
+        let scale = match self.plot_paper_units {
+            0 => 1.0 / 25.4,
+            1 => 1.0,
+            _ => return None,
         };
         Some((self.paper_width * scale, self.paper_height * scale))
     }
+}
+
+fn layout_for_plot<'a>(doc: &'a CadDocument, raw_layout_name: &str) -> Option<&'a acadrust::objects::Layout> {
+    // Match the first handle of the deterministic traversal without sorting all objects.
+    doc.objects.iter().filter_map(|(handle, obj)| match obj {
+        ObjectType::Layout(lay) if lay.name.eq_ignore_ascii_case(raw_layout_name) => {
+            Some((handle.value(), lay.as_ref()))
+        }
+        _ => None,
+    }).min_by_key(|(handle, _)| *handle).map(|(_, lay)| lay)
+}
+
+pub(crate) fn layout_paper_units(doc: &CadDocument, raw_layout_name: &str) -> Option<i16> {
+    layout_for_plot(doc, raw_layout_name).map(|layout| layout.plot_paper_units)
 }
 
 /// Extract authoritative `PlotSettings` embedded inside the `Layout` object for `raw_layout_name`.
@@ -234,28 +248,22 @@ pub fn extract_layout_plot_info(
     doc: &CadDocument,
     raw_layout_name: &str,
 ) -> Option<LayoutPlotInfo> {
-    for obj in crate::iter_objects_deterministic(doc) {
-        if let ObjectType::Layout(lay) = obj {
-            if lay.name.eq_ignore_ascii_case(raw_layout_name) {
-                let plot_rotation_deg = match lay.plot_rotation {
-                    1 => 90.0,
-                    2 => 180.0,
-                    3 => 270.0,
-                    _ => 0.0,
-                };
-                return Some(LayoutPlotInfo {
-                    paper_size: lay.paper_size.clone(),
-                    paper_width: lay.paper_width,
-                    paper_height: lay.paper_height,
-                    plot_paper_units: lay.plot_paper_units,
-                    plot_rotation_deg,
-                    scale_numerator: lay.plot_scale_numerator,
-                    scale_denominator: lay.plot_scale_denominator,
-                });
-            }
-        }
-    }
-    None
+    let lay = layout_for_plot(doc, raw_layout_name)?;
+    let plot_rotation_deg = match lay.plot_rotation {
+        1 => 90.0,
+        2 => 180.0,
+        3 => 270.0,
+        _ => 0.0,
+    };
+    Some(LayoutPlotInfo {
+        paper_size: lay.paper_size.clone(),
+        paper_width: lay.paper_width,
+        paper_height: lay.paper_height,
+        plot_paper_units: lay.plot_paper_units,
+        plot_rotation_deg,
+        scale_numerator: lay.plot_scale_numerator,
+        scale_denominator: lay.plot_scale_denominator,
+    })
 }
 
 // ===========================================================================
@@ -1778,17 +1786,10 @@ pub fn extract_pslg_title_block(
         .collect();
     let seg_tree = RTree::bulk_load(seg_rects);
     const MAX_CLUSTER_SEGS: usize = 1_200;
-    let mut parent: Vec<usize> = (0..ng).collect();
+    let mut sets = crate::components::UnionFind::new(ng);
     let mut comp_size: Vec<usize> = vec![1; ng];
-    let find_root = |parent: &mut Vec<usize>, mut x: usize| -> usize {
-        while parent[x] != x {
-            parent[x] = parent[parent[x]];
-            x = parent[x];
-        }
-        x
-    };
     for (i, &(a, b)) in grid_segs.iter().enumerate() {
-        let mut ri = find_root(&mut parent, i);
+        let mut ri = sets.find_mut(i);
         // Any component already exceeding MAX_CLUSTER_SEGS will be discarded below; skip its
         // R-Tree scan immediately. Because the scan checks all `j != i`, any still-small vertex
         // touching an oversized component merges into it and breaks on its first oversized hit.
@@ -1804,16 +1805,12 @@ pub fn extract_pslg_title_block(
             if j == i {
                 continue;
             }
-            let rj = find_root(&mut parent, j);
+            let rj = sets.find_mut(j);
             if ri != rj {
-                if comp_size[ri] < comp_size[rj] {
-                    parent[ri] = rj;
-                    comp_size[rj] += comp_size[ri];
-                    ri = rj;
-                } else {
-                    parent[rj] = ri;
-                    comp_size[ri] += comp_size[rj];
-                }
+                let size = comp_size[ri] + comp_size[rj];
+                sets.union(ri, rj);
+                ri = sets.find_mut(ri);
+                comp_size[ri] = size;
                 if comp_size[ri] > MAX_CLUSTER_SEGS {
                     break;
                 }
@@ -1822,7 +1819,7 @@ pub fn extract_pslg_title_block(
     }
     let mut comp_map: HashMap<usize, Vec<usize>> = HashMap::new();
     for i in 0..ng {
-        let r = find_root(&mut parent, i);
+        let r = sets.find_mut(i);
         if comp_size[r] > MAX_CLUSTER_SEGS {
             continue;
         }
@@ -2785,6 +2782,33 @@ fn build_tb_from_fields(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paper_scale_requires_a_physical_layout_unit() {
+        use crate::scene_ir::resolve_space_units;
+        let mut doc = CadDocument::new();
+        for measurement in [0, 1] {
+            doc.header.measurement = measurement;
+            let units = resolve_space_units(&doc, "missing");
+            assert_eq!(units.units_source, "missing_plot_settings");
+            assert!(units.to_meters.is_none());
+        }
+        for (code, name, width) in [(0, "Inches", Some(10.)), (1, "Millimeters", Some(254.)),
+            (2, "Pixels", None), (9, "Unknown(9)", None)] {
+            let handle = doc.allocate_handle();
+            let mut layout = acadrust::objects::Layout::new(format!("Sheet{code}"));
+            layout.plot_paper_units = code;
+            layout.paper_width = 254.;
+            layout.paper_height = 127.;
+            doc.objects.insert(handle, ObjectType::Layout(Box::new(layout)));
+            let sheet = format!("sheet{code}");
+            let units = resolve_space_units(&doc, &sheet);
+            assert_eq!(units.name, name);
+            assert_eq!(units.to_mm.is_some(), width.is_some());
+            let dims = extract_layout_plot_info(&doc, &sheet).unwrap().sheet_dimensions_in_paper_units();
+            assert_eq!(dims.map(|(w, _)| w), width);
+        }
+    }
 
     #[test]
     fn test_bnf_scale_and_date_and_dim_grammars() {

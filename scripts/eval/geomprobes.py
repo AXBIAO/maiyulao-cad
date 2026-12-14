@@ -53,6 +53,31 @@ def pdf_ink(pdf, crop=None):
     return dark, (w, h), im
 
 
+def validate_geometry(rows):
+    area = [r for r in rows if "expected_net" in r]
+    clip = [r for r in rows if r["case"].startswith("pdf_clamp_long_line")]
+    dots = [r for r in rows if r["case"] == "pdf_zero_length_and_points"]
+    if len(rows) != 27 or len(area) != 21 or len(clip) != 5 or len(dots) != 1:
+        raise AssertionError("geometry cases missing or duplicated")
+    if len({(r["case"], tuple(r["offset"])) for r in area}) != 21:
+        raise AssertionError("duplicate area case")
+    if {r["far"] for r in clip} != {150, 1000, 10000, 100000, 10000000}:
+        raise AssertionError("incomplete clipping distances")
+    for row in area:
+        for key in ("measure_net", "loops_net", "audit_net"):
+            value = row.get(key)
+            if (row.get("ok", {}).get(key) is not True or type(value) not in (int, float)
+                    or not math.isclose(value, row["expected_net"], rel_tol=1e-6, abs_tol=1e-6)):
+                raise AssertionError(f"area mismatch {row['case']}/{key}")
+    for fmt in ("pdf", "jpg"):
+        if dots[0].get(fmt + "_rc") != 0 or dots[0].get("dots_visible_in_" + fmt) is not True:
+            raise AssertionError(f"missing points in {fmt}")
+        for row in clip:
+            slope = row.get(fmt + "_slope")
+            if row.get(fmt + "_rc") != 0 or type(slope) not in (int, float) or not abs(slope - 0.3) <= 0.01:
+                raise AssertionError(f"clip mismatch {row['case']}/{fmt}")
+
+
 def main():
     rows = []
     sq = (0, 0, 100, 100)
@@ -123,7 +148,8 @@ def main():
         for r in rows:
             fh.write(json.dumps(r, ensure_ascii=False) + "\n")
     for r in rows:
-        print(json.dumps(r, ensure_ascii=False)[:260])
+        print(json.dumps(r, ensure_ascii=False))
+    validate_geometry(rows)
 
 
 if __name__ == "__main__":

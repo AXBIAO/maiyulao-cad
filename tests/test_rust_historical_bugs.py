@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 import math
 import os
-import shutil
+import common
 import subprocess
 from pathlib import Path
 
@@ -28,10 +28,7 @@ from cadpeek import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-RUST_BIN = Path(
-    shutil.which("maiyulao-cad")
-    or str(ROOT / "rust" / "cadpeek_rs" / "target" / "release" / "maiyulao-cad")
-)
+RUST_BIN = Path(common.cad_bin())
 
 
 def _contrast_ratio_on_black(rgb: tuple[int, int, int]) -> float:

@@ -31,7 +31,7 @@ def step(name, argv, env=None):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--quick", action="store_true")
-    ap.add_argument("--set", default=None)
+    ap.add_argument("--set", default=None)  # optional local dataset
     a = ap.parse_args()
     eval_data_dir = Path(os.environ.get("CADPEEK_EVAL_DATA", Path.home() / ".config" / "cadpeek-eval"))
     dev_dj = eval_data_dir / "dev_disjoint.txt"
@@ -44,67 +44,65 @@ def main():
         selected_set = "holdout_disjoint"
     elif selected_set is None and not a.quick and dev_dj.is_file():
         selected_set = "dev_disjoint"
-    sets = ["public"] + ([selected_set] if selected_set else [])
+    sets = ["public"] + ([selected_set] if selected_set and selected_set != "public" else [])
     ok = True
     # Verify dev/holdout split disjointness automatically when local disjoint lists exist
-    if dev_dj.is_file() and hold_dj.is_file():
+    if not a.quick and dev_dj.is_file() and hold_dj.is_file():
         ok &= step(
             "split_disjoint",
             [str(HERE / "verify_split_disjoint.py"), "--splits", str(dev_dj), str(hold_dj), "--hash"],
         )
-    ok &= step("crafted", [str(HERE / "libprobes.py"), "crafted"])
+    ok &= step("crafted", [str(HERE / "libprobes.py"), "crafted"], {"TAG": ""})
     ok &= step("geometry traits", [str(HERE / "geomprobes.py")])
     ok &= step("T4 titleblock", [str(HERE / "t4_titleblock_eval.py"), *(["--quick"] if a.quick else ["--set", selected_set or "dev"])])
     ok &= step("T5 quantities", [str(HERE / "t5_quantities_eval.py"), "--set", "public", *(["--quick"] if a.quick else [])])
     ok &= step("T6 revision diff", [str(HERE / "t6_diff_eval.py")])
     ok &= step("L3 agent QA", [str(HERE / "l3_agent_qa_eval.py")])
+    if a.quick:
+        import ci_gate
+        if not __debug__:
+            raise RuntimeError("Verification requires Python assertions")
+        ci_gate.check_inv_metamorphic()
+    completed = set()
     for s in sets:
         env = {"EVAL_SET": s}
-        for probe in ["determinism", "paginate", "formats", "metamorphic", "takeoff"]:
-            if s == "public" and probe in ("formats", "takeoff") and not common.DXF_CACHE.exists():
-                continue  # needs the ODA DXF cache produced by scripts/oracle_eval.py
-            ok &= step(f"{probe}[{s}]", [str(HERE / "probes.py"), probe], env)
-    summarize(sets)
+        for probe in (["determinism", "paginate"] if a.quick else
+                      ["determinism", "paginate", "formats", "metamorphic", "takeoff"]):
+            passed = step(f"{probe}[{s}]", [str(HERE / "probes.py"), probe], env)
+            if passed:
+                completed.add((s, probe))
+            ok &= passed
+    summarize(sets, completed, ok)
     sys.exit(0 if ok else 1)
 
 
-def summarize(sets):
+def summarize(sets, completed, ok):
     P = common.PROBES
-    out = {}
+    out = {"passed": ok}
     for s in sets:
-        d = {}
+        d = {"completed": sorted(name for tag, name in completed if tag == s)}
         f = P / f"determinism_{s}.jsonl"
-        if f.exists():
+        if (s, "determinism") in completed:
             rows = [json.loads(l) for l in open(f)]
             d["determinism_identical"] = sum(1 for r in rows for k in ("inspect", "query_text", "measure", "audit") if r.get(k) == "identical")
             d["determinism_total"] = sum(1 for r in rows for k in ("inspect", "query_text", "measure", "audit") if k in r)
         f = P / f"paginate_{s}.jsonl"
-        if f.exists():
-            rows = [json.loads(l) for l in open(f) if '"error"' not in l]
+        if (s, "paginate") in completed:
+            rows = [json.loads(l) for l in open(f)]
             d["paginate_lossless"] = sum(1 for r in rows if r["same_multiset"])
             d["texts_total_consistent"] = sum(1 for r in rows if r["inspect_texts_total"] == r["full_total"])
             d["paginate_total"] = len(rows)
         f = P / f"metamorphic_{s}.jsonl"
-        if f.exists():
+        if (s, "metamorphic") in completed:
             rows = [json.loads(l) for l in open(f)]
-            for kind in ("translate", "scale2", "rot30"):
+            for kind in ("translate", "scale2", "scale0.5", "rot30", "rot90"):
                 cs = [r["checks"].get(kind) for r in rows if r.get("checks", {}).get(kind) and not r["checks"][kind].get("untransformable") and "error" not in r["checks"][kind]]
                 d[f"metamorphic_{kind}_clean"] = len(cs)
                 d[f"metamorphic_{kind}_semantic_changes"] = sum(1 for c in cs if any(k.endswith("_diff") for k in c))
         out[s] = d
-    f = P / "crafted.jsonl"
-    if f.exists():
-        rows = [json.loads(l) for l in open(f)]
-        out["crafted"] = {r["case"]: sorted({str(v["rc"]) for k, v in r.items() if isinstance(v, dict) and "rc" in v}) for r in rows}
-    f = P / "geom_traits.jsonl"
-    if f.exists():
-        rows = [json.loads(l) for l in open(f)]
-        area = [r for r in rows if "expected_net" in r]
-        out["net_area_cases_ok"] = sum(1 for r in area if all(r["ok"].values()))
-        out["net_area_cases_total"] = len(area)
-        clamp = [r for r in rows if r.get("case", "").startswith("pdf_clamp")]
-        if clamp:
-            out["clamp_slope"] = {k: clamp[0].get(k) for k in ("jpg_slope", "pdf_slope")}
+    if ok:
+        out["crafted_cases"] = len((P / "crafted.jsonl").read_text().splitlines())
+        out["geometry_cases"] = len((P / "geom_traits.jsonl").read_text().splitlines())
     (P / f"summary_{'_'.join(sets)}.json").write_text(json.dumps(out, ensure_ascii=False, indent=1))
     print(json.dumps(out, ensure_ascii=False, indent=1)[:3000])
 

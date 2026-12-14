@@ -28,18 +28,30 @@ def cad(*args, timeout=300, raw=False):
     r = safe_run([B, *args, "--json"], timeout=timeout)
     if r["rc"] != 0:
         raise RuntimeError(f"rc={r['rc']} {r['err'][-300:]}")
-    return r["out"] if raw else json.loads(r["out"])
+    value = json.loads(r["out"])
+    if not common.valid_payload(args[0], value):
+        raise ValueError("invalid CLI response")
+    return r["out"] if raw else value
 
 
 def q_all(path, etype="ANY_TEXT", limit=5000, extra=()):
-    out, off = [], 0
+    out, off, snapshot, total = [], 0, None, None
     while True:
-        d = cad("query", path, "--type", etype, "--offset", str(off), "--limit", str(limit), *extra)
-        out.extend(d.get("entities") or [])
-        nxt = d.get("next_offset")
-        if not d.get("truncated") or nxt is None or nxt <= off:
-            return out, d.get("total")
-        off = nxt
+        token = ("--snapshot-version", snapshot) if snapshot else ()
+        d = cad("query", path, "--type", etype, "--offset", str(off), "--limit", str(limit), *extra, *token)
+        if off == 0:
+            total, snapshot = d["total"], d["snapshot_version"]
+        page = d["entities"]
+        if (type(total) is not int or total < 0 or not isinstance(snapshot, str) or not snapshot
+                or d["total"] != total or d["snapshot_version"] != snapshot
+                or not isinstance(page, list) or d["returned"] != len(page) or d["offset"] != off):
+            raise ValueError("inconsistent query page")
+        out.extend(page)
+        if d["truncated"] is False and d.get("next_offset") is None and len(out) == total:
+            return out, total
+        if d["truncated"] is not True or not page or len(out) >= total or d["next_offset"] != len(out):
+            raise ValueError("incomplete pagination or non-advancing cursor")
+        off = len(out)
 
 
 def sample_files(n=None, max_kb=None):
@@ -79,7 +91,7 @@ def p_determinism(f):
         for i in range(3):
             env = dict(os.environ, RAYON_NUM_THREADS=str([1, 16, 4][i]))
             r = safe_run([B, *args, "--json"], timeout=300, env=env)
-            if r["rc"] != 0 or not r["out"] or json.loads(r["out"]).get("ok") is False:
+            if r["rc"] != 0 or not r["out"] or not common.valid_payload(args[0], json.loads(r["out"])):
                 raise RuntimeError(f"{name}: invalid response rc={r['rc']}, threads={env['RAYON_NUM_THREADS']}")
             outs.append(r["out"])
         if len(set(outs)) == 1:
@@ -100,6 +112,8 @@ def p_determinism(f):
 # ----------------------------------------------------------------------------- pagination
 def p_paginate(f):
     full = cad("query", f, "--type", "ANY_TEXT", "--limit", "100000")
+    if full["truncated"] or full["total"] != len(full["entities"]):
+        raise ValueError("reference query is incomplete")
     paged, total = q_all(f, "ANY_TEXT", limit=13)
     key = lambda e: (
         e.get("handle_hex"),
@@ -112,7 +126,7 @@ def p_paginate(f):
     fk, pk = [key(e) for e in full["entities"]], [key(e) for e in paged]
     ins = cad("inspect", f)["inspect"]
     raw_types = collections.Counter(e["etype"] for e in full["entities"])
-    return {"f": f, "full_total": full.get("total"), "full_n": len(fk), "paged_n": len(pk),
+    return {"f": f, "full_total": full["total"], "paged_total": total, "full_n": len(fk), "paged_n": len(pk),
             "same_sequence": fk == pk, "same_multiset": collections.Counter(fk) == collections.Counter(pk),
             "dups_in_paged": sum(v - 1 for v in collections.Counter(pk).values() if v > 1),
             "inspect_texts_total": ins.get("texts_total"), "inspect_texts_len": len(ins.get("texts") or []),
@@ -132,7 +146,7 @@ def facts(path):
         "texts_all_types": dict(collections.Counter(t.get("etype") for t in txt)),
         "dims": sorted(round(d.get("length") or 0, 3) for d in dims),
         "bbox": ins.get("bbox"), "frames": (ins.get("frames") or {}).get("frame_count"),
-        "len": me.get("total_linear_length"), "area": me.get("total_net_area"),
+        "len": common.quantity(me, "total_linear_length"), "area": common.quantity(me, "total_net_area"),
         "tb": {k: tb.get(k) for k in ("drawing_title", "drawing_no", "scale", "date")},
         "design_notes": len(ins.get("design_notes") or []), "tables": len(ins.get("grid_tables") or []) + len(ins.get("native_tables") or []),
         "callouts": ins.get("callout_clusters_total"), "sub_views": len(ins.get("sub_views") or []),
@@ -298,7 +312,7 @@ def p_takeoff(f):
     dxf = str(common.dxf_for(f))
     tot, top, per = oracle_length(dxf)
     me = cad("measure", f, "--layout", "Model", "--no-rotate")
-    cl = me.get("total_linear_length") or 0
+    cl = common.quantity(me, "total_linear_length")
     by = {r["layer"]: r.get("total_length") or 0 for r in me.get("by_layer") or []}
     worst = sorted(((abs(by.get(k, 0) - v) / max(v, by.get(k, 0), 1e-9), k, round(v, 1), round(by.get(k, 0), 1)) for k, v in per.items()), reverse=True)[:3]
     return {"f": f, "oracle_total": round(tot, 2), "oracle_top": round(top, 2), "cad_total": cl,
@@ -308,6 +322,20 @@ def p_takeoff(f):
 PROBES = {"determinism": (p_determinism, dict(n=30, max_kb=1500)), "paginate": (p_paginate, dict(n=40)),
           "formats": (p_formats, dict()), "metamorphic": (p_metamorphic, dict(n=30, max_kb=800)),
           "takeoff": (p_takeoff, dict())}
+
+def passed(name, row):
+    if "error" in row:
+        return False
+    if name == "determinism":
+        return all(row.get(key) == "identical" for key in ("inspect", "query_text", "measure", "audit"))
+    if name == "paginate":
+        counts = [row.get(k) for k in ("full_total", "paged_total", "full_n", "paged_n", "inspect_texts_total")]
+        return (row.get("same_sequence") is True and row.get("same_multiset") is True
+                and all(type(n) is int and n >= 0 for n in counts) and len(set(counts)) == 1)
+    if name == "metamorphic":
+        return bool(row.get("checks")) and all("error" not in v for v in row["checks"].values())
+    return True
+
 
 if __name__ == "__main__":
     name = sys.argv[1]
@@ -325,4 +353,9 @@ if __name__ == "__main__":
             except Exception as e:
                 r = {"f": futs[fu], "error": repr(e)[:300]}
             fh.write(json.dumps(r, ensure_ascii=False) + "\n"); fh.flush()
-    print("done", name, len(files), file=sys.stderr)
+    report = OUT / f"{name}_{tag}.jsonl"
+    rows = [json.loads(line) for line in report.read_text(encoding="utf-8").splitlines()]
+    bad = sum(not passed(name, r) for r in rows)
+    print("done", name, len(files), "failed", bad, file=sys.stderr)
+    if not files or bad or collections.Counter(r.get("f") for r in rows) != collections.Counter(files):
+        sys.exit(1)

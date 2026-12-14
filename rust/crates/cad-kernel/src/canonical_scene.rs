@@ -8,6 +8,9 @@
 use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{RTree, AABB};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+
+pub type EntityIndex = Arc<RTree<GeomWithData<Rectangle<[f64; 2]>, usize>>>;
 
 /// Deduplicated visual style entry (ACI/TrueColor RGB, physical lineweight mm, linetype).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -25,6 +28,9 @@ pub struct CanonicalVisualStyle {
 pub struct CanonicalClipRegion {
     pub polygon: Vec<[f64; 2]>,
     pub inverted: bool,
+    /// Zero-based parent in clip_regions, as in the display scene.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_clip: Option<u32>,
 }
 
 /// Compact 8-byte visual & visibility flags attached to each [`CanonicalEntity`].
@@ -43,7 +49,10 @@ pub struct CanonicalEntity {
     pub length: f64,
     pub area: f64,
     pub text: Option<String>,
-    pub block_path: Vec<String>,
+    pub block_path: Arc<[String]>,
+    /// INSERT handles including MINSERT cells, distinct from block names.
+    #[serde(default, skip_serializing_if = "<[String]>::is_empty")]
+    pub insert_handle_path: Arc<[String]>,
     /// Compact 8-byte rendering/clipping index (`style_id` + `clip_id` + `flags`).
     pub style_id: u32,
     pub clip_id: u16,
@@ -86,7 +95,7 @@ pub struct CanonicalScene {
     pub visual_styles: Vec<CanonicalVisualStyle>,
     pub clip_regions: Vec<CanonicalClipRegion>,
     pub entities: Vec<CanonicalEntity>,
-    pub entity_rtree: RTree<GeomWithData<Rectangle<[f64; 2]>, usize>>,
+    pub entity_rtree: EntityIndex,
     pub extents_bbox: Option<[f64; 4]>,
     pub sheet_bbox: Option<[f64; 4]>,
     pub diagnostics: CanonicalDiagnostics,
@@ -103,11 +112,50 @@ impl CanonicalScene {
         entities: Vec<CanonicalEntity>,
         diagnostics: CanonicalDiagnostics,
     ) -> Self {
+        Self::from_indexed_entities(
+            path,
+            active_layout,
+            ucs_deg,
+            visual_styles,
+            clip_regions,
+            entities,
+            diagnostics,
+            None,
+        )
+    }
+
+    /// Reuse a snapshot index only for a one-to-one projection of its rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_indexed_entities(
+        path: String,
+        active_layout: String,
+        ucs_deg: f64,
+        visual_styles: Vec<CanonicalVisualStyle>,
+        clip_regions: Vec<CanonicalClipRegion>,
+        entities: Vec<CanonicalEntity>,
+        diagnostics: CanonicalDiagnostics,
+        index: Option<&EntityIndex>,
+    ) -> Self {
+        let shared = index.filter(|tree| {
+            if tree.size() != entities.len() {
+                return false;
+            }
+            let mut seen = vec![false; entities.len()];
+            tree.iter().all(|item| {
+                let Some(row) = entities.get(item.data) else {
+                    return false;
+                };
+                let [x, y, u, v] = row.bbox;
+                !std::mem::replace(&mut seen[item.data], true)
+                    && row.bbox.iter().all(|v| v.is_finite())
+                    && item.geom() == &Rectangle::from_corners([x, y], [u, v])
+            })
+        });
         let mut xmin = f64::INFINITY;
         let mut ymin = f64::INFINITY;
         let mut xmax = f64::NEG_INFINITY;
         let mut ymax = f64::NEG_INFINITY;
-        let mut items = Vec::with_capacity(entities.len());
+        let mut items = Vec::with_capacity(if shared.is_none() { entities.len() } else { 0 });
 
         for (idx, e) in entities.iter().enumerate() {
             if e.bbox.iter().all(|v| v.is_finite()) {
@@ -119,10 +167,12 @@ impl CanonicalScene {
                 ymin = ymin.min(y0);
                 xmax = xmax.max(x1);
                 ymax = ymax.max(y1);
-                items.push(GeomWithData::new(
-                    Rectangle::from_corners([x0, y0], [x1, y1]),
-                    idx,
-                ));
+                if shared.is_none() {
+                    items.push(GeomWithData::new(
+                        Rectangle::from_corners([x0, y0], [x1, y1]),
+                        idx,
+                    ));
+                }
             }
         }
 
@@ -139,7 +189,9 @@ impl CanonicalScene {
             visual_styles,
             clip_regions,
             entities,
-            entity_rtree: RTree::bulk_load(items),
+            entity_rtree: shared
+                .cloned()
+                .unwrap_or_else(|| Arc::new(RTree::bulk_load(items))),
             extents_bbox,
             sheet_bbox: extents_bbox,
             diagnostics,
@@ -177,7 +229,8 @@ mod tests {
                 length: 111.8,
                 area: 0.0,
                 text: None,
-                block_path: vec![],
+                block_path: Arc::default(),
+                insert_handle_path: Arc::default(),
                 style_id: 0,
                 clip_id: 0,
                 flags: 0,
@@ -190,7 +243,8 @@ mod tests {
                 length: 400.0,
                 area: 10000.0,
                 text: None,
-                block_path: vec!["ROOM_A".into()],
+                block_path: Arc::from(["ROOM_A".into()]),
+                insert_handle_path: Arc::default(),
                 style_id: 1,
                 clip_id: 0,
                 flags: FLAG_CLOSED,
@@ -209,5 +263,29 @@ mod tests {
         assert_eq!(scene.query_bbox([180.0, 180.0, 250.0, 250.0]), vec![1]);
         assert!(scene.entities[1].is_closed());
         assert!(!scene.entities[1].is_occluded());
+        let project = |rows| {
+            CanonicalScene::from_indexed_entities(
+                String::new(),
+                "Model".into(),
+                0.,
+                vec![],
+                vec![],
+                rows,
+                CanonicalDiagnostics::default(),
+                Some(&scene.entity_rtree),
+            )
+        };
+        let shared = project(scene.entities.clone());
+        assert!(Arc::ptr_eq(&scene.entity_rtree, &shared.entity_rtree));
+        let mut rows = scene.entities.clone();
+        rows.reverse();
+        let reversed = project(rows);
+        assert!(!Arc::ptr_eq(&scene.entity_rtree, &reversed.entity_rtree));
+        assert_eq!(reversed.query_bbox([180., 180., 250., 250.]), [0]);
+        let mut rows = scene.entities.clone();
+        rows[0].bbox[1] = f64::NAN;
+        let invalid = project(rows);
+        assert_eq!(invalid.entity_rtree.size(), 1);
+        assert_eq!(invalid.extents_bbox, Some(scene.entities[1].bbox));
     }
 }
