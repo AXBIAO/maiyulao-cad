@@ -18,7 +18,7 @@ use crate::health_annotate::{
 };
 use crate::pdf_export::export_pdf_impl_with_layers;
 use crate::render::{
-    compute_robust_bbox_for_doc, render_file_with_labels,
+    compute_robust_bbox_for_doc, render_file_with_labels, resolve_raster_out_path,
 };
 use crate::scene_ir::{
     block_instance_view, load_or_build_scene_with_rotate, query_layouts_paged,
@@ -1836,6 +1836,12 @@ fn tool_cad_render(args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
             .and_then(|e| e.to_str())
             .map(|e| e.to_ascii_lowercase());
         match ext.as_deref() {
+            Some("pdf") | Some("svg") | Some("glb") if opt_str(args, "format").is_some() => {
+                return Err(
+                    "InvalidFormat: 'format' (png/jpg/jpeg) only applies to raster render output; omit it for .pdf/.svg/.glb"
+                        .to_string(),
+                );
+            }
             Some("glb") => {
                 let chord_tol = args.get("chord_tol").and_then(|v| v.as_f64());
                 let close_gaps = args.get("close_gaps").and_then(|v| v.as_f64());
@@ -1852,7 +1858,26 @@ fn tool_cad_render(args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
             }
             Some("pdf") => (tool_cad_pdf(args)?, None),
             Some("svg") => (tool_cad_svg(args)?, None),
-            _ => tool_cad_crop(args)?,
+            _ => {
+                // Honor an explicit raster format: rewrite the output
+                // extension so it matches the encoded bytes instead of
+                // silently ignoring `format`.
+                match opt_str(args, "format") {
+                    Some(_) if opt_bool(args, "split_frames", false) => {
+                        return Err(
+                            "InvalidFormat: 'format' does not apply to split_frames output (per-frame JPEG/PDF); omit it"
+                                .to_string(),
+                        );
+                    }
+                    Some(format) => {
+                        let resolved = resolve_raster_out_path(out, Some(format))?;
+                        let mut adjusted = args.clone();
+                        adjusted["out"] = json!(resolved);
+                        tool_cad_crop(&adjusted)?
+                    }
+                    None => tool_cad_crop(args)?,
+                }
+            }
         }
     };
 

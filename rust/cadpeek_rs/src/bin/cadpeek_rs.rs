@@ -473,9 +473,11 @@ struct RenderArgs {
     /// Tile width/height in pixels (when --tiles is set)
     #[arg(long, default_value_t = 256)]
     tile_size: u32,
-    /// Tile output format: png | jpg | geojson (when --tiles is set)
-    #[arg(long, default_value = "png")]
-    format: String,
+    /// Raster output format: png | jpg | jpeg (extension of -o is adjusted to match);
+    /// tile output format: png | jpg | geojson (when --tiles is set, default png).
+    /// When omitted, the -o extension decides (.png -> PNG, .jpg/.jpeg -> JPEG).
+    #[arg(long)]
+    format: Option<String>,
     /// Optional EPSG code override (when --tiles is set)
     #[arg(long)]
     epsg: Option<u32>,
@@ -3797,7 +3799,7 @@ fn run() -> Result<(), String> {
                     min_zoom,
                     max_zoom,
                     tile_size,
-                    &format,
+                    format.as_deref().unwrap_or("png"),
                     epsg,
                     &gcp,
                     ctb.as_deref(),
@@ -3850,6 +3852,18 @@ fn run() -> Result<(), String> {
                     .extension()
                     .and_then(|e| e.to_str())
                     .map(|e| e.to_ascii_lowercase());
+                if format.is_some() && split_frames {
+                    return Err(
+                        "InvalidFormat: --format does not apply to --split-frames output (per-frame JPEG/PDF); omit it"
+                            .to_string(),
+                    );
+                }
+                if format.is_some() && matches!(ext.as_deref(), Some("pdf" | "svg" | "glb")) {
+                    return Err(
+                        "InvalidFormat: --format (png/jpg/jpeg) only applies to raster render output; omit it for .pdf/.svg/.glb"
+                            .to_string(),
+                    );
+                }
                 match ext.as_deref() {
                     Some("glb") => {
                         let res = _rust_core::rich_ir::explode_bridge::export_document_glb_file(
@@ -3903,7 +3917,7 @@ fn run() -> Result<(), String> {
                     )?,
                     _ => execute_crop_cmd(
                         &file,
-                        &out,
+                        &_rust_core::render::resolve_raster_out_path(&out, format.as_deref())?,
                         bbox.as_deref(),
                         norm.as_deref(),
                         &layout,
