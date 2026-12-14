@@ -1,6 +1,6 @@
 # `maiyulao-cad` 全渠道上架与分发状态清单
 
-> 快照核验时间：2026-12-11 15:24 (UTC+08:00)  
+> GitHub 发布配置核对日期为 2026-12-15。其他渠道保留 2026-12-11 的历史快照，未随本次 GitHub 发版重新验证。
 > 配合发版操作指南使用：[release_and_marketplace_sync.md](./release_and_marketplace_sync.md)
 
 ---
@@ -9,7 +9,7 @@
 
 | 渠道 | 实测状态 | 线上版本 | 本地配置 / 入口 | 同步与缺口说明 |
 |---|---|---|---|---|
-| **GitHub Releases** | ✅ 已上架 | `v11.0.0` | `.github/workflows/release.yml` | 打 tag 触发全平台单文件二进制（Win / macOS / Linux / Android）+ `.mcpb` + `SHA256SUMS` |
+| **GitHub Releases** | 以 [发布页](https://github.com/daugf2527/maiyulao-cad/releases) 为准 | 构建目标 `v11.2.0` | `.github/workflows/release.yml` | 标签触发各平台 CLI、Python wheel 和源码包构建。构建通过后上传产物及 `SHA256SUMS.txt` |
 | **PyPI** (`pip install maiyulao-cad`) | ✅ 已上架 | `11.0.0` | `pyproject.toml`, `.github/workflows/release.yml` | 已绑定 PyPI OIDC Trusted Publisher（`pypi` environment） |
 | **Homebrew** (自建 Formula) | ✅ 已配置 | — | `Formula/maiyulao-cad.rb` | 每次 GitHub Release 后需同步新 tag 与 `SHA256SUMS` |
 | **一键安装脚本** | ✅ 已配置 | — | `install.sh`, `install.ps1` | 发版后需同步脚本内 `FALLBACK_VERSION` 与内置 `SHA256` |
@@ -47,10 +47,8 @@
 
 ---
 
-## 四、版本对齐检查点（截至当前快照）
+## 四、v11.2.0 版本对齐
 
-- `rust/cadpeek_rs/Cargo.toml` / `pyproject.toml` / `package.json`：`11.1.0`
-- `server.json`：`11.0.1`（Official MCP Registry 实测已同步到 `11.0.1`）
-- `gemini-extension.json`：`11.0.0`
-- GitHub Releases / PyPI 线上最新版：`v11.0.0` / `11.0.0`
-- **待办**：若正式发布 `v11.1.0`，需先将 `server.json`、`gemini-extension.json`、各 `.claude-plugin` / `.codex-plugin` / `.cursor-plugin` / `SKILL.md` 统一对齐后再打 tag；若需解锁 npm / crates.io / DSH 原生插件目录，需在 GitHub Secrets 补齐 `NPM_TOKEN` 与 `CARGO_REGISTRY_TOKEN`。
+- Rust 工作区、两个 Python 项目清单、npm、插件及 Agent 说明使用 `11.2.0`。
+- GitHub Actions 负责生成发布包。上一个已核实的发行包是 `v11.1.0`。安装脚本、Homebrew 与 npm 的内置校验值保留已发布版本，等新版产物生成后成套更新。
+- MCPB 需要单独打包。核对其下载地址与 SHA-256 后再发布 MCP Registry。PyPI、npm 和 crates.io 分别核对各自的发布任务。

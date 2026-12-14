@@ -1890,13 +1890,13 @@ fn build_doctor_json() -> Value {
             "parser": "acadrust 0.6.9",
             "rasterizer": "tiny-skia 0.12 + ttf-parser 0.25",
             "vector_pdf": "krilla 0.8 (CJK subsetting + ToUnicode)",
-            "topology": "i_overlay 9.3 + planar half-edge",
+            "topology": "i_overlay 4.5.2 + geo-polygonize-core + planar half-edge",
             "spatial_index": "rstar 0.14",
             "ctb_parser": "native flate2",
-            "cad_plugin_api": "11.1.0 (epistemic elicitation + .maiyulao-context.toml + CommandSpec)",
-            "cad_enablers": "11.1.0 (dynamic blocks + annotative + DIESEL fields + smart count + DB audit + vertical classes)",
-            "cad_standards": "11.1.0 (.dws/.dwt/.toml CHECKSTANDARDS + .dst sheet sets + .las layer states)",
-            "cad_sidecar": "11.1.0 (ProjectGraph + exploded stroke-OCR + accoreconsole bridge + AutoLISP probe)"
+            "cad_plugin_api": format!("{} (epistemic elicitation + .maiyulao-context.toml + CommandSpec)", env!("CARGO_PKG_VERSION")),
+            "cad_enablers": format!("{} (dynamic blocks + annotative + DIESEL fields + smart count + DB audit + vertical classes)", env!("CARGO_PKG_VERSION")),
+            "cad_standards": format!("{} (.dws/.dwt/.toml CHECKSTANDARDS + .dst sheet sets + .las layer states)", env!("CARGO_PKG_VERSION")),
+            "cad_sidecar": format!("{} (ProjectGraph + exploded stroke-OCR + accoreconsole bridge + AutoLISP probe)", env!("CARGO_PKG_VERSION"))
         },
         "cjk_font_detected": font_ok
     })

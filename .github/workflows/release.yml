@@ -325,6 +325,14 @@ jobs:
     needs: [build-linux, build-windows, build-windows-win7, build-macos-cli, build-macos-wheels, build-android, build-wheels, build-sdist]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - name: Extract this version's changelog
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          awk -v version="[${TAG#v}]" '/^## \[/ { selected = ($2 == version); next } selected' CHANGELOG.md > release-notes.md
       - uses: actions/download-artifact@v4
         with:
           path: release-artifacts
@@ -338,6 +346,7 @@ jobs:
           tag_name: ${{ inputs.tag || github.ref_name }}
           files: release-artifacts/*
           overwrite_files: true
+          body_path: release-notes.md
           generate_release_notes: true
 
   publish-pypi:

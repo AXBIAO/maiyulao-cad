@@ -2,6 +2,25 @@
 
 All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are documented here.
 
+## [11.2.0] - 2026-12-15
+
+### Measurement and geometry
+
+- Follow a `source_ref` from `query` to `measure --source` or `render --source` in the same layout. Inspect the contributing entity or highlight its projected path in a PNG.
+- Fixed missed intersections across spline spans, incorrect hole deductions when circles or ellipses cross straight boundaries, and area discrepancies in narrow loops and clipped viewports.
+- Reused curve and polygon libraries across extraction, containment and measurement. Large or ambiguous regions retain the previous face traversal when the library cannot verify edge provenance or stay within budget.
+- The `net_area_error` record separates output rounding from geometric uncertainty. Check units, source geometry and degradation warnings before relying on quantities.
+
+### Rendering and compatibility
+
+- CLI `render --format` and MCP `cad_render.format` now honor PNG and JPEG selection. `-o view.jpg --format png` writes `view.png`. Read `out_path` for the actual file. Unsupported raster suffixes such as `.webp` now fail unless an explicit supported format replaces them. Omit the raster format for PDF, SVG, GLB and split frames. Thanks to @kanalia7355 (#18).
+- Added 81 integration tests for cross-command agreement, deterministic output, pagination, CLI/MCP parity and geometry. Thanks to @tqsJohn (#1).
+- GitHub builds exercise standalone binaries on DWG and DXF inputs across Linux, Windows and macOS.
+
+### Known limits
+
+The pre-release comparison found 18 drawings outside tolerance among 364 DXFs with stable independent area references. Complex curve contacts and large partitions still need review. Agreement between commands alone cannot establish accuracy. Use an independent check for critical quantities.
+
 ## [11.1.0] - 2026-12-11
 
 ### Unified Workspace Wiring: Epistemic Elicitation, Native AutoCAD Enablers, Standards & Sidecar Intelligence

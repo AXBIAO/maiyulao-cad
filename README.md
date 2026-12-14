@@ -2,9 +2,9 @@
 
 # 🐟 Maiyulao CAD (卖鱼佬看图王)
 
-### Give Your AI Agent Real CAD "Eyes + Precision Caliper + Zero-Hallucination Calculator"
-**No AutoCAD · No ODA · One ~21 MB Pure-Rust Binary · 100% Local & Air-Gapped · Native Built-in MCP Server**
-**免装 AutoCAD / 免 ODA · 仅一个 ~21 MB 纯 Rust 单文件 · 精准算量 BOM / 抓假尺寸审图 / 矢量 PDF / 红线对比**
+### Give Your AI Agent Real CAD "Eyes + Precision Caliper + Quantity Calculator"
+**No AutoCAD · No ODA · Standalone Rust Binary · 100% Local & Air-Gapped · Native Built-in MCP Server**
+**免装 AutoCAD / 免 ODA · 一个纯 Rust 单文件 · 精准算量 BOM / 抓假尺寸审图 / 矢量 PDF / 红线对比**
 
 [![Release](https://img.shields.io/github/v/release/daugf2527/maiyulao-cad?include_prereleases&color=2ea44f)](https://github.com/daugf2527/maiyulao-cad/releases)
 [![Downloads](https://img.shields.io/github/downloads/daugf2527/maiyulao-cad/total?color=2ea44f)](https://github.com/daugf2527/maiyulao-cad/releases)
@@ -12,13 +12,21 @@
 [![Forks](https://img.shields.io/github/forks/daugf2527/maiyulao-cad?style=flat&color=0969da)](https://github.com/daugf2527/maiyulao-cad/network/members)
 [![CI](https://img.shields.io/github/actions/workflow/status/daugf2527/maiyulao-cad/ci.yml?label=CI)](https://github.com/daugf2527/maiyulao-cad/actions)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
-[![Rust](https://img.shields.io/badge/Pure%20Rust-~21%20MB%20Zero--Dep-orange)](./rust/cadpeek_rs)
+[![Rust](https://img.shields.io/badge/Pure%20Rust-Zero--Dep-orange)](./rust/cadpeek_rs)
 [![MCP Ready](https://img.shields.io/badge/Native%20MCP-Claude%20%7C%20Cursor%20%7C%20Codex%20%7C%20Windsurf-6f42c1)](#-1-click-ai-agent--mcp-setup)
 [![Platforms](https://img.shields.io/badge/OS-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Android-0969da)](#-30-second-installation)
 
 **English** | [简体中文 (完整中文推广版)](./README_ZH.md)
 
 </div>
+
+## What's new in v11.2.0
+
+- **Trace a measurement.** Pass a `source_ref` from `query` to `measure --source` to check a length, or to `render --source` to highlight the entity in a PNG. Use the same drawing and layout. Paper paths report projected lengths.
+- **Check curved boundaries.** This version fixes missed spline intersections across spans, narrow loop deduplication and incorrect hole deductions when circles or ellipses cross straight edges. Large or ambiguous regions retain the existing face traversal when resource or provenance checks fail.
+- **Select the raster format.** `maiyulao-cad render drawing.dwg -o view.jpg --format png --json` writes `view.png`. Read `out_path` for the actual filename. Raster output supports PNG and JPEG. Unsupported suffixes such as `.webp` now raise an error unless you specify a supported format. Omit the raster format for PDF, SVG, GLB and split frames.
+
+[Full changelog](./CHANGELOG.md#1120---2026-12-15) · [Downloads and checksums](https://github.com/daugf2527/maiyulao-cad/releases)
 
 ---
 
@@ -50,7 +58,7 @@ Every team trying to automate **Quantity Takeoff / BOM (算量)**, **Drawing QA 
 - **Feeding screenshots to Vision LLMs (`GPT-4o` / `Claude` / `Qwen-VL`) hallucinates wildly** — independent benchmarks show **< 25% accuracy** on dense floor plans: 100,000+ vectors blur into unreadable pixels, nested `INSERT` block attributes vanish, room areas are guessed, and **manually faked dimensions (`DIMOVERRIDE` — drawn at `1200mm` but typed as `"1500"`) are 100% invisible in an image**.
 
 **Maiyulao CAD (`maiyulao-cad`) fixes the root cause:**
-One **~21 MB zero-dependency Pure-Rust binary** reads binary `.dwg` (`R12–R2018+`) and `.dxf` directly — **deterministic geometry computes the exact numbers, and your AI Agent does the engineering reasoning on 100% verified data.**
+A **standalone Rust binary** reads DWG and DXF files directly. You can inspect the geometry, review measurement evidence and use your AI agent to interpret the results.
 
 ---
 
@@ -59,8 +67,8 @@ One **~21 MB zero-dependency Pure-Rust binary** reads binary `.dwg` (`R12–R201
 | Dimension | Commercial CAD / SDK<br/>(`AutoCAD / RealDWG`) | Legacy Open-Source Glue<br/>(`ODA + Qt + Python`) | Screenshot-to-VLM<br/>(`GPT-4o / Claude / VL`) | 🐟 **Maiyulao CAD**<br/>(`Pure-Rust Single Binary`) |
 | :--- | :---: | :---: | :---: | :---: |
 | **License & Cost** | 💰 $7,000+ / yr | Free (proprietary ODA bin) | High vision-token cost | ✅ **100% Free MIT Open-Source** |
-| **Footprint & Runtime** | 4–8 GB desktop suite | ~487 MB (Qt + Xvfb + Python) | Cannot open `.dwg` | ✅ **~21 MB single file (`libc/libm` only)** |
-| **Takeoff & Area Accuracy** | Exact (manual or custom C++) | Arcs/splines often flattened | ❌ **Guesses areas & misses blocks** | ✅ **Analytic curve math, never hallucinates** |
+| **Footprint & Runtime** | 4–8 GB desktop suite | ~487 MB (Qt + Xvfb + Python) | Cannot open `.dwg` | ✅ **single file (`libc/libm` only)** |
+| **Takeoff & Area Accuracy** | Exact (manual or custom C++) | Arcs/splines often flattened | ❌ **Guesses areas & misses blocks** | ✅ **Curve measurements with source and precision details** |
 | **Catch Faked Dimensions** | Manual property inspection | No built-in check | ❌ **Completely blind** | ✅ **Instant `audit` catches tampered dims** |
 | **Dirty & Multilingual DWGs** | Native (needs vertical plugins) | Frequent SHX / GBK mojibake | ❌ Tiny text blurs into noise | ✅ **Auto `.shx` rebar, `TArch`, 5-lang title blocks** |
 | **20 MB+ Topographic Plans** | Slow startup | Hangs > 4 minutes | Unreadable after downscaling | ✅ **~3.4 s full parse (median 31 ms/file)** |
@@ -72,10 +80,10 @@ One **~21 MB zero-dependency Pure-Rust binary** reads binary `.dwg` (`R12–R201
 
 ## 🌟 8 Killer Capabilities & Highlights
 
-### 1️⃣ Zero-Hallucination BOM Takeoff & True Closed-Room Net Area
+### 1️⃣ BOM Takeoff and Closed-Loop Net Area
 - **Deep Nested Block & Pipe Length Takeoff**: Recursively expands nested `INSERT`s, `MINSERT` arrays, and XREFs to count equipment/doors/valves and measure layer lengths — exporting **Excel-ready UTF-8-SIG CSVs** in milliseconds.
 - **"Count by Example" for Exploded Symbols (`--like-bbox`)**: Even when anti-copy scripts explode blocks into raw `LINE`/`ARC` strokes, point at one sample box and `query --like-bbox` counts every matching symbol across the sheet (**rotation-, mirror-, and scale-invariant**)!
-- **Exact Curved Net Area + Micro-Gap Healing**: Evaluates polyline `bulge` arcs (Green's theorem + affine Jacobian), ellipses, and cubic fit-point splines analytically; subtracts interior column/courtyard holes and non-plot `Defpoints` layers; and snaps tiny unclosed drafting corner gaps via `--gap-tol`.
+- **Curved areas and gap repair**. Measure arcs, ellipses and splines, inspect hole deductions and select a gap tolerance in drawing units with `measure --loops --gap-tol`.
 - **Never Invents Fake Square Meters**: Separates **dimension-verified physical `total_net_area_m2`** from **header-declared `header_insunits_area_m2`**, and automatically splits multi-scale ModelSpace drawings (`1:1` plan + `10×` detail) into independent `scale_zones`.
 
 ![BOM Takeoff, XREF Expansion & HD Region Cropping Showcase](./docs/screenshots/takeoff_area_showcase.jpg)
@@ -169,7 +177,7 @@ irm https://raw.githubusercontent.com/daugf2527/maiyulao-cad/main/install.ps1 | 
 ```bash
 # Node.js (run instantly or install globally)
 npx github:daugf2527/maiyulao-cad doctor
-npm install -g maiyulao-cad
+npm install -g github:daugf2527/maiyulao-cad
 
 # Python (includes ultra-thin <=200 LoC PyO3 Python SDK)
 pip install "git+https://github.com/daugf2527/maiyulao-cad.git"
@@ -223,7 +231,7 @@ maiyulao-cad query drawing.dwg --text "C30|DN100|Φ\(Ⅲ\)" --regex --json
 maiyulao-cad query drawing.dwg --instances --block "DOOR*" --json
 maiyulao-cad query drawing.dwg --like-bbox 100,200,150,250 --json
 
-# 3. MEASURE — BOM CSV export & closed-room net area with 1.0mm micro-gap closure
+# 3. MEASURE — BOM CSV export & closed-room net area with 1.0 drawing unit gap closure
 maiyulao-cad measure drawing.dwg --csv-dir ./bom_csv --json
 maiyulao-cad measure drawing.dwg --loops --min-area 1.0 --gap-tol 1.0 --json
 
@@ -276,22 +284,19 @@ const takeoff = JSON.parse(cad.run(["measure", "drawing.dwg", "--json"]));
 
 ---
 
-## 📊 Battle-Tested Benchmarks
+## Measurement checks and limits
 
-Verified continuously across **1,050+ cross-industry open DWG/DXF drawings** (19 disciplines: AEC, Civil/Road/Bridge, Mechanical/BOM, Electronics, CGCS2000 GIS Survey, plus permissive public suites from `ACadSharp`, Autodesk official samples, `mlightcad`, and `GDAL`) and **900+ heavy engineering drawings** (up to 41 MB / 486,000+ entities):
+Before release, we compared two consecutive geometry revisions on 15 public DWGs. The 45 output pairs from `measure`, `measure --loops` and `audit` were byte-identical. These commands share geometry code, so this comparison checks for regressions.
 
-- ⚡ **Blazing Speed**: **~31 ms median** per drawing across 901 real engineering DWGs (**8×–25× faster** than ODA+Python stacks).
-- 🏔️ **Zero Big-File Freezes**: Parses and renders a **23.6 MB / 486,000-entity topographic site plan in ~3.4 s** (where legacy stacks hang > 4 min).
-- 🛡️ **100% OOD Survival**: **105 / 105 zero-crash loads** on unseen cross-industry drawings containing proprietary ObjectARX custom classes and mixed legacy codepages.
-- 🧪 **410+ Deterministic Truth Gates**: Backed by **166 Rust unit tests + 247 Python analytic geometry & protocol truth gates**.
+Of 523 historical DXFs, 364 had stable independent area references. In that subset, 300 nonzero comparisons were within tolerance, 46 pairs were both zero, and **18 exceeded tolerance**. The other 159 lacked stable references. For critical quantities, check units, source boundaries and degradation warnings. Output rounding in `net_area_error` covers only the last rounding step. Overall geometric error still needs independent review.
+
+[Evidence and open issues](./docs/scene_ir_worklist.md) · [Review method](./docs/layer_review.md)
 
 ---
 
-## 🗺️ What's Coming Next (Roadmap)
+## Next steps
 
-- **4-Ring Pluggable Micro-Kernel + Zero-Code AutoCAD `.dws / .dst` Ingestion**: Directly consume enterprise AutoCAD **`.dws / .dwt` CAD standards**, encrypted **`.dst` Sheet Set Manager** multi-drawing project graphs, full dynamic-block parameter tables, and annotative multi-scale contexts (`ACDB_ANNOTATIONSCALES`).
-- **AEC Virtual Doorway Room Closure & MCAD Auto-Ballooning**: Automatically bridge doorway openings across double-line walls for true architectural room floor areas, plus built-in `ISO 286` / `GB/T 1804` / `ISO 2768` tolerance lookup tables for `AS9102 / PPAP` ballooned inspection reports.
-- **Bidirectional AI Clarification (`.maiyulao-context.toml`)**: Structured non-blocking MCP/CLI prompts that resolve ambiguous unitless or Layer-`0` dirty drawings once and remember them across the entire project folder.
+We are checking multiple intersections and near-tangent curves, extending library polygonization while retaining source edges, and measuring total area error for mixed curved boundaries.
 
 ---
 

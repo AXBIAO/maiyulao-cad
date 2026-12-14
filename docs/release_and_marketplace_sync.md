@@ -6,7 +6,7 @@
 
 ## 一、发版前必改版本号清单（本地仓库）
 
-每次准备发布新版本 `vX.Y.Z` 时，先同步以下文件中的 `version` 字段：
+先运行 `python3 scripts/ci/sync_versions.py --bump X.Y.Z` 更新源码和插件清单，再同步工作区锁文件、`rust/cadpeek_rs/pyproject.toml`、技能说明与 Docker 示例。检查中英文 README、`CHANGELOG.md` 和分发状态。发布工作流按 `## [X.Y.Z]` 提取该版本的更新记录。
 
 1. **核心工程与包清单**
    - `rust/cadpeek_rs/Cargo.toml`
@@ -24,6 +24,8 @@
    - `install.sh`（`FALLBACK_VERSION` + `lookup_builtin_sha256`）
    - `install.ps1`（`$FallbackVersion` + `$BuiltinSha256`）
    - `npm/scripts/postinstall.js`（`BUILTIN_SHA256`）
+
+发布资产齐全后，核对 `SHA256SUMS.txt`，补齐单独上传的 MCPB 校验值，再运行 `python3 scripts/ci/sync_versions.py --sync-release-sha256 SHA256SUMS.txt --version X.Y.Z`。用 `--check --require-tag-match` 核对安装器与源码版本。
 
 ---
 
@@ -43,7 +45,7 @@
 
 1. **PyPI（`pip install maiyulao-cad`）**
    - **机制**：已绑定 PyPI OIDC Trusted Publisher（`release.yml` / environment `pypi`）。
-   - **同步方式**：打 tag `git tag vX.Y.Z && git push origin vX.Y.Z` 自动触发 `release.yml`，或在 GitHub 执行 `gh workflow run release.yml -f tag=vX.Y.Z`。
+   - 推送 `vX.Y.Z` 标签会触发 GitHub 构建和发布。PyPI、npm 和 crates.io 分别读取 `ENABLE_PYPI_PUBLISH`、`ENABLE_NPM_PUBLISH` 和 `ENABLE_CRATES_PUBLISH`。当前手动派发会同时尝试三个渠道，单独发布 GitHub 版本时使用标签触发。
 2. **Official MCP Registry（`registry.modelcontextprotocol.io`）**
    - **机制**：版本不可变（immutable），每次发版需更新 `server.json` 中的 `version`、`.mcpb` 下载 URL 与 `fileSha256`。
    - **同步方式**：

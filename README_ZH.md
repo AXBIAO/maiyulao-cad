@@ -3,7 +3,7 @@
 # 🐟 卖鱼佬看图王 (Maiyulao CAD)
 
 ### 给 AI 装上真正能看懂 `.dwg` 图纸的「火眼金睛 + 游标卡尺 + 算量计算器」
-**免装 AutoCAD · 免配 ODA · 仅一个 ~21 MB 纯 Rust 单文件 · 100% 本地离线保密 · 原生内置 MCP**
+**免装 AutoCAD · 免配 ODA · 一个纯 Rust 单文件 · 支持本地离线处理 · 原生内置 MCP**
 
 [![Release](https://img.shields.io/github/v/release/daugf2527/maiyulao-cad?include_prereleases&color=2ea44f)](https://github.com/daugf2527/maiyulao-cad/releases)
 [![Downloads](https://img.shields.io/github/downloads/daugf2527/maiyulao-cad/total?color=2ea44f)](https://github.com/daugf2527/maiyulao-cad/releases)
@@ -11,13 +11,21 @@
 [![Forks](https://img.shields.io/github/forks/daugf2527/maiyulao-cad?style=flat&color=0969da)](https://github.com/daugf2527/maiyulao-cad/network/members)
 [![CI](https://img.shields.io/github/actions/workflow/status/daugf2527/maiyulao-cad/ci.yml?label=CI)](https://github.com/daugf2527/maiyulao-cad/actions)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
-[![Rust](https://img.shields.io/badge/纯%20Rust%20单文件-~21%20MB%20零依赖-orange)](./rust/cadpeek_rs)
+[![Rust](https://img.shields.io/badge/纯%20Rust%20单文件-零依赖-orange)](./rust/cadpeek_rs)
 [![MCP Ready](https://img.shields.io/badge/原生%20MCP-Claude%20%7C%20Cursor%20%7C%20Codex%20%7C%20Windsurf-6f42c1)](#-ai-agent-与-mcp-一键接入)
 [![Platforms](https://img.shields.io/badge/跨平台-Win%20%7C%20Mac%20%7C%20Linux%20%7C%20Android-0969da)](#-30-秒极速安装)
 
 [English](./README.md) | **简体中文**
 
 </div>
+
+## v11.2.0 更新
+
+- **追溯量算来源**。在同一图纸和布局中，把 `query` 返回的 `source_ref` 传给 `measure --source` 复核长度，或传给 `render --source` 在 PNG 上定位图元。纸面投影长度与模型空间长度分别报告。
+- **修正曲线面积**。修复样条跨段漏交、窄环去重及圆或椭圆越过直边时误扣孔洞的问题。大分区超出预算或无法核实边来源时，保留原有构面路径。
+- **明确图片格式**。`maiyulao-cad render drawing.dwg -o view.jpg --format png --json` 会生成 `view.png`，以返回的 `out_path` 为准。普通位图支持 PNG 和 JPEG。未指定格式时，不支持的后缀（如 `.webp`）会报错。导出 PDF、SVG、GLB 和拆图时请省略位图格式。
+
+[完整更新记录](./CHANGELOG.md#1120---2026-12-15) · [发布包与校验值](https://github.com/daugf2527/maiyulao-cad/releases)
 
 ---
 
@@ -43,7 +51,7 @@
 - **直接截图喂给大模型“肉眼看图”必翻车**：十几万图元缩成一张图，小字全糊了（实测纯视觉模型在密集施工图上**准确率不到 25%**）——房间面积靠瞎猜、嵌套图块全漏数，**更要命的是图纸被人“手改了假尺寸”，光看截图一辈子也查不出来！**
 
 **卖鱼佬看图王（`maiyulao-cad`）把这件事彻底重做了一遍：**
-不用装 AutoCAD、不用 ODA、不用配 Python 环境，**仅仅一个 ~21 MB 的纯 Rust 单文件**，直接把 `.dwg`（R12 到 R2018+ 全系版本）和 `.dxf` 里的每一根线、每一个图块属性、每一张表格、每一处尺寸精确拆成结构化数据——**让确定性的几何数学去算数、量尺、抓假尺寸；让 AI 大模型在 100% 准确的数据上帮你审图、提量、出清单！**
+一个纯 Rust 单文件直接读取 DWG 和 DXF，提取图块、表格、文字与尺寸。你可以核对几何来源、单位和近似提示，再交给 AI 整理工程清单。
 
 ---
 
@@ -52,8 +60,8 @@
 | 核心维度 | 商业 CAD / SDK<br/>(`AutoCAD / RealDWG`) | 传统开源拼装栈<br/>(`ODA + Qt + Python`) | 截图直喂多模态大模型<br/>(`GPT-4o / Claude / VL`) | 🐟 **卖鱼佬看图王**<br/>(`maiyulao-cad` 纯 Rust) |
 | :--- | :---: | :---: | :---: | :---: |
 | **授权费用** | 💰 $7,000+ / 年 | 免费（但 ODA 闭源受限） | 按高分辨率图片烧 Token | ✅ **100% MIT 免费开源（可商用）** |
-| **体积与依赖** | 4 ~ 8 GB 桌面巨无霸 | ~487 MB（强绑 Qt / Xvfb / Python） | 无法直接打开 `.dwg` | ✅ **~21 MB 单个文件，拷过去就能跑** |
-| **算量与面积精度** | 精确（需人工点选或二次开发） | 弧线/样条易失真，大图易崩 | ❌ **靠猜、漏数嵌套块、严重幻觉** | ✅ **解析几何级精确，算不准绝不瞎编** |
+| **体积与依赖** | 4 ~ 8 GB 桌面巨无霸 | ~487 MB（强绑 Qt / Xvfb / Python） | 无法直接打开 `.dwg` | ✅ **单个文件，拷过去就能跑** |
+| **算量与面积精度** | 精确（需人工点选或二次开发） | 弧线/样条易失真，大图易崩 | ❌ **靠猜、漏数嵌套块、严重幻觉** | ✅ **可追溯曲线来源、近似与降级原因** |
 | **抓「手改假尺寸」** | 需人工逐个点开属性查 | 无现成工具 | ❌ **完全看不出来** | ✅ **一秒揪出全部“图实不符”篡改标注** |
 | **中文与复杂工程脏图** | 原生（缺天正插件仍丢墙门） | `.shx` 钢筋与老编码频繁乱码 | ❌ 密集管线与小字糊成一团 | ✅ **自带 `.shx` 笔画识钢筋、天正回退、五国标题栏** |
 | **20 MB+ 复杂地形总图** | 启动与打开笨重 | 动辄卡死超时（> 4 分钟） | 分辨率压缩后彻底不可读 | ✅ **~3.4 秒全图提取（中位 31 毫秒/张）** |
@@ -65,13 +73,13 @@
 
 ## 🌟 八大杀手级核心能力与亮点
 
-### 1️⃣ 零幻觉 BOM 算量与房间净面积（连炸碎的图标都能数！）
+### 1️⃣ BOM 算量与闭环净面积
 - **穿透式图块与管线统计**：自动展开任意层级的嵌套块（`INSERT`）、阵列块（`MINSERT`）与外部参照，按图层/图块统计设备数量与管线总长，一键导出 **Excel 双击直开的 UTF-8-SIG CSV 工程量清单**。
 - **黑科技「以例找同」（`--like-bbox`）**：图纸被别人防拷“炸成了几百根散线”、根本没有图块怎么办？框选一个样例（比如一个消火栓或阀门），引擎基于几何拓扑特征**跨旋转、跨镜像、跨缩放**在全图自动把所有同类构件一个不落数出来！
-- **真曲线闭合净面积 + 防幻觉双保险**：圆弧凸度（格林公式解析积分）、椭圆弧、三次拟合样条全部按真实曲率计算（绝非粗糙折线近似），自动扣减房间内的柱洞/天井孔与不可打印辅助层（`Defpoints`），支持 `--gap-tol` 自动闭合画图未吸上的毫米级墙角微缝。
+- **曲线净面积与微缝修补**。量算圆弧、椭圆和样条，核对孔洞扣减与近似提示。`measure --loops --gap-tol` 按图纸单位设置间隙容差，使用前先确认比例和单位。
 - **绝不胡编平方米**：严格区分**「经标注核验的物理面积（`total_net_area_m2`）」**与**「仅文件头声明的参考面积（`header_insunits_area_m2`）」**；同一张图里既有 `1:1` 平面又有 `10×` 放大节点详图时，自动拆分 `scale_zones` 独立计量，彻底杜绝算量翻车。
 
-![零幻觉 BOM 算量、外部参照展开与局部高清裁图实测](./docs/screenshots/takeoff_area_showcase_zh.jpg)
+![BOM 算量、外部参照展开与局部高清裁图实测](./docs/screenshots/takeoff_area_showcase_zh.jpg)
 
 ### 2️⃣ 火眼金睛工程审图：一秒抓出「手改假尺寸」+ 建筑/机械专业审计包
 - **专治“改数字不改图”**：设计师画了 `1200mm` 的疏散门，嫌改图麻烦直接把标注文字改成 `1500`？`audit` 自动比对每一个尺寸标注的**测量锚点真实几何距离 vs 显示文本数值**，所有篡改与比例异常无处遁形。
@@ -139,7 +147,7 @@ flowchart LR
 | :--- | :--- | :--- |
 | **`inspect`** | **先看目录再动刀** | 秒出布局、图层、五语种标题栏、设计说明、原生表/线框表/三线表、子图框坐标；传文件夹则并行建全文索引 |
 | **`query`** | **精准定位与搜寻** | 正则搜字、按图层/块名/坐标框过滤、`ANY_TEXT` 无损翻页、`--like-bbox` 炸碎散线符号以例找同 |
-| **`measure`** | **算量与面积引擎** | 图块 BOM 清单、图层线长、闭合环真实净面积、双层置信 `m²`、多比例尺 `scale_zones`、`--gap-tol` 吸微缝、导 CSV |
+| **`measure`** | **算量与面积引擎** | 图块 BOM 清单、图层线长、闭合环净面积、双层置信 `m²`、多比例尺 `scale_zones`、`--gap-tol` 吸微缝、导 CSV |
 | **`render`** | **全能高清输出器** | 按后缀自动出高清裁图 JPG/PNG、中文可搜索矢量 PDF、分层 SVG、`--split-frames` 拆图、`--tiles` 卫星地图瓦片 |
 | **`audit`** | **客观审图质检员** | 抓手改假尺寸（文本 vs 几何）、引线指向绑定、`--domain aec`（建筑轴网/表图核对/天正）、`--domain mcad`（机械公差） |
 | **`diff`** | **版本对比找茬王** | 平移不变容差 + `--auto-align` 自动配准比对增删改，直出 CAD 修订云线红线 PDF / JPG |
@@ -173,7 +181,7 @@ irm https://raw.githubusercontent.com/daugf2527/maiyulao-cad/main/install.ps1 | 
 ```bash
 # Node.js 免安装直接跑 / 全局安装
 npx github:daugf2527/maiyulao-cad doctor
-npm install -g maiyulao-cad
+npm install -g github:daugf2527/maiyulao-cad
 
 # Python (自带超薄 PyO3 Python SDK，零笨重传统依赖)
 pip install "git+https://github.com/daugf2527/maiyulao-cad.git"
@@ -233,7 +241,7 @@ maiyulao-cad query drawing.dwg --text "C30|DN100|Φ\(Ⅲ\)" --regex --json
 maiyulao-cad query drawing.dwg --instances --block "DOOR*" --json
 maiyulao-cad query drawing.dwg --like-bbox 100,200,150,250 --json
 
-# 3. 工程算量导出 CSV / 提取闭合房间净面积（自动吸 1mm 内墙角微缝）
+# 3. 工程算量导出 CSV / 提取闭合房间净面积（按 1 个图纸单位修补间隙）
 maiyulao-cad measure drawing.dwg --csv-dir ./bom_csv --json
 maiyulao-cad measure drawing.dwg --loops --min-area 1.0 --gap-tol 1.0 --json
 
@@ -286,22 +294,19 @@ const takeoff = JSON.parse(cad.run(["measure", "drawing.dwg", "--json"]));
 
 ---
 
-## 📊 真实海量图纸硬核压测战绩
+## 量算验证与限制
 
-已在 **1,050+ 张跨行业公开 DWG/DXF 真图**（覆盖建筑、结构、机电、市政路桥、机械零件 BOM、电子电路、CGCS2000 大地测绘等 19 类数据源）与 **900+ 张大型一线施工图**（单图最大 41 MB / 48.6 万图元）上完成严苛验证：
+发版前在 15 份公开 DWG 上对比了量算、闭环和审计三个入口。相邻两个专项版本的 45 对输出逐字节一致。这项检查用于发现回归，三个入口会共享几何计算。
 
-- ⚡ **极速响应**：常规图纸中位解析耗时仅 **~31 毫秒 / 张**；901 张真实工程 DWG 批量全通。
-- 🏔️ **大图不崩**：传统工具直接卡死（>4 分钟）的 **23.6 MB / 48.6 万图元超大地形总图**，仅需 **~3.4 秒** 完整输出等高线、标签框与统计表。
-- 🛡️ **跨行业零崩溃**：在 105 张从未见过的跨行业复杂图纸（含第三方自定义实体与混编老代码页）盲测中达到 **105 / 105（100%）零崩溃存活**。
-- 🧪 **410+ 项自动化真值门禁**：**166 项 Rust 单元测试 + 247 项 Python 解析几何与底层协议真值门禁**持续护航。
+历史样本中有 523 份 DXF，其中 364 份有稳定的独立面积参照。300 份非零结果在容差内，46 份双方均为零，**18 份超出容差**。其余 159 份缺少稳定参照。关键工程量请核实单位、原图边界和降级提示。`net_area_error` 中的输出舍入差只反映最后一步舍入，整体几何误差仍需独立复核。
+
+[验证记录与待核实范围](./docs/scene_ir_worklist.md) · [分层复核方法](./docs/layer_review.md)
 
 ---
 
-## 🗺️ 下一步重磅进化（Roadmap）
+## 后续工作
 
-- **四层同心圆插件化微内核 + 零代码直吞 AutoCAD 企业规范**：无需手写规则，直接读取各设计院现成的 AutoCAD **`.dws / .dwt` 审图标准样板**、**`.dst` 加密图纸集**（百张套图跨图联动核对）、动态块完整参数规格与注释性多比例尺上下文。
-- **建筑「双线墙跨门洞虚拟封口」与机械「自动打气泡图」**：敞开门洞也能自动封口算准房间使用净面积；机加工图纸内置 `ISO 286 / GB/T 1804` 国标公差表自动查算上下限，一键生成 `AS9102 / PPAP` 首件检验气泡表。
-- **AI 双向反问消歧（终结“盲人摸象”）**：遇到无单位头、`0` 图层一笔画到底等非标脏图，自动生成带几何证据的选择题交由 AI 自答或工程师点选一次，工程目录级记忆“一问百图通”。
+优先验证复杂曲线的多交点和贴边关系，扩大可保留边来源的开源构面范围，并复核混合曲边的整体面积误差。
 
 ---
 

@@ -1,15 +1,15 @@
 ---
 name: maiyulao-cad
-description: Read, inspect, query, measure, render (JPEG/OCG-PDF/SVG/tiles/GeoJSON/DWG-split), audit (with AEC/MCAD/standards profiles), RANSAC-aligned diff, and annotate binary AutoCAD .dwg, .dxf, and .dst sheet sets using pure-Rust maiyulao-cad v11.1.0 (zero AutoCAD/ODA/Python required).
+description: Read, inspect, query, measure, render (PNG/JPEG/OCG-PDF/SVG/tiles/GeoJSON/DWG-split), audit (with AEC/MCAD/standards profiles), RANSAC-aligned diff, and annotate binary AutoCAD .dwg, .dxf, and .dst sheet sets using pure-Rust maiyulao-cad v11.2.0 (zero AutoCAD/ODA/Python required).
 ---
 
-# `maiyulao-cad` v11.1.0 — Agent-Native CAD Blueprint Reading SOP
+# `maiyulao-cad` v11.2.0 — Agent-Native CAD Blueprint Reading SOP
 
 > **Unified `CanonicalScene` / `RichSceneIR` Architecture + 7 Orthogonal Core Primitives + Bidirectional Elicitation**: Zero-dependency pure-Rust **Eyes + Caliper + Calculator** for CAD (`.dwg` / `.dxf` / `.dst` / `.dws` / `.dwt`) with `SORTENTSTABLE` draw order, complex text/shape linetypes, `RasterImage` & `WIPEOUT`/`XCLIP` clipping, `VPCLIP`, ACIS `3DSOLID` / block-less `DIMENSION` `explode()`, built-in `.shx` single-line fonts, native binary `.dwg` output, and pluggable **AEC / TianZheng / MCAD PMI / Standards** vertical semantic packs.
 
 ## 0. Installation & Auto-Setup (安装与环境自检)
 
-Before running any CAD command, check if `maiyulao-cad` is already installed (`maiyulao-cad doctor --json`). If `command not found`, install the ~21 MB standalone pure-Rust binary (no Python/Node/AutoCAD/ODA required):
+Before running any CAD command, check if `maiyulao-cad` is already installed (`maiyulao-cad doctor --json`). If `command not found`, install the standalone pure-Rust binary (no Python/Node/AutoCAD/ODA required):
 
 - **Linux / macOS / Android (Termux)**:
   ```bash
@@ -87,6 +87,8 @@ maiyulao-cad doctor --json
 
 ## 5. VLM Visual Cropping & Coordinate Rules
 - **Context budget**: keep `--max-px <= 1200` and `--max-kb <= 100` when passing JPEGs to vision models.
+- **Trace a measurement**. Reuse a `source_ref` from `query` with the same drawing and layout in `measure --source` or `render --source`. Use a PNG path for source highlighting. Check units, `degraded_reasons` and `net_area_error` where available. Output rounding alone cannot bound geometric error.
+- **Raster formats**. `render -o view.jpg --format png` writes `view.png`. Use the reported `out_path`. Omit the raster format for PDF, SVG, GLB and split frames.
 - **Overview first**: `maiyulao-cad render drawing.dwg -o overview.jpg --grid --max-px 1200 --max-kb 100 --json` overlays world coordinate rulers on image edges.
 - **Unified spatial 5-piece filter**: `--layout`, `--bbox xmin,ymin,xmax,ymax` (native negative coords), `--norm u0,v0,u1,v1` (**`[0..1]` fractions**, never `0..1000`), `--layer`, `--no-rotate`.
 - **Unprojected site plans onto satellite maps**: pass `>=2` `--gcp "cad_x,cad_y,lon,lat"` pairs to `render <file> -o ./tiles --tiles` for 4-parameter Helmert georeferencing + Leaflet OSM/Gaode Satellite overlay, or `--format geojson` for RFC 7946 `features.geojson`.
