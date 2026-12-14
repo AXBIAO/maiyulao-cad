@@ -1890,7 +1890,7 @@ fn build_doctor_json() -> Value {
             "parser": "acadrust 0.6.9",
             "rasterizer": "tiny-skia 0.12 + ttf-parser 0.25",
             "vector_pdf": "krilla 0.8 (CJK subsetting + ToUnicode)",
-            "topology": "i_overlay 4.5.2 + geo-polygonize-core + planar half-edge",
+            "topology": "i_overlay 9.3.0 + geo-polygonize-core + planar half-edge",
             "spatial_index": "rstar 0.14",
             "ctb_parser": "native flate2",
             "cad_plugin_api": format!("{} (epistemic elicitation + .maiyulao-context.toml + CommandSpec)", env!("CARGO_PKG_VERSION")),

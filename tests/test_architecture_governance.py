@@ -510,5 +510,3 @@ def test_a6_mcp_reuses_document_only_within_request(tmp_path, verb, flag):
     assert all(not r["result"]["isError"] for r in replies)
     nodes = [json.loads(line)["node"] for line in trace.read_text().splitlines()]
     assert nodes.count("dwg.recover") == 2, nodes
-
-
