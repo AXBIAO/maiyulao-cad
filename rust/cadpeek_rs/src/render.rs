@@ -2904,6 +2904,29 @@ pub struct RenderOutcome {
     pub degraded_reasons: Vec<String>,
 }
 
+/// Resolve a raster render output path against an explicit `format`
+/// (`png` | `jpg` | `jpeg`). The returned path's extension always matches
+/// the bytes `encode_pixmap` will write, so downstream readers that check
+/// extension against magic bytes never see a mismatch. Without an explicit
+/// format the path is returned unchanged and its extension decides.
+pub fn resolve_raster_out_path(out: &str, format: Option<&str>) -> Result<String, String> {
+    let Some(format) = format else {
+        return Ok(out.to_string());
+    };
+    let ext = match format.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
+        "png" => "png",
+        "jpg" | "jpeg" => "jpg",
+        other => {
+            return Err(format!(
+                "InvalidFormat: unsupported raster format '{other}' (expected png, jpg, or jpeg)"
+            ))
+        }
+    };
+    let mut path = std::path::PathBuf::from(out);
+    path.set_extension(ext);
+    Ok(path.to_string_lossy().into_owned())
+}
+
 fn encode_pixmap(pixmap: &Pixmap, out_path: &Path, max_kb: usize) -> Result<(f64, u32, u32), String> {
     if let Some(parent) = out_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -2912,10 +2935,21 @@ fn encode_pixmap(pixmap: &Pixmap, out_path: &Path, max_kb: usize) -> Result<(f64
     }
     let w = pixmap.width();
     let h = pixmap.height();
-    if out_path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("png")) {
-        let bytes = pixmap.encode_png().map_err(|e| format!("encode png failed: {e}"))?;
-        fs::write(out_path, &bytes).map_err(|e| format!("write png failed: {e}"))?;
-        return Ok(((bytes.len() as f64 / 1024.0 * 10.0).round() / 10.0, w, h));
+    match out_path.extension().and_then(|ext| ext.to_str()) {
+        Some(ext) if ext.eq_ignore_ascii_case("png") => {
+            let bytes = pixmap.encode_png().map_err(|e| format!("encode png failed: {e}"))?;
+            fs::write(out_path, &bytes).map_err(|e| format!("write png failed: {e}"))?;
+            return Ok(((bytes.len() as f64 / 1024.0 * 10.0).round() / 10.0, w, h));
+        }
+        // JPEG bytes are only written to .jpg/.jpeg (or extensionless) paths;
+        // anything else would produce a file whose extension lies about its
+        // contents, which strict image readers reject.
+        Some(ext) if !ext.eq_ignore_ascii_case("jpg") && !ext.eq_ignore_ascii_case("jpeg") => {
+            return Err(format!(
+                "InvalidFormat: unsupported raster output extension '.{ext}' (expected .png, .jpg, or .jpeg)"
+            ));
+        }
+        _ => {}
     }
     let src = pixmap.data();
     let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
@@ -3369,6 +3403,35 @@ mod tests {
     use acadrust::entities::{Circle, Insert, Line};
     use acadrust::tables::BlockRecord;
     use acadrust::{DxfWriter, EntityType, Vector3};
+
+    #[test]
+    fn encode_pixmap_bytes_match_output_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut pixmap = Pixmap::new(4, 4).unwrap();
+        pixmap.fill(SkColor::from_rgba8(255, 255, 255, 255));
+
+        let png_path = dir.path().join("out.png");
+        encode_pixmap(&pixmap, &png_path, 100).unwrap();
+        assert_eq!(&fs::read(&png_path).unwrap()[..4], b"\x89PNG");
+
+        let jpg_path = dir.path().join("out.jpg");
+        encode_pixmap(&pixmap, &jpg_path, 100).unwrap();
+        assert_eq!(&fs::read(&jpg_path).unwrap()[..2], b"\xff\xd8");
+
+        // Unknown extensions must not silently receive JPEG bytes.
+        let webp_path = dir.path().join("out.webp");
+        assert!(encode_pixmap(&pixmap, &webp_path, 100).is_err());
+        assert!(!webp_path.exists());
+    }
+
+    #[test]
+    fn resolve_raster_out_path_honors_explicit_format() {
+        assert_eq!(resolve_raster_out_path("out.jpg", Some("png")).unwrap(), "out.png");
+        assert_eq!(resolve_raster_out_path("out.png", Some("jpeg")).unwrap(), "out.jpg");
+        assert_eq!(resolve_raster_out_path("out", Some("PNG")).unwrap(), "out.png");
+        assert_eq!(resolve_raster_out_path("out.png", None).unwrap(), "out.png");
+        assert!(resolve_raster_out_path("out.png", Some("webp")).is_err());
+    }
 
     #[test]
     fn font_cache_rechecks_fallback_and_same_size_replacements() {
