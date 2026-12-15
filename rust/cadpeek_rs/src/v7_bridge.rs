@@ -471,7 +471,9 @@ pub fn finalize_measure_json(
             }
         }
     }
-    attach_measure_native_enrichments(obj, &cached.doc);
+    if obj.get("only").and_then(Value::as_str) != Some("lengths") {
+        attach_measure_native_enrichments(obj, &cached.doc);
+    }
     attach_elicitation_and_context(
         obj, VerbKind::Measure, &cached.doc, Some(&snap), None, source_file, pack, None,
     );

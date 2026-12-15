@@ -1438,6 +1438,7 @@ pub fn detect_frames_from_loaded(
             }
         }
         if let Some(ref mut tb) = ci.title_block {
+            tb.attribute_bbox = tb.attribute_bbox.map(|b| crate::rot_bbox_aabb(b, lcos, lsin));
             if let Some(bb) = inspect.layout_canon_tb_bbox {
                 tb.bbox = bb;
             } else {
@@ -1667,7 +1668,7 @@ pub fn detect_frames_from_loaded(
         table_titles.dedup();
         let mut excl: Vec<[f64; 4]> = Vec::new();
         if let Some(ref tb) = matched_tb {
-            excl.push(tb.bbox);
+            excl.push(tb.text_bbox());
         }
         for gt in &frame_grid_tables {
             excl.push(gt.bbox);
@@ -1873,9 +1874,11 @@ pub fn detect_frames_from_loaded(
             f.aspect_ratio = ((w / h.max(1e-9)) * 1000.0).round() / 1000.0;
             if let Some(ref mut tb) = f.matched_title_block {
                 tb.bbox = crate::rot_bbox_aabb(tb.bbox, icos, isin);
+                tb.attribute_bbox = tb.attribute_bbox.map(|b| crate::rot_bbox_aabb(b, icos, isin));
             }
             if let Some(ref mut tb) = f.title_block {
                 tb.bbox = crate::rot_bbox_aabb(tb.bbox, icos, isin);
+                tb.attribute_bbox = tb.attribute_bbox.map(|b| crate::rot_bbox_aabb(b, icos, isin));
             }
             for dn in &mut f.design_notes {
                 dn.bbox = crate::rot_bbox_aabb(dn.bbox, icos, isin);
@@ -4213,6 +4216,7 @@ mod tests {
             frame_error: None,
             design_note_count: 4,
             title_block: Some(TitleBlockInfo {
+                attribute_bbox: None,
                 source: "grid_table",
                 bbox: [0.0, 0.0, 180.0, 60.0],
                 company: Some("测试设计院".to_string()),

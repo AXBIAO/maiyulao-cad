@@ -9,6 +9,9 @@
 //! - Dimension/leader/topology area audit (`audit` via `rstar` + `i_overlay`)
 //! - 3-tier revision diff with redline vector PDF & JPEG (`diff`)
 
+#[path = "cadpeek_rs/measure_cache.rs"]
+mod measure_cache;
+
 use _rust_core::cli_schema as schema;
 use _rust_core::domains::{
     attach_axis_locations_to_json, attach_axis_locations_with_grid,
@@ -190,6 +193,7 @@ AI AGENT QUICKSTART (7 ORTHOGONAL CORE PRIMITIVES):
   5. audit / diff / annotate — QA audit (with objective hygiene findings), revision diff & review markup:
        maiyulao-cad audit drawing.dwg --json
        maiyulao-cad diff rev1.dwg rev2.dwg -o redline.jpg --json
+       maiyulao-cad annotate --create drawing.json -o plan.dwg --json
        maiyulao-cad annotate drawing.dwg -o reviewed.dxf --note \"100,200,Check clearance\" --include-audit --json
        maiyulao-cad mcp   # pure-Rust stdio MCP server (7 core tools by default; --profile full for 15 legacy)
 
@@ -390,6 +394,89 @@ struct SvgArgs {
     #[arg(long)]
     ctb: Option<String>,
     /// Output machine-readable JSON metadata
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct MeasureArgs {
+    /// Path to .dwg or .dxf file
+    file: String,
+    /// Measure a native source_ref or a viewport path in paper units
+    #[arg(long, conflicts_with_all = ["instances","loops","line_faces","mixed_faces","layer","block","bbox","norm","unit","scale","csv_dir"])]
+    source: Option<String>,
+    /// Layout name (default: auto)
+    #[arg(long, default_value = "auto")]
+    layout: String,
+    /// Optional CAD world bbox filter: xmin,ymin,xmax,ymax (negative values supported)
+    #[arg(long, allow_hyphen_values = true)]
+    bbox: Option<String>,
+    /// Optional normalized bbox in [0..1]: u0,v0,u1,v1
+    #[arg(long, allow_hyphen_values = true)]
+    norm: Option<String>,
+    /// Comma-separated layer filter (e.g. A-WALL,A-AREA)
+    #[arg(long)]
+    layer: Vec<String>,
+    /// Disable automatic UCS rotation normalization
+    #[arg(long)]
+    no_rotate: bool,
+    /// Filter --instances output by block name substring
+    #[arg(long)]
+    block: Option<String>,
+    /// Extract individual closed planar polygon loops with area_m2 & contained_texts
+    #[arg(long)]
+    loops: bool,
+    /// Report LINE-only faces before gap repair, hole deduction and area filters. Use --loops for details.
+    #[arg(long, requires = "json", conflicts_with = "instances")]
+    line_faces: bool,
+    /// Compare current and source-curve faces per local partition. Does not affect quantities.
+    #[arg(long, requires = "json", conflicts_with = "instances")]
+    mixed_faces: bool,
+    /// Skip area solving. Return grouped blocks or Model lengths for one layout.
+    #[arg(long, value_parser = ["blocks", "lengths"], conflicts_with_all = [
+        "source", "loops", "instances", "line_faces", "mixed_faces", "csv_dir", "gap_tol", "block",
+    ])]
+    only: Option<String>,
+    /// Minimum polygon area in CAD squared units (when --loops is set)
+    #[arg(long, default_value_t = 0.0)]
+    min_area: f64,
+    /// Omit polygon vertex coordinates from --loops output
+    #[arg(long)]
+    no_vertices: bool,
+    /// Emit full per-INSERT/MINSERT coordinates, rotation, scale, handle & attributes
+    #[arg(long)]
+    instances: bool,
+    /// Optional explicit unit override for physical area/length reporting (auto|mm|cm|m|in|ft)
+    #[arg(long)]
+    unit: Option<String>,
+    /// Optional linear scale multiplier (e.g. --scale 20 for 1:20 detail views)
+    #[arg(long)]
+    scale: Option<f64>,
+    /// Include non-plotting layers (Defpoints / Layer.plot=false) in area/loop calculations
+    #[arg(long)]
+    include_nonplot_layers: bool,
+    /// Include entities occluded behind higher-draw-order WIPEOUT masks in area/length/loop calculations
+    #[arg(long)]
+    include_occluded: bool,
+    /// Optional endpoint snapping tolerance in CAD world units to close small open-segment drafting gaps
+    #[arg(long)]
+    gap_tol: Option<f64>,
+    /// Optional directory to export blocks.csv & layers.csv
+    #[arg(long)]
+    csv_dir: Option<String>,
+    /// Zero-based offset for instances or LINE face details (does not page ordinary loops)
+    #[arg(long, default_value_t = 0)]
+    offset: usize,
+    /// Maximum number of loops or instances to return (0 = unlimited)
+    #[arg(long, default_value_t = 200)]
+    limit: usize,
+    /// Inline ProjectContext JSON or path to .toml/.json rule pack (auto-discovers .maiyulao-context.toml when omitted)
+    #[arg(long)]
+    context: Option<String>,
+    /// Atomically merge and persist answered --context fields into <drawing_dir>/.maiyulao-context.toml
+    #[arg(long)]
+    save_context: bool,
+    /// Output machine-readable JSON
     #[arg(long)]
     json: bool,
 }
@@ -772,88 +859,15 @@ AI AGENT NOTES:
 EXAMPLES:
   maiyulao-cad measure drawing.dwg --json
   maiyulao-cad measure drawing.dwg --layer A-WALL --csv-dir ./bom_csv --json
+  maiyulao-cad measure drawing.dwg --only lengths --layout Model --json
+  maiyulao-cad measure drawing.dwg --only blocks --json
   maiyulao-cad measure drawing.dwg --loops --layer A-AREA --min-area 10.0 --json
   maiyulao-cad measure drawing.dwg --instances --block DOOR --json
 AI AGENT NOTES:
   * Default: computes block BOM counts and per-layer lengths/closed areas (optional --csv-dir).
   * With --loops: extracts individual closed planar polygon loops with area_m2 and contained_texts.
   * With --instances: emits per-INSERT/MINSERT coordinates, rotation, scale, handle & ATTRIBs.")]
-    Measure {
-        /// Path to .dwg or .dxf file
-        file: String,
-        /// Measure a native source_ref or a viewport path in paper units
-        #[arg(long, conflicts_with_all = ["instances","loops","line_faces","mixed_faces","layer","block","bbox","norm","unit","scale","csv_dir"])]
-        source: Option<String>,
-        /// Layout name (default: auto)
-        #[arg(long, default_value = "auto")]
-        layout: String,
-        /// Optional CAD world bbox filter: xmin,ymin,xmax,ymax (negative values supported)
-        #[arg(long, allow_hyphen_values = true)]
-        bbox: Option<String>,
-        /// Optional normalized bbox in [0..1]: u0,v0,u1,v1
-        #[arg(long, allow_hyphen_values = true)]
-        norm: Option<String>,
-        /// Comma-separated layer filter (e.g. A-WALL,A-AREA)
-        #[arg(long)]
-        layer: Vec<String>,
-        /// Disable automatic UCS rotation normalization
-        #[arg(long)]
-        no_rotate: bool,
-        /// Filter --instances output by block name substring
-        #[arg(long)]
-        block: Option<String>,
-        /// Extract individual closed planar polygon loops with area_m2 & contained_texts
-        #[arg(long)]
-        loops: bool,
-        /// Report LINE-only faces before gap repair, hole deduction and area filters. Use --loops for details.
-        #[arg(long, requires = "json", conflicts_with = "instances")]
-        line_faces: bool,
-        /// Compare current and source-curve faces per local partition. Does not affect quantities.
-        #[arg(long, requires = "json", conflicts_with = "instances")]
-        mixed_faces: bool,
-        /// Minimum polygon area in CAD squared units (when --loops is set)
-        #[arg(long, default_value_t = 0.0)]
-        min_area: f64,
-        /// Omit polygon vertex coordinates from --loops output
-        #[arg(long)]
-        no_vertices: bool,
-        /// Emit full per-INSERT/MINSERT coordinates, rotation, scale, handle & attributes
-        #[arg(long)]
-        instances: bool,
-        /// Optional explicit unit override for physical area/length reporting (auto|mm|cm|m|in|ft)
-        #[arg(long)]
-        unit: Option<String>,
-        /// Optional linear scale multiplier (e.g. --scale 20 for 1:20 detail views)
-        #[arg(long)]
-        scale: Option<f64>,
-        /// Include non-plotting layers (Defpoints / Layer.plot=false) in area/loop calculations
-        #[arg(long)]
-        include_nonplot_layers: bool,
-        /// Include entities occluded behind higher-draw-order WIPEOUT masks in area/length/loop calculations
-        #[arg(long)]
-        include_occluded: bool,
-        /// Optional endpoint snapping tolerance in CAD world units to close small open-segment drafting gaps
-        #[arg(long)]
-        gap_tol: Option<f64>,
-        /// Optional directory to export blocks.csv & layers.csv
-        #[arg(long)]
-        csv_dir: Option<String>,
-        /// Zero-based offset for instances or LINE face details (does not page ordinary loops)
-        #[arg(long, default_value_t = 0)]
-        offset: usize,
-        /// Maximum number of loops or instances to return (0 = unlimited)
-        #[arg(long, default_value_t = 200)]
-        limit: usize,
-        /// Inline ProjectContext JSON or path to .toml/.json rule pack (auto-discovers .maiyulao-context.toml when omitted)
-        #[arg(long)]
-        context: Option<String>,
-        /// Atomically merge and persist answered --context fields into <drawing_dir>/.maiyulao-context.toml
-        #[arg(long)]
-        save_context: bool,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
+    Measure(Box<MeasureArgs>),
     /// Unified output-polymorphic CAD renderer (.jpg/.png, .pdf, .svg, --split-frames, or --tiles)
     #[command(after_long_help = "\
 EXAMPLES:
@@ -1326,19 +1340,28 @@ AI AGENT NOTES:
         #[arg(long)]
         json: bool,
     },
-    /// Non-destructively draw AI review revision clouds & callouts on a dedicated layer to a new .dxf or .dwg file
+    /// Create CAD geometry, edit Model entities or add review notes to a copy
     #[command(after_long_help = "\
 EXAMPLES:
+  maiyulao-cad annotate --create drawing.json -o plan.dwg --json
+  maiyulao-cad annotate plan.dwg --edit moves.json -o moved.dwg --json
   maiyulao-cad annotate drawing.dwg -o reviewed.dxf --note \"1200,850,Check beam depth, verify stirrups\" --json
   maiyulao-cad annotate drawing.dwg -o reviewed.dwg --notes-json notes.json --include-audit --json
 AI AGENT NOTES:
+  * --create takes JSON, see maiyulao-cad schema annotate for drawing_schema. The output must be new.
   * Supports both .dxf and .dwg output paths (via DxfWriter / DwgWriter).
   * Strictly refuses to overwrite the input CAD file (must specify a distinct -o .dxf/.dwg path).
   * --note is repeatable; parses the first 2 commas (`x,y,message`) so messages can contain commas.
   * --include-audit automatically adds overridden dimension anomalies from `audit`.")]
     Annotate {
         /// Path to source .dwg or .dxf file
-        file: String,
+        file: Option<String>,
+        /// Create an editable Model drawing from JSON (units, layers, blocks, entities). Use - for stdin.
+        #[arg(long, conflicts_with_all = ["file", "note", "notes_json", "include_audit", "layer", "layout", "no_rotate", "allow_lossy_dwg", "strict_lossless", "context", "save_context"])]
+        create: Option<String>,
+        /// Apply a JSON transaction to Model entities. Use - for stdin. See schema annotate.
+        #[arg(long, requires = "file", conflicts_with_all = ["create", "note", "notes_json", "include_audit", "layer", "layout", "no_rotate", "allow_lossy_dwg", "strict_lossless", "context", "save_context"])]
+        edit: Option<String>,
         /// Output .dxf or .dwg file path (must differ from input file)
         #[arg(short = 'o', long = "out")]
         out: String,
@@ -1560,8 +1583,8 @@ fn inspect_all_layouts_payload(
     let mut primary_res: Option<InspectOutput> = None;
     let mut layouts_inspected: Vec<Value> = Vec::with_capacity(layout_names.len());
     for lay in &layout_names {
-        let (res, frames) = inspect_for_output(
-            file, cached, lay, !no_rotate, include_occluded, fields, include_entities,
+        let (res, frames) = _rust_core::inspect_for_output_scoped(
+            file, cached, lay, !no_rotate, include_occluded, fields, include_entities, false,
         )?;
         let mut obj_val =
             format_inspect_obj_value(&res, fields, full, max_texts, include_entities);
@@ -3401,36 +3424,41 @@ fn run() -> Result<(), String> {
                 json,
             )?;
         }
-        Commands::Measure {
-            file,
-            source,
-            layout,
-            bbox,
-            norm,
-            layer,
-            no_rotate,
-            block,
-            loops,
-            line_faces,
-            mixed_faces,
-            min_area,
-            no_vertices,
-            instances,
-            unit,
-            scale,
-            include_nonplot_layers,
-            include_occluded,
-            gap_tol,
-            csv_dir,
-            offset,
-            limit,
-            context,
-            save_context,
-            json,
-        } => _rust_core::with_measure_snapshot(&file, || -> Result<(), String> {
+        Commands::Measure(boxed) => _rust_core::with_measure_snapshot(&boxed.file.clone(), || -> Result<(), String> {
+            let MeasureArgs {
+                file,
+                source,
+                layout,
+                bbox,
+                norm,
+                layer,
+                no_rotate,
+                block,
+                loops,
+                line_faces,
+                mixed_faces,
+                only,
+                min_area,
+                no_vertices,
+                instances,
+                unit,
+                scale,
+                include_nonplot_layers,
+                include_occluded,
+                gap_tol,
+                csv_dir,
+                offset,
+                limit,
+                context,
+                save_context,
+                json,
+            } = *boxed;
             if let Some(id) = source {
                 use _rust_core::scene_ir::source::{run, Action};
                 return print_json_pretty(&run(&file, &layout, !no_rotate, &id, Action::Measure)?);
+            }
+            if only.is_some() && layout.eq_ignore_ascii_case("all") {
+                return Err("InvalidArgs: --only requires one layout".into());
             }
             if (line_faces || mixed_faces) && (instances || layout.eq_ignore_ascii_case("all")) {
                 return Err("InvalidArgs: face reports require a single layout without instances".into());
@@ -3584,6 +3612,27 @@ fn run() -> Result<(), String> {
                 )?;
                 let bb_arr = bb.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
                 let layers = parse_csv_list(&layer);
+                let cache = if json && !save_context && csv_dir.is_none() && !line_faces
+                    && !mixed_faces && !instances && only.is_none()
+                {
+                    measure_cache::Entry::new(&file, &raw_args, &pack, source_file.as_deref())
+                } else {
+                    None
+                };
+                if let Some(bytes) = cache.as_ref().and_then(measure_cache::Entry::read) {
+                    return std::io::stdout().lock().write_all(&bytes).map_err(|e| e.to_string());
+                }
+                if let Some(mode) = only.as_deref() {
+                    let mut val = _rust_core::measure_only(
+                        &file, &layout, !no_rotate, &layers, bb, eff_unit, eff_scale,
+                        include_nonplot_layers, include_occluded, mode,
+                    )?;
+                    if json {
+                        finalize_measure_json(&mut val, &file, unit_from_context, source_file.as_deref(), &pack)?;
+                    }
+                    v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
+                    return print_json_pretty(&val);
+                }
                 let attach_faces = |val: &mut Value, active: &str| -> Result<(), String> {
                     if line_faces || mixed_faces {
                         use _rust_core::scene_ir::{line_faces, mixed_faces, load_or_build_scene_with_rotate};
@@ -3632,7 +3681,7 @@ fn run() -> Result<(), String> {
                         v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
                         let summary = val.as_object().filter(|v| v.contains_key("loops"))
                             .ok_or("missing loop summary")?;
-                        print_json_pretty(&ResponseRows { summary, field: "loops", rows: &rows })?;
+                        measure_cache::output(cache, &val, &ResponseRows { summary, field: "loops", rows: &rows })?;
                     } else {
                         execute_loops_cmd(
                             &file,
@@ -3720,7 +3769,7 @@ fn run() -> Result<(), String> {
                         )?;
                         attach_faces(&mut val, &res.active_layout)?;
                         v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
-                        print_json_pretty(&val)?;
+                        measure_cache::output(cache, &val, &val)?;
                     } else {
                         execute_stats_cmd(
                             &file,
@@ -4845,6 +4894,8 @@ fn run() -> Result<(), String> {
         }
         Commands::Annotate {
             file,
+            create,
+            edit,
             out,
             note,
             notes_json,
@@ -4858,6 +4909,25 @@ fn run() -> Result<(), String> {
             save_context,
             json,
         } => {
+            if let Some(spec) = create {
+                let result = _rust_core::drawing::create_from_file(&spec, &out)?;
+                if json {
+                    print_json_pretty(&result)?;
+                } else {
+                    println!("Created {} ({} model entities)", out, result["entities_created"]);
+                }
+                return Ok(());
+            }
+            let file = file.ok_or("InvalidArgs: provide a source drawing or --create <spec.json>")?;
+            if let Some(spec) = edit {
+                let result = _rust_core::drawing::edit_from_file(&file, &spec, &out)?;
+                if json {
+                    print_json_pretty(&result)?;
+                } else {
+                    println!("Saved edits to {out} (Model entities only, no association updates)");
+                }
+                return Ok(());
+            }
             let mut all_notes: Vec<ReviewAnnotation> = Vec::new();
             if let Some(ref np) = notes_json {
                 all_notes.extend(parse_notes_json_file(np)?);
@@ -5418,14 +5488,14 @@ mod tests {
                 "maiyulao-cad", "measure", "a.dwg", "--loops", "--min-area", "15.5",
                 "--no-vertices", "--norm", "0.1,0.1,0.9,0.9", "--layer", "A-AREA", "--json",
             ]).unwrap().command,
-            Commands::Measure { loops: true, no_vertices: true, .. }
+            Commands::Measure(ref a) if a.loops && a.no_vertices
         ));
         assert!(matches!(
             Cli::try_parse_from([
                 "maiyulao-cad", "measure", "a.dwg", "--csv-dir", "./bom",
                 "--instances", "--block", "VALVE", "--json",
             ]).unwrap().command,
-            Commands::Measure { instances: true, csv_dir: Some(_), block: Some(_), .. }
+            Commands::Measure(ref a) if a.instances && a.csv_dir.is_some() && a.block.is_some()
         ));
         assert!(matches!(
             Cli::try_parse_from([

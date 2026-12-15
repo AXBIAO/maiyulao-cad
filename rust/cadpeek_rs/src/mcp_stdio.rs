@@ -27,7 +27,7 @@ use crate::symbol_match::match_symbol_file_rs;
 use crate::tiles::{generate_tiles_with_opts_and_layers_rs, parse_gcp_arg, GcpPoint};
 use crate::v7_bridge;
 use crate::{
-    attach_frames_to_inspect_obj, format_inspect_obj_value, inspect_for_output,
+    attach_frames_to_inspect_obj, format_inspect_obj_value, inspect_for_output_scoped,
     list_target_layouts_for_all_file, load_cad_doc_cached, search_file_rs,
     truncate_json_array, CORE_VERSION,
 };
@@ -694,7 +694,16 @@ fn validate_mcp_args_against_spec(tool_name: &str, args: &Value) -> Result<(), S
         for arg in spec.args {
             let key = arg.effective_mcp_name();
             if let Some(v) = obj.get(key) {
-                validate_arg_type(key, v, arg.arg_type)?;
+                // Some CLI paths have an inline object schema on the MCP transport.
+                if arg.mcp_schema_json.is_some()
+                    && arg.to_mcp_property_schema()["type"] == "object"
+                {
+                    if !v.is_object() {
+                        return Err(format!("InvalidArgs: argument '{key}' expects an object"));
+                    }
+                } else {
+                    validate_arg_type(key, v, arg.arg_type)?;
+                }
             }
             if arg.name != key {
                 if let Some(v) = obj.get(arg.name) {
@@ -955,6 +964,7 @@ fn inspect_single_layout_base_mcp_value(
     file: &str,
     cached: &crate::CachedCadDoc,
     layout: &str,
+    single_layout: bool,
     no_rotate: bool,
     fields: Option<&str>,
     full: bool,
@@ -962,8 +972,8 @@ fn inspect_single_layout_base_mcp_value(
     include_entities: bool,
     include_occluded: bool,
 ) -> Result<(Value, usize), String> {
-    let (res, frames) = inspect_for_output(
-        file, cached, layout, !no_rotate, include_occluded, fields, include_entities,
+    let (res, frames) = inspect_for_output_scoped(
+        file, cached, layout, !no_rotate, include_occluded, fields, include_entities, single_layout,
     )?;
     let texts_len = res.texts.len();
     let mut val = format_inspect_obj_value(&res, fields, full, max_texts, include_entities);
@@ -978,6 +988,7 @@ fn inspect_single_layout_mcp_value(
     file: &str,
     cached: &crate::CachedCadDoc,
     layout: &str,
+    single_layout: bool,
     no_rotate: bool,
     fields: Option<&str>,
     full: bool,
@@ -993,6 +1004,7 @@ fn inspect_single_layout_mcp_value(
         file,
         cached,
         layout,
+        single_layout,
         no_rotate,
         fields,
         full,
@@ -1116,6 +1128,7 @@ fn tool_cad_inspect(args: &Value) -> Result<Value, String> {
                 file,
                 &cached,
                 lay,
+                false,
                 no_rotate,
                 fields,
                 full,
@@ -1177,6 +1190,7 @@ fn tool_cad_inspect(args: &Value) -> Result<Value, String> {
         file,
         &cached,
         layout,
+        true,
         no_rotate,
         fields,
         full,
@@ -1661,6 +1675,14 @@ fn tool_cad_measure(args: &Value) -> Result<Value, String> {
 }
 
 fn measure_with_context(args: &Value, file: &str) -> Result<Value, String> {
+    let only = opt_str(args, "only");
+    if args.get("only").is_some() && (only.is_none()
+        || ["loops","instances","line_faces","mixed_faces"].iter().any(|k| opt_bool(args, k, false))
+        || ["csv_dir","gap_tol","block","block_filter","source"].iter().any(|k| args.get(*k).is_some())
+        || opt_str(args,"layout").is_some_and(|l| l.eq_ignore_ascii_case("all")))
+    {
+        return Err("InvalidArgs: only requires a single layout without other measurement modes".into());
+    }
     if args.get("source").is_some() {
         return source_action(args, crate::scene_ir::source::Action::Measure);
     }
@@ -1694,7 +1716,19 @@ fn measure_with_context(args: &Value, file: &str) -> Result<Value, String> {
         }
     }
 
-    let mut val = if opt_bool(&eff_args, "loops", false) {
+    let mut val = if let Some(mode) = only {
+        let layout = opt_str(args, "layout").unwrap_or("auto");
+        let rotate = !opt_bool(args, "no_rotate", false);
+        let mut layers = opt_string_list(args, "layers");
+        if layers.is_empty() { layers = opt_string_list(args, "layer"); }
+        let cached = load_cad_doc_cached(file)?;
+        let active = crate::resolve_measure_layout_with_reason(
+            &cached.doc, layout, &crate::build_layer_states(&cached.doc),
+        )?.0;
+        let bounds = resolve_bbox_or_norm_cached_opts(args, file, &active, rotate, true)?;
+        crate::measure_only(file, layout, rotate, &layers, bounds, eff_unit, eff_scale,
+            opt_bool(args, "include_nonplot_layers", false), opt_bool(args, "include_occluded", false), mode)?
+    } else if opt_bool(&eff_args, "loops", false) {
         tool_cad_loops(&eff_args)?
     } else {
         run_stats_or_instances_tool(&eff_args, 200)?
@@ -2577,8 +2611,20 @@ fn parse_annotations_value(val: &Value) -> Result<Vec<ReviewAnnotation>, String>
 }
 
 fn tool_cad_annotate(args: &Value) -> Result<Value, String> {
-    let file = req_str(args, "file")?;
     let out = req_str(args, "out")?;
+    if let Some(spec) = args.get("create") {
+        if args.as_object().is_none_or(|obj| obj.len() != 2) {
+            return Err("InvalidArgs: create accepts only create and out, without a source file or review options".into());
+        }
+        return crate::drawing::create(spec, out);
+    }
+    let file = req_str(args, "file")?;
+    if let Some(spec) = args.get("edit") {
+        if args.as_object().is_none_or(|obj| obj.len() != 3) {
+            return Err("InvalidArgs: edit accepts only file, edit and out".into());
+        }
+        return crate::drawing::edit(file, spec, out);
+    }
     let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
     let save_context = opt_bool(args, "save_context", false);
     let layout = opt_str(args, "layout").unwrap_or("auto");

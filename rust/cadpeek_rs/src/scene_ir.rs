@@ -917,7 +917,7 @@ fn compute_hatch_area_by_style(
     overlay_components(rings, style).0
 }
 
-fn conic_geometry(arc: crate::transform::ProjectedArc) -> Option<SceneEntity> {
+fn conic_geometry(arc: crate::transform::ProjectedArc, cache: &mut crate::curve_cache::CurveCache) -> Option<SceneEntity> {
     let (x0, y0, x1, y1) = arc.bbox()?;
     let bbox = [x0, y0, x1, y1];
     let radius = arc.u.0.hypot(arc.u.1).max(arc.v.0.hypot(arc.v.1));
@@ -926,18 +926,20 @@ fn conic_geometry(arc: crate::transform::ProjectedArc) -> Option<SceneEntity> {
     }
     let closed = arc.full();
     let steps = adaptive_arc_steps(arc.sweep, radius);
-    let pts = arc.samples(steps, !closed).map(|(x, y)| [x, y]).collect();
-    let metric = ArcMetric::xy(arc.u, arc.v);
-    let (length, area, seg_curvatures) = if closed {
-        (metric.length(arc.start, TAU), PI * arc.det().abs(), Vec::new())
-    } else {
-        let dt = arc.sweep / steps as f64;
-        let delta = 0.5 * (dt - dt.sin()) * arc.det();
-        let segs: Vec<_> = (0..steps).map(|i| {
-            (delta, metric.length(arc.start + dt * i as f64, dt))
-        }).collect();
-        (segs.iter().map(|s| s.1).sum(), 0.0, segs)
-    };
+    let pts = cache.samples(arc, steps, !closed);
+    let (length, area, seg_curvatures) = cache.metrics(arc, steps, || {
+        let metric = ArcMetric::xy(arc.u, arc.v);
+        if closed {
+            (metric.length(arc.start, TAU), PI * arc.det().abs(), Vec::new())
+        } else {
+            let dt = arc.sweep / steps as f64;
+            let delta = 0.5 * (dt - dt.sin()) * arc.det();
+            let segs: Vec<_> = (0..steps).map(|i| {
+                (delta, metric.length(arc.start + dt * i as f64, dt))
+            }).collect();
+            (segs.iter().map(|s| s.1).sum(), 0.0, segs)
+        }
+    });
     Some(SceneEntity {
         bbox, points: pts, length, area, closed, seg_curvatures,
         projected_arc: Some(Box::new(arc)), ..Default::default()
@@ -1836,6 +1838,8 @@ pub struct ClosedLoopRow {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct QueryResult<Row = SceneEntity> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_version: Option<String>,
     pub ok: bool,
     pub active_layout: String,
     pub units: DrawingUnits,
@@ -1862,6 +1866,8 @@ pub struct QueryResult<Row = SceneEntity> {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BlockInstancesResult<Row = BlockInstanceRow> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_version: Option<String>,
     pub ok: bool,
     pub active_layout: String,
     pub units: DrawingUnits,
@@ -2096,7 +2102,8 @@ pub struct ClosedLoopsResult {
 
 #[derive(Debug, Clone)]
 pub struct CachedAllLoops {
-    overlay_error: OverlayError,
+    pub(crate) overlay_error: OverlayError,
+    pub(crate) clip_area: Option<Result<source::ClipArea, &'static str>>,
     #[cfg(test)]
     traces: Vec<area_trace::Space>,
     pub rows: Vec<ClosedLoopRow>,
@@ -2106,6 +2113,13 @@ pub struct CachedAllLoops {
     pub total_gross_area_lower_bound: Option<f64>,
     pub area_certainty: AreaCertainty,
     pub hatch_area: f64,
+    #[allow(dead_code)]
+    pub total_net_area_m2: Option<f64>,
+    pub overlay_shapes_count: usize,
+    pub open_segments_processed: usize,
+    pub stitched_open_cycles: usize,
+    pub by_layer_net_area: HashMap<String, f64>,
+    pub by_layer_certainty: HashMap<String, AreaCertainty>,
     pub loops_incomplete: bool,
     pub degraded: bool,
     pub degraded_reasons: Vec<String>,
@@ -2115,12 +2129,49 @@ pub struct CachedAllLoops {
 }
 
 impl CachedAllLoops {
+    fn retained_bytes(&self) -> usize {
+        let loops = self;
+        storage(&loops.rows)
+            + strings(&loops.degraded_reasons)
+            + storage(&loops.excluded_nonplot_layers)
+            + loops
+                .rows
+                .iter()
+                .map(|r| {
+                    storage(&r.vertices)
+                        + std::mem::size_of::<LoopOrigins>() + 2 * std::mem::size_of::<usize>()
+                        + storage(&r.origins.edges)
+                        + storage(&r.origins.contours)
+                        + storage(&r.origins.duplicates)
+                        + r.origins.cluster.as_ref().map_or(0, |_| std::mem::size_of::<ClusterEvidence>())
+                        + r.origins.touching_hole.as_ref().map_or(0, |_| std::mem::size_of::<TouchingHole>())
+                        + strings(&r.contained_texts)
+                        + strings(&r.source_layers)
+                        + r.layer_kind.capacity()
+                        + r.layer.capacity()
+                        + r.source.capacity()
+                })
+                .sum::<usize>()
+            + loops.by_layer_net_area.capacity() * 64
+            + loops.by_layer_certainty.capacity() * 64
+            + loops.by_layer_net_area.keys().chain(loops.by_layer_certainty.keys())
+                .map(String::capacity).sum::<usize>()
+            + loops.excluded_nonplot_layers.iter().map(|r| r.layer.capacity()).sum::<usize>()
+    }
+
     fn unavailable(reason: String) -> Self {
         Self {
             #[cfg(test)]
             traces: vec![],
             overlay_error: OverlayError::default(),
             rows: Vec::new(),
+            clip_area: None,
+            total_net_area_m2: None,
+            overlay_shapes_count: 0,
+            open_segments_processed: 0,
+            stitched_open_cycles: 0,
+            by_layer_net_area: HashMap::new(),
+            by_layer_certainty: HashMap::new(),
             total_net_area: None,
             total_gross_area: None,
             total_net_area_lower_bound: None,
@@ -2202,6 +2253,7 @@ pub struct NormalizedScene {
     pub dim_samples: Vec<crate::DimScaleSample>,
     query_enrich: Option<Arc<crate::v7_bridge::CachedQueryEnrich>>,
     cached_all_loops: OnceLock<LeasedAllLoops>,
+    cached_layer_loops: OnceLock<LeasedAllLoops>,
     cached_canonical: OnceLock<LeasedCanonical>,
     unavailable_canonical: OnceLock<Box<cad_kernel::CanonicalScene>>,
     loops_init_lock: Mutex<()>,
@@ -2210,6 +2262,13 @@ pub struct NormalizedScene {
 }
 
 impl NormalizedScene {
+    pub(crate) fn quantity_degradations(&self) -> Vec<String> {
+        let mut reasons = collect_scene_input_degradations(self);
+        reasons.extend_from_slice(&self.projection_errors);
+        self.append_doc_reasons(&mut reasons);
+        reasons
+    }
+
     pub(crate) fn append_doc_reasons(&self, reasons: &mut Vec<String>) {
         for reason in &self.doc_reasons {
             if !reasons.contains(reason) {
@@ -2432,54 +2491,64 @@ impl NormalizedScene {
             .unwrap_or(1.0)
     }
 
-    /// Fallibly compute full-layout closed loops, reserving working-set budget BEFORE allocation
-    /// and coalescing concurrent builds on the same scene via a per-scene single-flight lock.
+    /// A complete layer pass also produces the whole-layout geometry. A
+    /// whole-only pass cannot satisfy a subsequent layer request.
     pub fn try_closed_loops_all(&self) -> Result<&CachedAllLoops, String> {
-        if let Some(entry) = self.cached_all_loops.get() {
-            return Ok(&entry.loops);
-        }
-        let _init_guard = crate::cache_version::wait_for_key(&self.loops_init_lock)?;
-        if let Some(entry) = self.cached_all_loops.get() {
-            return Ok(&entry.loops);
-        }
-        let pre_bytes = self.estimate_loops_pre_bytes();
-        let pre_guard = crate::memory_budget::reserve("scene closed loops", pre_bytes)?;
-        let loops = compute_closed_loops_for_entities_budgeted(self, &[], None, None, false, false, true);
         crate::cache_version::check_cancelled()?;
-        let bytes = storage(&loops.rows)
-            + strings(&loops.degraded_reasons)
-            + storage(&loops.excluded_nonplot_layers)
-            + loops
-                .rows
-                .iter()
-                .map(|r| {
-                    storage(&r.vertices)
-                        + std::mem::size_of::<LoopOrigins>() + 2 * std::mem::size_of::<usize>()
-                        + storage(&r.origins.edges)
-                        + storage(&r.origins.contours)
-                        + storage(&r.origins.duplicates)
-                        + r.origins.cluster.as_ref().map_or(0, |_| std::mem::size_of::<ClusterEvidence>())
-                        + r.origins.touching_hole.as_ref().map_or(0, |_| std::mem::size_of::<TouchingHole>())
-                        + strings(&r.contained_texts)
-                        + strings(&r.source_layers)
-                        + r.layer_kind.capacity()
-                        + r.layer.capacity()
-                        + r.source.capacity()
-                })
-                .sum::<usize>();
-        drop(pre_guard);
+        let lookup = || self.cached_all_loops.get().or_else(|| self.cached_layer_loops.get());
+        if let Some(entry) = lookup() {
+            crate::cad_trace!("area.cache", "hit" => true, "layers" => false);
+            return Ok(&entry.loops);
+        }
+        let _guard = crate::cache_version::wait_for_key(&self.loops_init_lock)?;
+        if let Some(entry) = lookup() {
+            return Ok(&entry.loops);
+        }
+        let loops = self.solve_layout(false)?;
+        let bytes = loops.retained_bytes();
         let lease = crate::memory_budget::reserve_shared("cached closed loops", bytes)?;
-        if self
-            .cached_all_loops
-            .set(LeasedAllLoops {
-                loops,
-                _lease: lease,
-            })
-            .is_ok()
-        {
+        if self.cached_all_loops.set(LeasedAllLoops { loops, _lease: lease }).is_ok() {
             self.charge_lazy_view(bytes);
         }
         Ok(&self.cached_all_loops.get().unwrap().loops)
+    }
+
+    fn solve_layout(&self, layers: bool) -> Result<CachedAllLoops, String> {
+        crate::cad_trace!("area.cache", "hit" => false, "layers" => layers);
+        let bytes = estimate_loop_workspace(self.entities.iter(), layers);
+        let _workspace = crate::memory_budget::reserve("scene closed loops", bytes)?;
+        let work = if layers { LoopWork::LayersReserved } else { LoopWork::WholeReserved };
+        let loops = compute_closed_loops_with_all_opts_budgeted(
+            self, &[], None, None, false, false, work,
+        );
+        crate::cache_version::check_cancelled()?;
+        Ok(loops)
+    }
+
+    fn layer_loops(&self) -> Result<std::borrow::Cow<'_, CachedAllLoops>, String> {
+        use std::borrow::Cow;
+        crate::cache_version::check_cancelled()?;
+        if let Some(entry) = self.cached_layer_loops.get() {
+            crate::cad_trace!("area.cache", "hit" => true, "layers" => true);
+            return Ok(Cow::Borrowed(&entry.loops));
+        }
+        let _guard = crate::cache_version::wait_for_key(&self.loops_init_lock)?;
+        if let Some(entry) = self.cached_layer_loops.get() {
+            return Ok(Cow::Borrowed(&entry.loops));
+        }
+        let loops = self.solve_layout(true)?;
+        // A layer-only failure must never suppress a valid whole-layout answer.
+        if loops.degraded || loops.loops_incomplete || loops.total_net_area.is_none() {
+            return Ok(Cow::Owned(loops));
+        }
+        let bytes = loops.retained_bytes();
+        let Some(lease) = crate::memory_budget::try_shared(bytes) else {
+            return Ok(Cow::Owned(loops));
+        };
+        if self.cached_layer_loops.set(LeasedAllLoops { loops, _lease: lease }).is_ok() {
+            self.charge_lazy_view(bytes);
+        }
+        Ok(Cow::Borrowed(&self.cached_layer_loops.get().unwrap().loops))
     }
 
     /// Compatibility accessor. A transient failure must never initialize the scene cache.
@@ -3468,7 +3537,7 @@ impl<'a> BuildCtx<'a> {
                     EntityType::Ellipse(el) => m.project_ellipse(el),
                     _ => unreachable!(),
                 }?;
-                let geometry = conic_geometry(arc)?;
+                let geometry = conic_geometry(arc, &mut self.definitions.curves)?;
                 let bbox = geometry.bbox;
                 let rotation_deg = if matches!(e, EntityType::Ellipse(_)) {
                     arc.u.1.atan2(arc.u.0).to_degrees()
@@ -3485,22 +3554,22 @@ impl<'a> BuildCtx<'a> {
                 return Some(bbox);
             }
             EntityType::Spline(sp) => {
-                let xy = || crate::curves::trace_spline(sp, |p| {
+                let xy = |plans: &mut crate::curves::SplinePlans| plans.trace(sp, |p| {
                     let (x, y) = project(p);
                     acadrust::types::Vector3::new(x, y, 0.0)
                 });
                 let traced = if space == self.native_space {
-                    match crate::curves::trace_placed_spline(sp, world) {
+                    match self.definitions.curves.splines().placed(sp, world) {
                         Ok((trace, controls)) => {
                             *placed_parts = Some(controls);
                             Ok(trace)
                         }
                         // A vertical overflow need not invalidate a finite XY projection.
-                        Err("spline_nonfinite") => xy(),
+                        Err("spline_nonfinite") => xy(self.definitions.curves.splines()),
                         Err(reason) => Err(reason),
                     }
                 } else {
-                    xy()
+                    xy(self.definitions.curves.splines())
                 };
                 let trace = match traced {
                     Ok(trace) => trace,
@@ -4114,7 +4183,7 @@ impl<'a> BuildCtx<'a> {
                         if crate::mcp_stdio::request_cancelled() {
                             return None;
                         }
-                        let Some(geometry) = m.project_ellipse(el).and_then(conic_geometry) else {
+                        let Some(geometry) = m.project_ellipse(el).and_then(|arc| conic_geometry(arc, &mut self.definitions.curves)) else {
                             self.invalid_entities_skipped += 1;
                             continue;
                         };
@@ -5822,6 +5891,7 @@ fn build_scene_with_diagnostics(
         dim_samples,
         query_enrich: None,
         cached_all_loops: OnceLock::new(),
+        cached_layer_loops: OnceLock::new(),
         cached_canonical: OnceLock::new(),
         unavailable_canonical: OnceLock::new(),
         loops_init_lock: Mutex::new(()),
@@ -6021,9 +6091,7 @@ fn polygon_edges_intersect_bbox(poly: &[[f64; 2]], bbox: [f64; 4]) -> bool {
 /// drawing may contain `WIPEOUT` masks, `P1-D`).
 pub(crate) fn doc_has_any_wipeout_or_xref(doc: &CadDocument) -> bool {
     doc.block_records.iter().any(|br| {
-        br.flags.is_xref
-            || br.flags.is_xref_overlay
-            || !br.xref_path.trim().is_empty()
+        crate::fidelity_ext::is_xref_block(br)
             || br
                 .entity_handles
                 .iter()
@@ -6540,6 +6608,7 @@ fn entity_page<'a, Row>(
     let has_more = slice_start + returned < total;
     let degraded_reasons = query_input_reasons(scene);
     Ok(QueryResult {
+        snapshot_version: scene.snapshot_version.as_deref().map(str::to_owned),
         ok: true,
         active_layout: scene.active_layout.clone(),
         units: scene.units.clone(),
@@ -6943,6 +7012,7 @@ fn block_instance_page<'a, Row>(
     let has_more = slice_start + returned < total;
     let degraded_reasons = query_input_reasons(scene);
     BlockInstancesResult {
+        snapshot_version: scene.snapshot_version.as_deref().map(str::to_owned),
         ok: true,
         active_layout: scene.active_layout.clone(),
         units: scene.units.clone(),
@@ -9165,33 +9235,7 @@ fn canonical_contour_signature(local_pts: &[[f64; 2]], dedup_eps: f64) -> (u128,
     (hasher.digest128(), n)
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct LoopOverlaySummary {
-    pub overlay_error: OverlayError,
-    pub clip_area: Option<Result<source::ClipArea, &'static str>>,
-    #[cfg(test)]
-    traces: Vec<area_trace::Space>,
-    pub rows: Vec<ClosedLoopRow>,
-    pub total_net_area: Option<f64>,
-    pub total_gross_area: Option<f64>,
-    pub total_net_area_lower_bound: Option<f64>,
-    pub total_gross_area_lower_bound: Option<f64>,
-    pub area_certainty: AreaCertainty,
-    pub hatch_area: f64,
-    #[allow(dead_code)]
-    pub total_net_area_m2: Option<f64>,
-    pub overlay_shapes_count: usize,
-    pub open_segments_processed: usize,
-    pub stitched_open_cycles: usize,
-    pub by_layer_net_area: HashMap<String, f64>,
-    pub by_layer_certainty: HashMap<String, AreaCertainty>,
-    pub loops_incomplete: bool,
-    pub degraded: bool,
-    pub degraded_reasons: Vec<String>,
-    pub excluded_nonplot_layers: Vec<ExcludedNonplotLayer>,
-    pub gap_tol_applied: Option<f64>,
-    pub gap_snapped_count: usize,
-}
+pub(crate) type LoopOverlaySummary = CachedAllLoops;
 
 fn partition_disjoint_bbox_components(bboxes: &[[f64; 4]], pad_rel: f64) -> Vec<Vec<usize>> {
     partition_by_bounds(bboxes.len(), pad_rel, |i| bboxes[i])
@@ -10462,7 +10506,7 @@ fn union_area_of_level(
     nodes: &[&ContourNode],
     stats: &mut OverlayError,
     budget: &OverlayBudget,
-    #[cfg(test)] mut trace: Option<&mut area_trace::Component>,
+    #[cfg(test)] trace: Option<&mut area_trace::Component>,
     #[cfg(test)] depth: usize,
 ) -> Option<(f64, usize, bool)> {
     if nodes.is_empty() {
@@ -10473,85 +10517,7 @@ fn union_area_of_level(
         if let Some(t) = trace { t.record(depth, nodes, nodes[0].area, "single"); }
         return Some((nodes[0].area, 1, false));
     }
-    let mut total = 0.0;
-    let mut count = 0;
-    let mut used_curve_discretization = false;
-    for bbox_group in partition_by_bounds(nodes.len(), 0.0, |i| nodes[i].bbox) {
-        let subgroups = if bbox_group.len() <= 1 {
-            vec![bbox_group]
-        } else {
-            refine_overlapping_subgroups(nodes, &bbox_group)
-        };
-        for group in subgroups {
-            if group.len() == 1 {
-                #[cfg(test)]
-                if let Some(t) = trace.as_deref_mut() {
-                    t.record(depth, &[nodes[group[0]]], nodes[group[0]].area, "single");
-                }
-                total += nodes[group[0]].area;
-                count += 1;
-                continue;
-            }
-            let members: Vec<_> = group.iter().map(|&i| nodes[i]).collect();
-            let curved = members.iter().any(|n| n.is_curved || n.arc.is_some() || n.curve_segments.is_some());
-            used_curve_discretization |= curved;
-            let steps = compute_level_overlay_steps(&members);
-            if curved && !budget.charge(steps.estimated) {
-                return None;
-            }
-            let bound = curved.then(|| steps.sampling_bound(&members));
-            if let Some(bound) = bound {
-                crate::cad_trace!("area.union_sampling",
-                    "scope" => "same_depth_group_before_quantization",
-                    "rings" => members.len(), "disks" => members.iter().filter(|n| n.arc.is_some()).count(),
-                    "segmented" => members.iter().filter(|n| n.curve_segments.is_some()).count(),
-                    "recovered" => members.iter().filter(|n| n.sampled_bound.is_ok()).count(),
-                    "weighted" => steps.weighted.is_some(), "area_bound" => bound.ok(),
-                    "unavailable" => bound.err());
-            }
-            if steps.estimated > MAX_OVERLAY_CONIC_POINTS {
-                let (area, shapes) = batched_curve_union(&members, steps, MAX_OVERLAY_CONIC_POINTS, stats)?;
-                if let Some(bound) = bound { stats.sample(bound); }
-                #[cfg(test)]
-                if let Some(t) = trace.as_deref_mut() { t.record(depth, &members, area, "batch"); }
-                total += area;
-                count += shapes;
-                used_curve_discretization = true;
-                continue;
-            }
-            let mut point_budget = MAX_OVERLAY_CONIC_POINTS;
-            let mut raw = Vec::with_capacity(group.len());
-            for index in group {
-                let node = nodes[index];
-                let (pts, node_approx) =
-                    materialize_contour_node_for_overlay(node, steps, &mut point_budget)?;
-                used_curve_discretization |= node_approx;
-                raw.push(pts);
-            }
-            let mut group_stats = OverlayError::default();
-            let (sampled, shapes) = solve_components(raw, acadrust::entities::HatchStyleType::Ignore,
-                |bb, _| group_stats.local_grid(bb));
-            // A pair of faces can share an extremal vertex without sharing any
-            // interior. Keep integrated areas there, and the solver's shape count.
-            let area = match members.as_slice() {
-                [a, b] if a.is_curved && b.is_curved
-                    && a.arc.is_none() && b.arc.is_none()
-                    && a.curve_segments.is_none() && b.curve_segments.is_none()
-                    && (0..2).any(|axis| a.bbox[axis + 2] <= b.bbox[axis]
-                        || b.bbox[axis + 2] <= a.bbox[axis]) => a.area + b.area,
-                _ => {
-                    if let Some(bound) = bound { group_stats.sample(bound); }
-                    stats.merge(group_stats, 1.);
-                    sampled
-                }
-            };
-            #[cfg(test)]
-            if let Some(t) = trace.as_deref_mut() { t.record(depth, &members, area, "union"); }
-            total += area;
-            count += shapes;
-        }
-    }
-    Some((total, count, used_curve_discretization))
+    overlay_groups::evaluate(nodes, stats, budget, #[cfg(test)] trace, #[cfg(test)] depth)
 }
 
 /// Partition arbitrary world-coordinate contours into disjoint BBox connected components,
@@ -10639,7 +10605,8 @@ fn partitioned_area_indices(
         (result, local, #[cfg(test)] detail)
     };
     let results: Vec<_> = if comps.len() >= 2 && input_count >= 128 {
-        comps.into_par_iter().map(eval_comp).collect()
+        let request = crate::mcp_stdio::RequestContext::capture();
+        comps.into_par_iter().map(|comp| request.run(|| eval_comp(comp))).collect()
     } else {
         comps.into_iter().map(eval_comp).collect()
     };
@@ -10829,6 +10796,7 @@ mod curve_check;
 mod loop_measure;
 mod overlay_error;
 use overlay_error::OverlayError;
+mod overlay_groups;
 mod overlay_budget;
 use overlay_budget::OverlayBudget;
 mod arc_overlap;
@@ -10839,50 +10807,48 @@ mod polygonize;
 mod stitch;
 use stitch::stitch_open_segments_for_space;
 
-pub(crate) fn compute_closed_loops_with_gap_tol(
-    scene: &NormalizedScene,
+pub(crate) fn compute_closed_loops_with_gap_tol<'a>(
+    scene: &'a NormalizedScene,
     layers: &[String],
     bbox_filter: Option<[f64; 4]>,
     gap_tol_opt: Option<f64>,
-) -> LoopOverlaySummary {
-    compute_closed_loops_with_gap_tol_opts(scene, layers, bbox_filter, gap_tol_opt, false)
+) -> std::borrow::Cow<'a, LoopOverlaySummary> {
+    measure_geometry(scene, layers, bbox_filter, gap_tol_opt, false, false, false)
 }
 
-pub(crate) fn compute_closed_loops_with_gap_tol_opts(
-    scene: &NormalizedScene,
-    layers: &[String],
-    bbox_filter: Option<[f64; 4]>,
-    gap_tol_opt: Option<f64>,
-    include_nonplot_layers: bool,
-) -> LoopOverlaySummary {
-    compute_closed_loops_with_all_opts_budgeted(
-        scene,
-        layers,
-        bbox_filter,
-        gap_tol_opt,
-        include_nonplot_layers,
-        false,
-        LoopWork::Whole,
-    )
-}
-
-pub(crate) fn compute_closed_loops_with_all_opts(
-    scene: &NormalizedScene,
+pub(crate) fn compute_closed_loops_with_all_opts<'a>(
+    scene: &'a NormalizedScene,
     layers: &[String],
     bbox_filter: Option<[f64; 4]>,
     gap_tol_opt: Option<f64>,
     include_nonplot_layers: bool,
     include_occluded: bool,
-) -> LoopOverlaySummary {
-    compute_closed_loops_with_all_opts_budgeted(
-        scene,
-        layers,
-        bbox_filter,
-        gap_tol_opt,
-        include_nonplot_layers,
-        include_occluded,
-        LoopWork::WithLayers,
-    )
+) -> std::borrow::Cow<'a, LoopOverlaySummary> {
+    measure_geometry(scene, layers, bbox_filter, gap_tol_opt, include_nonplot_layers, include_occluded, true)
+}
+
+fn measure_geometry<'a>(
+    scene: &'a NormalizedScene,
+    layers: &[String],
+    bbox: Option<[f64; 4]>,
+    gap: Option<f64>,
+    nonplot: bool,
+    occluded: bool,
+    per_layer: bool,
+) -> std::borrow::Cow<'a, LoopOverlaySummary> {
+    use std::borrow::Cow;
+    if layers.is_empty() && bbox.is_none() && gap.is_none() && !nonplot && !occluded {
+        let result = if per_layer {
+            scene.layer_loops()
+        } else {
+            scene.try_closed_loops_all().map(Cow::Borrowed)
+        };
+        return result.unwrap_or_else(|reason| Cow::Owned(CachedAllLoops::unavailable(reason)));
+    }
+    Cow::Owned(compute_closed_loops_with_all_opts_budgeted(
+        scene, layers, bbox, gap, nonplot, occluded,
+        if per_layer { LoopWork::WithLayers } else { LoopWork::Whole },
+    ))
 }
 
 struct ClosedContourInput<'a> {
@@ -11447,6 +11413,7 @@ fn collect_scene_area_inputs<'a>(
 enum LoopWork {
     Whole,
     WholeReserved,
+    LayersReserved,
     WithLayers,
     NativePaper(Vec<usize>),
 }
@@ -11484,8 +11451,8 @@ fn compute_closed_loops_with_all_opts_budgeted(
     work: LoopWork,
 ) -> LoopOverlaySummary {
     let native_paper = matches!(work, LoopWork::NativePaper(_));
-    let compute_per_layer = native_paper || work == LoopWork::WithLayers;
-    let reserved = work == LoopWork::WholeReserved;
+    let compute_per_layer = native_paper || matches!(work, LoopWork::WithLayers | LoopWork::LayersReserved);
+    let reserved = matches!(work, LoopWork::WholeReserved | LoopWork::LayersReserved);
     let norm_bbox = bbox_filter.map(normalize_bbox);
     let cont_axes = norm_bbox.map(bbox_axis_eps);
 
@@ -11984,7 +11951,8 @@ fn compute_closed_loops_with_all_opts_budgeted(
                     (key, net * inv_scale2, partial, curved)
                 };
                 let layer_nets: Vec<_> = if entries.len() >= 2 && whole_len >= 128 {
-                    entries.into_par_iter().map(evaluate).collect()
+                    let request = crate::mcp_stdio::RequestContext::capture();
+                    entries.into_par_iter().map(|entry| request.run(|| evaluate(entry))).collect()
                 } else {
                     entries.into_iter().map(evaluate).collect()
                 };
@@ -12224,53 +12192,10 @@ fn compute_closed_loops_for_entities_with_gap_tol(
     include_nonplot_layers: bool,
     include_occluded: bool,
 ) -> CachedAllLoops {
-    compute_closed_loops_for_entities_budgeted(
-        scene,
-        layers,
-        bbox_filter,
-        gap_tol_opt,
-        include_nonplot_layers,
-        include_occluded,
-        false,
+    compute_closed_loops_with_all_opts_budgeted(
+        scene, layers, bbox_filter, gap_tol_opt, include_nonplot_layers, include_occluded,
+        LoopWork::Whole,
     )
-}
-
-fn compute_closed_loops_for_entities_budgeted(
-    scene: &NormalizedScene,
-    layers: &[String],
-    bbox_filter: Option<[f64; 4]>,
-    gap_tol_opt: Option<f64>,
-    include_nonplot_layers: bool,
-    include_occluded: bool,
-    already_reserved: bool,
-) -> CachedAllLoops {
-    let sum = compute_closed_loops_with_all_opts_budgeted(
-        scene,
-        layers,
-        bbox_filter,
-        gap_tol_opt,
-        include_nonplot_layers,
-        include_occluded,
-        if already_reserved { LoopWork::WholeReserved } else { LoopWork::Whole },
-    );
-    CachedAllLoops {
-        overlay_error: sum.overlay_error,
-        #[cfg(test)]
-        traces: sum.traces,
-        rows: sum.rows,
-        total_net_area: sum.total_net_area,
-        total_gross_area: sum.total_gross_area,
-        total_net_area_lower_bound: sum.total_net_area_lower_bound,
-        total_gross_area_lower_bound: sum.total_gross_area_lower_bound,
-        area_certainty: sum.area_certainty,
-        hatch_area: sum.hatch_area,
-        loops_incomplete: sum.loops_incomplete,
-        degraded: sum.degraded,
-        degraded_reasons: sum.degraded_reasons,
-        excluded_nonplot_layers: sum.excluded_nonplot_layers,
-        gap_tol_applied: sum.gap_tol_applied,
-        gap_snapped_count: sum.gap_snapped_count,
-    }
 }
 
 /// Extract closed loops from an already-built `NormalizedScene` (default excludes non-plotting layers).
@@ -16359,6 +16284,44 @@ mod tests {
     }
 
     #[test]
+    fn layer_pass_coalesces_and_supplies_whole_without_leaking_filters() {
+        let mut doc = CadDocument::new();
+        for (layer, x) in [("A", 0.), ("B", 20.)] {
+            let mut p = LwPolyline::new();
+            p.common.layer = layer.into();
+            p.is_closed = true;
+            for [u, v] in [[x, 0.], [x+10., 0.], [x+10., 10.], [x, 10.]] {
+                p.add_point(Vector2::new(u, v));
+            }
+            doc.add_entity(EntityType::LwPolyline(p)).unwrap();
+        }
+        let scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+        crate::memory_budget::with_test_limit(1, || {
+            assert!(scene.layer_loops().is_err());
+        });
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            let workers = (0..4).map(|_| scope.spawn(|| {
+                barrier.wait();
+                let view = scene.layer_loops().unwrap();
+                assert_eq!(view.total_net_area, Some(200.));
+                assert_eq!(view.by_layer_net_area["a"], 100.);
+                view.rows.as_ptr() as usize
+            })).collect::<Vec<_>>();
+            for worker in workers {
+                let addr = worker.join().unwrap();
+                assert_eq!(addr, scene.try_closed_loops_all().unwrap().rows.as_ptr() as usize);
+            }
+        });
+        let local = compute_closed_loops_with_all_opts(&scene, &["A".into()], None, None, false, false);
+        assert_eq!(local.total_net_area, Some(100.));
+        assert!(!local.by_layer_net_area.contains_key("b"));
+        let audit = compute_closed_loops_with_gap_tol(&scene, &[], None, None);
+        assert_eq!(audit.total_net_area, Some(200.));
+        assert_eq!(audit.rows.len(), 2);
+    }
+
+    #[test]
     fn measure_snapshot_restores_parent_and_rejects_replacement() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("host.dxf");
@@ -16431,7 +16394,7 @@ mod tests {
                 center: (0., 0.), u: (3. * c, 4. * c), v: (3. * s, 4. * s),
                 start: phase + 0.3, sweep: TAU,
             };
-            let e = conic_geometry(arc).unwrap();
+            let e = conic_geometry(arc, &mut Default::default()).unwrap();
             assert!((e.length - 20.).abs() < 1e-12);
             assert!((length_in_rect(&e, [-3.1, -5., 0., 5.]) - 10.).abs() < 1e-12);
         }

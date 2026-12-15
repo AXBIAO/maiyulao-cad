@@ -18,10 +18,11 @@ use acadrust::{
 };
 use serde::{Deserialize, Serialize};
 use std::f64::consts::TAU;
+#[cfg(test)]
 use std::fs;
 use std::path::Path;
 
-mod conservation;
+use crate::writeback::{inspect_dwg_write_losses, same_target_path, publish_annotation, writeback_differences, enforce_writeback_publication_gate, same_review};
 
 // ===========================================================================
 // 1. DRAWING ENGINEERING HYGIENE (`compute_health_rs`)
@@ -54,6 +55,8 @@ pub struct DrawingHealthReport {
     pub summary: String,
     #[serde(default)]
     pub has_title_block: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub paper_title_block_layouts: Vec<String>,
     #[serde(default)]
     pub missing_shx_fonts: Vec<String>,
     #[serde(default)]
@@ -68,6 +71,7 @@ struct HealthInputs<'a> {
     table_count: usize,
     has_bbox: bool,
     has_title_block: bool,
+    paper_title_block_layouts: Vec<&'a str>,
     design_notes_empty: bool,
     needs_oda_fallback: bool,
     oda_fallback_reason: Option<&'a str>,
@@ -201,7 +205,7 @@ fn evaluate_health_inputs(inputs: &HealthInputs<'_>) -> DrawingHealthReport {
             });
         }
 
-        if !inputs.has_title_block && inputs.text_count >= 20 {
+        if !inputs.has_title_block && inputs.paper_title_block_layouts.is_empty() && inputs.text_count >= 20 {
             advisories.push("no_title_block_detected".to_string());
             findings.push(HealthFinding {
                 code: "MISSING_TITLE_BLOCK".to_string(),
@@ -302,6 +306,7 @@ fn evaluate_health_inputs(inputs: &HealthInputs<'_>) -> DrawingHealthReport {
         findings,
         summary,
         has_title_block: inputs.has_title_block,
+        paper_title_block_layouts: inputs.paper_title_block_layouts.iter().map(|s| s.to_string()).collect(),
         missing_shx_fonts: inputs.missing_shx_fonts.clone(),
         advisories,
     }
@@ -464,6 +469,18 @@ fn collect_doc_hygiene_counts(
     }
 }
 
+fn paper_titles(inspect: &InspectOutput) -> Vec<&str> {
+    inspect.paper_layouts_summary.iter()
+        .filter(|p| p.title_block.is_some())
+        .map(|p| p.name.as_str())
+        .collect()
+}
+
+fn design_notes_missing(inspect: &InspectOutput) -> bool {
+    inspect.design_notes.is_empty()
+        && inspect.paper_layouts_summary.iter().all(|p| p.design_notes_count == 0)
+}
+
 fn evaluate_health_from_inspect(
     file: &str,
     inspect: &InspectOutput,
@@ -501,7 +518,8 @@ fn evaluate_health_from_inspect(
         table_count,
         has_bbox: inspect.bbox.is_some(),
         has_title_block: inspect.title_block.is_some(),
-        design_notes_empty: inspect.design_notes.is_empty(),
+        paper_title_block_layouts: paper_titles(inspect),
+        design_notes_empty: design_notes_missing(inspect),
         needs_oda_fallback: inspect.needs_oda_fallback,
         oda_fallback_reason: inspect.oda_fallback_reason.as_deref(),
         overridden_dim_count,
@@ -723,7 +741,13 @@ fn health_for_scope(
         table_count,
         has_bbox: inspect.bbox.is_some() && vis_filtered > 0,
         has_title_block: inspect.title_block.is_some(),
-        design_notes_empty: filtered_design_notes_empty,
+        paper_title_block_layouts: paper_titles(&inspect),
+        design_notes_empty: if nb.is_some() {
+            filtered_design_notes_empty
+                && inspect.paper_layouts_summary.iter().all(|p| p.design_notes_count == 0)
+        } else {
+            design_notes_missing(&inspect)
+        },
         needs_oda_fallback: inspect.needs_oda_fallback,
         oda_fallback_reason: inspect.oda_fallback_reason.as_deref(),
         overridden_dim_count,
@@ -778,35 +802,7 @@ pub struct AnnotateReviewOutcome {
     pub degraded_reasons: Vec<String>,
 }
 
-fn same_target_path(input: &Path, output: &Path) -> bool {
-    if input == output {
-        return true;
-    }
-    #[cfg(unix)]
-    if let (Ok(a), Ok(b)) = (input.metadata(), output.metadata()) {
-        use std::os::unix::fs::MetadataExt;
-        if a.dev() == b.dev() && a.ino() == b.ino() {
-            return true;
-        }
-    }
-    let Ok(in_canon) = input.canonicalize() else {
-        return false;
-    };
-    if let Ok(out_canon) = output.canonicalize() {
-        return in_canon == out_canon;
-    }
-    if let (Some(parent), Some(name)) = (output.parent(), output.file_name()) {
-        let parent_dir = if parent.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            parent
-        };
-        if let Ok(parent_canon) = parent_dir.canonicalize() {
-            return parent_canon.join(name) == in_canon;
-        }
-    }
-    false
-}
+
 
 fn severity_color(severity: Option<&str>) -> Color {
     match severity.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
@@ -1025,127 +1021,10 @@ fn stagger_overlapping_callouts(notes: &mut [CalloutPlacement], bbox: (f64, f64,
     }
 }
 
-/// Non-destructively clone `input_path`, draw AI revision-cloud callouts on a dedicated layer,
-/// and write an ASCII DXF to `out_dxf_path` (strictly refusing to overwrite `input_path`).
-///
-/// Convenience wrapper using `layout = "auto"` and `auto_rotate = true`.
 /// Strip custom/architecture/unknown entities and objects that `acadrust::DwgWriter`
 /// cannot encode for `doc.version` (e.g., `DATATABLE`, plugin dictionaries, or raw records
 /// from an older DWG version after upgrading to `AC1027`), and purge their dangling handle
 /// references from parent `Dictionary` objects and `BlockRecord` entity lists.
-/// Non-destructively inspect which entities/objects in `doc` cannot be encoded cleanly
-/// by `acadrust::DwgWriter` at `target_ver` without being stripped.
-fn inspect_dwg_write_losses(
-    doc: &CadDocument,
-    target_ver: DxfVersion,
-) -> (Vec<(acadrust::Handle, String)>, Vec<(acadrust::Handle, String)>) {
-    use acadrust::entities::ExtendedEntityData;
-    use acadrust::objects::{BlockPropertiesTableValue, DynamicBlockData, ObjectType};
-
-    let ver = target_ver;
-    let mut bad_entities: Vec<(acadrust::Handle, String)> = Vec::new();
-    for e in doc.entities() {
-        let h = e.common().handle;
-        let bad_reason: Option<String> = match e {
-            EntityType::Unknown(u) => {
-                if u.raw_dwg_data.is_none()
-                    || u.dwg_source_version.is_some_and(|v| v != ver)
-                    || ver == DxfVersion::AC1009
-                {
-                    Some(format!("custom entity {} (handle {:X})", u.dxf_name, h.value()))
-                } else {
-                    None
-                }
-            }
-            EntityType::Extended(ext) => match &ext.data {
-                ExtendedEntityData::Arch(d) => {
-                    if d.raw_dwg_data.is_none()
-                        || d.dwg_source_version.is_some_and(|v| v != ver)
-                        || ver == DxfVersion::AC1009
-                    {
-                        Some(format!("Arch entity {} (handle {:X})", d.dxf_name, h.value()))
-                    } else {
-                        None
-                    }
-                }
-                ExtendedEntityData::Format(d) => {
-                    if d.raw_dwg_data.is_none()
-                        || d.raw_dwg_version.is_some_and(|v| v != ver)
-                        || ver == DxfVersion::AC1009
-                    {
-                        Some(format!("SPDS format entity (handle {:X})", h.value()))
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            },
-            _ => None,
-        };
-        if let Some(r) = bad_reason {
-            bad_entities.push((h, r));
-        }
-    }
-
-    let mut bad_objects: Vec<(acadrust::Handle, String)> = Vec::new();
-    for (h, obj) in crate::iter_object_entries_deterministic(doc) {
-        let bad_reason: Option<String> = match obj {
-            ObjectType::Unknown {
-                type_name,
-                raw_dwg_data,
-                raw_dwg_version,
-                ..
-            } => {
-                if raw_dwg_data.is_none()
-                    || raw_dwg_version.is_some_and(|v| v != ver)
-                    || ver == DxfVersion::AC1009
-                {
-                    Some(format!("custom object {} (handle {:X})", type_name, h.value()))
-                } else {
-                    None
-                }
-            }
-            ObjectType::Arch(a) => {
-                if a.raw_dwg_data.is_none()
-                    || a.raw_dwg_version.is_some_and(|v| v != ver)
-                    || ver == DxfVersion::AC1009
-                {
-                    Some(format!("Arch object {} (handle {:X})", a.dxf_name, h.value()))
-                } else {
-                    None
-                }
-            }
-            ObjectType::DynamicBlock(val) => {
-                if let DynamicBlockData::PropertiesTable(tbl) = &val.data {
-                    let supported = tbl.fields.iter().all(|field| {
-                        matches!(
-                            (field.code, &field.value),
-                            (90..=99, BlockPropertiesTableValue::Integer(_))
-                                | (170..=179, BlockPropertiesTableValue::Integer(_))
-                                | (290..=299, BlockPropertiesTableValue::Boolean(_))
-                                | (140..=149, BlockPropertiesTableValue::Real(_))
-                                | (300..=309, BlockPropertiesTableValue::Text(_))
-                                | (340..=349, BlockPropertiesTableValue::Handle(_))
-                        )
-                    });
-                    if !supported {
-                        Some(format!("DynamicBlock PropertiesTable (handle {:X})", h.value()))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        };
-        if let Some(r) = bad_reason {
-            bad_objects.push((h, r));
-        }
-    }
-    (bad_entities, bad_objects)
-}
-
 pub fn sanitize_doc_for_dwg_write(doc: &mut CadDocument) -> (usize, Vec<String>) {
     use acadrust::objects::ObjectType;
     use std::collections::HashSet;
@@ -1193,389 +1072,6 @@ pub fn sanitize_doc_for_dwg_write(doc: &mut CadDocument) -> (usize, Vec<String>)
     (total_omitted, warnings)
 }
 
-fn collect_known_handles(doc: &CadDocument) -> std::collections::HashSet<acadrust::Handle> {
-    let mut handles = std::collections::HashSet::new();
-    for h in doc.objects.keys() {
-        if !h.is_null() {
-            handles.insert(*h);
-        }
-    }
-    for br in doc.block_records.iter() {
-        for h in [br.handle, br.block_entity_handle, br.block_end_handle] {
-            if !h.is_null() {
-                handles.insert(h);
-            }
-        }
-        for &eh in &br.entity_handles {
-            if !eh.is_null() {
-                handles.insert(eh);
-            }
-        }
-    }
-    for e in doc.entities() {
-        let h = e.common().handle;
-        if !h.is_null() {
-            handles.insert(h);
-        }
-        if let Some(ins) = cad_kernel::as_insert(e) {
-            for attr in &ins.attributes {
-                if !attr.common.handle.is_null() {
-                    handles.insert(attr.common.handle);
-                }
-            }
-            if let Some(sh) = ins.seqend_handle.filter(|h| !h.is_null()) {
-                handles.insert(sh);
-            }
-        } else {
-            match e {
-                EntityType::Polyline2D(p) => {
-                    for v in &p.vertices {
-                        if !v.handle.is_null() {
-                            handles.insert(v.handle);
-                        }
-                    }
-                    if let Some(sh) = p.seqend_handle.filter(|h| !h.is_null()) {
-                        handles.insert(sh);
-                    }
-                }
-                EntityType::Polyline3D(p) => {
-                    for v in &p.vertices {
-                        if !v.handle.is_null() {
-                            handles.insert(v.handle);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    for r in doc.layers.iter() {
-        handles.insert(r.handle);
-    }
-    for r in doc.line_types.iter() {
-        handles.insert(r.handle);
-    }
-    for r in doc.text_styles.iter() {
-        handles.insert(r.handle);
-    }
-    for r in doc.dim_styles.iter() {
-        handles.insert(r.handle);
-    }
-    for r in doc.app_ids.iter() {
-        handles.insert(r.handle);
-    }
-    for r in doc.views.iter() {
-        handles.insert(r.handle);
-    }
-    for r in doc.vports.iter() {
-        handles.insert(r.handle);
-    }
-    for r in doc.ucss.iter() {
-        handles.insert(r.handle);
-    }
-    for th in [
-        doc.layers.handle(),
-        doc.line_types.handle(),
-        doc.text_styles.handle(),
-        doc.dim_styles.handle(),
-        doc.app_ids.handle(),
-        doc.views.handle(),
-        doc.vports.handle(),
-        doc.ucss.handle(),
-        doc.block_records.handle(),
-    ] {
-        if !th.is_null() {
-            handles.insert(th);
-        }
-    }
-    handles.remove(&acadrust::Handle::NULL);
-    handles
-}
-
-fn classify_xdata_diff(
-    owner_label: &str,
-    expected: &acadrust::xdata::ExtendedData,
-    actual: &acadrust::xdata::ExtendedData,
-    known_handles: &std::collections::HashSet<acadrust::Handle>,
-    dangling_zeroed: &mut Vec<String>,
-    live_handle_lost: &mut Vec<String>,
-    other_xdata: &mut usize,
-) {
-    use acadrust::xdata::XDataValue;
-    for rec in expected.records() {
-        let Some(saved) = actual.get_record(&rec.application_name) else {
-            *other_xdata += 1;
-            continue;
-        };
-        if saved == rec {
-            continue;
-        }
-        // Layer `AcCmTransparency` raw 0 (default opaque) canonicalizes to `Transparency::OPAQUE`
-        // (`0x020000FF`) on write while `Layer::transparency` itself is checked explicitly below.
-        if rec.application_name.eq_ignore_ascii_case("AcCmTransparency")
-            && rec.values.as_slice() == [XDataValue::Integer32(0)]
-            && saved.values.as_slice()
-                == [XDataValue::Integer32(acadrust::types::Transparency::OPAQUE.to_dxf_value())]
-        {
-            continue;
-        }
-        if saved.values.len() != rec.values.len() {
-            *other_xdata += 1;
-            continue;
-        }
-        let mut only_zeroed_handles = true;
-        let mut local_dangling: Vec<u64> = Vec::new();
-        let mut local_live: Vec<u64> = Vec::new();
-        for (a, b) in rec.values.iter().zip(&saved.values) {
-            if a == b {
-                continue;
-            }
-            match (a, b) {
-                (XDataValue::Handle(h_exp), XDataValue::Handle(h_act))
-                    if !h_exp.is_null() && h_act.is_null() =>
-                {
-                    if known_handles.contains(h_exp) {
-                        local_live.push(h_exp.value());
-                    } else {
-                        local_dangling.push(h_exp.value());
-                    }
-                }
-                _ => {
-                    only_zeroed_handles = false;
-                    break;
-                }
-            }
-        }
-        if only_zeroed_handles && (!local_dangling.is_empty() || !local_live.is_empty()) {
-            for h in local_dangling {
-                dangling_zeroed.push(format!("{owner_label} {} 0x{h:X}->0", rec.application_name));
-            }
-            for h in local_live {
-                live_handle_lost.push(format!("{owner_label} {} 0x{h:X}->0", rec.application_name));
-            }
-        } else {
-            *other_xdata += 1;
-        }
-    }
-}
-
-/// Compare the document after intentional changes with a fresh, uncached read.
-/// Do not use entity counts alone: losing XDATA can leave counts unchanged.
-fn writeback_differences(expected: &CadDocument, actual: &CadDocument) -> Vec<String> {
-    let mut issues = Vec::new();
-    let known_handles = collect_known_handles(expected);
-    if expected.version != actual.version {
-        issues.push(format!("version({:?}->{:?})", expected.version, actual.version));
-    }
-    if expected.header.insertion_units != actual.header.insertion_units {
-        issues.push("insertion_units".into());
-    }
-    let layouts = crate::collect_layouts(actual);
-    if crate::collect_layouts(expected).iter().any(|(name, _)| {
-        !layouts.iter().any(|(out, _)| out.eq_ignore_ascii_case(name))
-    }) {
-        issues.push("layouts".into());
-    }
-    let mut layers_missing = 0usize;
-    let mut layers_changed = 0usize;
-    for l in expected.layers.iter() {
-        let Some(saved) = actual.layers.get(&l.name) else {
-            layers_missing += 1;
-            continue;
-        };
-        if l.is_frozen() != saved.is_frozen()
-            || l.is_off() != saved.is_off()
-            || l.is_locked() != saved.is_locked()
-            || l.is_plottable != saved.is_plottable
-            || l.color != saved.color
-            || l.transparency != saved.transparency
-        {
-            layers_changed += 1;
-        }
-    }
-    if layers_missing > 0 {
-        issues.push("layers".into());
-    }
-    if layers_changed > 0 {
-        issues.push(format!("layer_props({layers_changed})"));
-    }
-    if expected.app_ids.iter().any(|a| !actual.app_ids.contains(&a.name)) {
-        issues.push("appids".into());
-    }
-    if expected.dim_styles.iter().any(|s| !actual.dim_styles.contains(&s.name)) {
-        issues.push("dim_styles".into());
-    }
-    let mut blocks = 0usize;
-    let mut xrefs = 0usize;
-    let mut block_content = conservation::Changes::default();
-    for br in expected.block_records.iter() {
-        let Some(saved) = actual.block_records.get(&br.name) else {
-            blocks += 1;
-            continue;
-        };
-        if br.handle != saved.handle || br.entity_handles != saved.entity_handles
-            || !conservation::near(br.base_point, saved.base_point)
-        {
-            block_content.record(br.handle);
-        }
-        if br.xref_path != saved.xref_path
-            || br.flags.is_xref != saved.flags.is_xref
-            || br.flags.is_xref_overlay != saved.flags.is_xref_overlay
-        {
-            xrefs += 1;
-        }
-    }
-    block_content.report("block_content", &mut issues);
-    let mut extra = conservation::Changes::default();
-    for e in actual.entities() {
-        if expected.get_entity(e.common().handle).is_none() {
-            extra.record(e.common().handle);
-        }
-    }
-    extra.report("unexpected_entities", &mut issues);
-    let mut missing = conservation::Changes::default();
-    let mut common = conservation::Changes::default();
-    let mut geometry = conservation::Changes::default();
-    let mut attributes = conservation::Changes::default();
-    let mut dangling_xdata: Vec<String> = Vec::new();
-    let mut live_xdata_lost: Vec<String> = Vec::new();
-    let mut other_xdata = 0usize;
-    let mut dstyle = 0usize;
-    for e in expected.entities() {
-        let handle = e.common().handle;
-        let Some(saved) = actual.get_entity(handle) else {
-            missing.record(handle);
-            continue;
-        };
-        if crate::dxftype_name(e) != crate::dxftype_name(saved)
-            || !conservation::same_common(e.common(), saved.common())
-        {
-            common.record(handle);
-        }
-        if !conservation::same_payload(e, saved) {
-            geometry.record(handle);
-        }
-        if !conservation::same_attributes(e, saved) {
-            attributes.record(handle);
-        }
-        classify_xdata_diff(
-            &format!("entity {:X}", handle.value()),
-            &e.common().extended_data,
-            &saved.common().extended_data,
-            &known_handles,
-            &mut dangling_xdata,
-            &mut live_xdata_lost,
-            &mut other_xdata,
-        );
-        if let (Some(a), Some(b)) = (cad_kernel::as_insert(e), cad_kernel::as_insert(saved)) {
-            for attr_a in &a.attributes {
-                if attr_a.common.extended_data.is_empty() {
-                    continue;
-                }
-                let matched_b = b
-                    .attributes
-                    .iter()
-                    .find(|x| x.common.handle == attr_a.common.handle);
-                if let Some(attr_b) = matched_b {
-                    classify_xdata_diff(
-                        &format!("attrib {:X}", attr_a.common.handle.value()),
-                        &attr_a.common.extended_data,
-                        &attr_b.common.extended_data,
-                        &known_handles,
-                        &mut dangling_xdata,
-                        &mut live_xdata_lost,
-                        &mut other_xdata,
-                    );
-                } else {
-                    other_xdata += 1;
-                }
-            }
-        }
-        if let (EntityType::Dimension(a), EntityType::Dimension(b)) = (e, saved) {
-            if a.base().style_name != b.base().style_name
-                || crate::dimensions_scale::resolve_dim_style_overrides(expected, a)
-                    != crate::dimensions_scale::resolve_dim_style_overrides(actual, b)
-            {
-                dstyle += 1;
-            }
-        }
-    }
-    missing.report("missing_entities", &mut issues);
-    common.report("entity_properties", &mut issues);
-    geometry.report("entity_geometry", &mut issues);
-    attributes.report("entity_attributes", &mut issues);
-    let actual_known_handles = collect_known_handles(actual);
-    let mut obj_xdata_keys: Vec<acadrust::Handle> = expected.object_xdata.keys().copied().collect();
-    obj_xdata_keys.sort_by_key(|h| h.value());
-    for h in obj_xdata_keys {
-        if !actual_known_handles.contains(&h) {
-            continue;
-        }
-        let Some(exp_xd) = expected.object_xdata.get(&h) else {
-            continue;
-        };
-        if exp_xd.is_empty() {
-            continue;
-        }
-        let empty = acadrust::xdata::ExtendedData::default();
-        let act_xd = actual.object_xdata.get(&h).unwrap_or(&empty);
-        classify_xdata_diff(
-            &format!("object {:X}", h.value()),
-            exp_xd,
-            act_xd,
-            &known_handles,
-            &mut dangling_xdata,
-            &mut live_xdata_lost,
-            &mut other_xdata,
-        );
-    }
-    let mut objects_missing = 0usize;
-    for (h, obj) in crate::iter_object_entries_deterministic(expected) {
-        if expected.is_unwritten_object(obj) {
-            continue;
-        }
-        if !actual.objects.contains_key(&h) {
-            objects_missing += 1;
-        }
-    }
-    for (name, count) in [
-        ("blocks", blocks),
-        ("xrefs", xrefs),
-        ("objects", objects_missing),
-        ("xdata", other_xdata),
-        ("dstyle", dstyle),
-    ] {
-        if count > 0 {
-            issues.push(format!("{name}({count})"));
-        }
-    }
-    if !live_xdata_lost.is_empty() {
-        let sample = live_xdata_lost
-            .iter()
-            .take(3)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join("; ");
-        issues.push(format!(
-            "xdata_live_handle_lost({}: {sample})",
-            live_xdata_lost.len()
-        ));
-    }
-    if !dangling_xdata.is_empty() {
-        let sample = dangling_xdata
-            .iter()
-            .take(3)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join("; ");
-        issues.push(format!(
-            "xdata_dangling_handle_zeroed({}: {sample})",
-            dangling_xdata.len()
-        ));
-    }
-    issues
-}
-
 /// Verify all three generated entities and the layout where they were written.
 fn verify_review_entities(
     expected: &CadDocument,
@@ -1595,7 +1091,7 @@ fn verify_review_entities(
         let Some(entity) = reread.get_entity(handle) else {
             return Err("Review entity missing on readback".into());
         };
-        let valid = expected.get_entity(handle).is_some_and(|e| conservation::same_review(e, entity));
+        let valid = expected.get_entity(handle).is_some_and(|e| same_review(e, entity));
         if !valid || entity.common().layer != layer || entity.common().owner_handle != *record {
             return Err(format!("Review entity readback mismatch at handle {handle}"));
         }
@@ -1603,79 +1099,8 @@ fn verify_review_entities(
     Ok(())
 }
 
-/// Centralized publication gate executed BEFORE atomic target replacement (`persist`).
-/// Any fidelity degradation (XREF resolution change, metadata loss, omitted records, proxy
-/// format substitutions, version upgrade, or DWG diagnostics) uniformly refuses publication
-/// when `strict_lossless` is enabled, keeping any pre-existing target untouched.
-fn enforce_writeback_publication_gate(
-    out_p: &Path,
-    strict_lossless: bool,
-    is_dwg_out: bool,
-    allow_lossy_dwg: bool,
-    degraded_reasons: &[String],
-    readback_issues: &[String],
-) -> Result<(), String> {
-    if strict_lossless && (!degraded_reasons.is_empty() || !readback_issues.is_empty()) {
-        let mut all_reasons: Vec<String> = degraded_reasons.to_vec();
-        if !readback_issues.is_empty() {
-            all_reasons.push(format!("readback_diff({})", readback_issues.join(", ")));
-        }
-        return Err(format!(
-            "LOSSY_WRITE_REFUSED: refusing to publish '{}' under --strict-lossless ({}).",
-            out_p.display(),
-            all_reasons.join("; ")
-        ));
-    }
-    if is_dwg_out && !allow_lossy_dwg && !readback_issues.is_empty() {
-        return Err(format!("Readback would lose {}", readback_issues.join(", ")));
-    }
-    Ok(())
-}
-
-fn publish_annotation(
-    source: &Path,
-    version: crate::cache_version::FileVersion,
-    target: &Path,
-    is_dwg: bool,
-    write: impl FnOnce(&mut std::io::BufWriter<&mut fs::File>) -> Result<(), String>,
-    verify: impl FnOnce(&CadDocument) -> Result<(), String>,
-) -> Result<(), String> {
-    use crate::cache_version::{check_cancelled, FileVersion};
-    use std::io::Write;
-    let parent = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    fs::create_dir_all(parent).map_err(|e| format!("Annotation directory: {e}"))?;
-    check_cancelled()?;
-    let mut tmp = tempfile::Builder::new().prefix(".cad-review-")
-        .suffix(if is_dwg { ".dwg" } else { ".dxf" }).tempfile_in(parent)
-        .map_err(|e| format!("Annotation temporary file: {e}"))?;
-    {
-        let mut writer = std::io::BufWriter::new(tmp.as_file_mut());
-        write(&mut writer)?;
-        writer.flush().map_err(|e| format!("Annotation flush: {e}"))?;
-    }
-    check_cancelled()?;
-    tmp.as_file().sync_all().map_err(|e| format!("Annotation sync: {e}"))?;
-    let path = tmp.into_temp_path();
-    {
-        let (reread, probe) = crate::load_cad_doc(&path)
-            .map_err(|e| format!("Annotation readback failed: {e}"))?;
-        if probe.recovered_errors > 0 || probe.skipped_records > 0 || probe.invalid_entities > 0 {
-            return Err(format!(
-                "Annotation readback failed (recovered={}, skipped={}, invalid={})",
-                probe.recovered_errors, probe.skipped_records, probe.invalid_entities
-            ));
-        }
-        verify(&reread)?;
-    }
-    check_cancelled()?;
-    if !version.same_content(FileVersion::read(source, None)?) || same_target_path(source, target) {
-        return Err("InputChanged: original drawing changed during annotation".into());
-    }
-    check_cancelled()?;
-    crate::cache_version::persist_temp_path_with_umask(path, target)
-        .map_err(|e| format!("Annotation replace failed: {}", e.error))
-}
-
+/// Clone the source and add review callouts on a dedicated layer.
+/// This convenience entry point selects the layout and rotation automatically.
 pub fn annotate_review_dxf_rs(
     input_path: &str,
     out_dxf_path: &str,
@@ -2168,6 +1593,7 @@ mod tests {
             table_count: 0,
             has_bbox: true,
             has_title_block: false,
+            paper_title_block_layouts: vec![],
             design_notes_empty: true,
             needs_oda_fallback: true,
             oda_fallback_reason: Some("3d_solid_dominant"),
@@ -2199,6 +1625,7 @@ mod tests {
             table_count: 1,
             has_bbox: true,
             has_title_block: false, // ignored because text_count < 20
+            paper_title_block_layouts: vec![],
             design_notes_empty: true, // ignored because text_count < 20
             needs_oda_fallback: false,
             oda_fallback_reason: None,

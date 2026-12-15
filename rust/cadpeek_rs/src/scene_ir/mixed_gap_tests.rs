@@ -87,6 +87,7 @@ fn place(e: &SceneEntity, transform: Mat4) -> SceneEntity {
             transform
                 .project_circle(v(center), radius, v(normal), a, b)
                 .unwrap(),
+            &mut Default::default(),
         )
         .unwrap(),
         Geometry::Line { ends, .. } => {

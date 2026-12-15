@@ -1,0 +1,219 @@
+use super::{
+    dimensions::dimension,
+    schema::{Item, Point, Shape},
+};
+use crate::expander::{insert_entity, resolve_block_record};
+use acadrust::{
+    tables::BlockRecord, CadDocument, EntityType, Handle, LwPolyline, Vector2, Vector3,
+};
+
+pub(super) fn point([x, y]: Point) -> Vector3 {
+    Vector3::new(x, y, 0.)
+}
+
+pub(super) fn positive(v: f64, field: &str) -> Result<f64, String> {
+    if v > 0. && v.is_finite() {
+        Ok(v)
+    } else {
+        Err(format!("{field} must be positive"))
+    }
+}
+
+pub(super) fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.trim() == name
+        && name.encode_utf16().count() <= 255
+        && !name.contains(|c: char| c.is_control() || r#"<>/\":;?*|,=`"#.contains(c))
+}
+
+pub(super) fn block_record(
+    doc: &mut CadDocument,
+    name: &str,
+    anonymous: bool,
+) -> Result<Handle, String> {
+    let mut record = BlockRecord::new(name);
+    record.handle = doc.allocate_handle();
+    record.block_entity_handle = doc.allocate_handle();
+    record.block_end_handle = doc.allocate_handle();
+    record.flags.anonymous = anonymous;
+    record.units = doc.header.insertion_units;
+    let handle = record.handle;
+    doc.block_records.add(record).map_err(|e| e.to_string())?;
+    Ok(handle)
+}
+
+fn polyline(points: Vec<Point>, closed: bool) -> Result<EntityType, String> {
+    if points.len() < if closed { 3 } else { 2 }
+        || points.windows(2).any(|p| p[0] == p[1])
+        || (closed && points.first() == points.last())
+    {
+        return Err(
+            "invalid polyline vertices (use closed instead of repeating the first point)".into(),
+        );
+    }
+    let mut poly = LwPolyline::from_points(
+        points
+            .into_iter()
+            .map(|[x, y]| Vector2::new(x, y))
+            .collect(),
+    );
+    if closed {
+        poly.close();
+    }
+    Ok(EntityType::LwPolyline(poly))
+}
+
+pub(super) fn add_item(
+    doc: &mut CadDocument,
+    item: Item,
+    owner: Option<Handle>,
+    index: usize,
+) -> Result<(), String> {
+    let layer = item.layer.unwrap_or_else(|| "0".into());
+    let layer = doc
+        .layers
+        .get(&layer)
+        .ok_or_else(|| format!("unknown layer {layer}"))?
+        .name
+        .clone();
+    use Shape::*;
+    let mut e = match item.shape {
+        Line { from, to } => {
+            if from == to {
+                return Err("zero-length line".into());
+            }
+            EntityType::Line(acadrust::Line::from_points(point(from), point(to)))
+        }
+        Rect {
+            from: [x, y],
+            to: [u, v],
+        } => polyline(vec![[x, y], [u, y], [u, v], [x, v]], true)?,
+        Polyline { points, closed } => polyline(points, closed)?,
+        Circle { center, radius } => {
+            EntityType::Circle(acadrust::entities::Circle::from_center_radius(
+                point(center),
+                positive(radius, "radius")?,
+            ))
+        }
+        Arc {
+            center,
+            radius,
+            start_deg,
+            end_deg,
+        } => {
+            let sweep = (end_deg - start_deg).abs();
+            if !(sweep > 0. && sweep < 360.) {
+                return Err(
+                    "arc angles must differ by less than one turn (use circle for 360 degrees)"
+                        .into(),
+                );
+            }
+            EntityType::Arc(acadrust::entities::Arc::from_center_radius_angles(
+                point(center),
+                positive(radius, "radius")?,
+                start_deg.rem_euclid(360.).to_radians(),
+                end_deg.rem_euclid(360.).to_radians(),
+            ))
+        }
+        Text {
+            at,
+            value,
+            height,
+            rotation_deg,
+        } => {
+            if value.trim().is_empty()
+                || value.contains(char::is_control)
+                || value.encode_utf16().count() > 255
+            {
+                return Err("text requires 1..255 printable UTF-16 units".into());
+            }
+            EntityType::Text(
+                acadrust::Text::with_value(value, point(at))
+                    .with_height(positive(height, "height")?)
+                    .with_rotation(rotation_deg.rem_euclid(360.).to_radians()),
+            )
+        }
+        Insert {
+            block,
+            at,
+            rotation_deg,
+            scale,
+        } => {
+            if owner.is_some() || !valid_name(&block) {
+                return Err(format!("unknown or nested block {block}"));
+            }
+            let name = &resolve_block_record(doc, &block)
+                .ok_or("unknown block")?
+                .name;
+            let scale = positive(scale.unwrap_or(1.), "scale")?;
+            let reference = acadrust::entities::Insert::new(name, point(at))
+                .with_uniform_scale(scale)
+                .with_rotation(rotation_deg.rem_euclid(360.).to_radians());
+            if reference.x_scale() != scale {
+                return Err("scale is below the CAD writer minimum".into());
+            }
+            insert_entity(reference)
+        }
+        Ellipse {
+            center,
+            major_axis,
+            ratio,
+        } => super::curves::ellipse(center, major_axis, ratio)?,
+        Spline {
+            degree,
+            control_points,
+        } => super::curves::spline(degree, control_points)?,
+        Hatch { points, holes } => super::curves::hatch(points, holes)?,
+        Mtext {
+            at,
+            value,
+            height,
+            width,
+            rotation_deg,
+        } => {
+            if value.trim().is_empty()
+                || value.encode_utf16().count() > 16384
+                || value.chars().any(|c| c.is_control() && c != '\n')
+            {
+                return Err("invalid multiline text".into());
+            }
+            let content = value
+                .replace('\\', "\\\\")
+                .replace('{', "\\{")
+                .replace('}', "\\}")
+                .replace('\n', "\\P");
+            let mut m = acadrust::entities::MText::with_value(content, point(at))
+                .with_height(positive(height, "height")?)
+                .with_width(positive(width, "width")?);
+            m.rotation = rotation_deg.rem_euclid(360.).to_radians();
+            EntityType::MText(Box::new(m))
+        }
+        Dimension {
+            style,
+            from,
+            to,
+            axis,
+            offset,
+        } => {
+            if owner.is_some() {
+                return Err("dimensions must be in Model".into());
+            }
+            dimension(
+                doc,
+                from,
+                to,
+                axis,
+                offset,
+                index,
+                &layer,
+                style.as_deref().unwrap_or("Standard"),
+            )?
+        }
+    };
+    e.common_mut().layer = layer;
+    if let Some(h) = owner {
+        e.common_mut().owner_handle = h;
+    }
+    doc.add_entity(e).map_err(|e| e.to_string())?;
+    Ok(())
+}

@@ -1057,7 +1057,7 @@ pub(crate) fn audit_doc_filtered_with_source(
         let (bd, native) = crate::scene_ir::paperspace_measure_with_visibility(
             doc, &raw_layout, &scene, layers, bbox_filter, false, false, None, None, gap_tol_opt,
         )?;
-        (Some(bd), native)
+        (Some(bd), std::borrow::Cow::Owned(native))
     } else {
         (None, crate::scene_ir::compute_closed_loops_with_gap_tol(
             &scene, layers, bbox_filter, gap_tol_opt,

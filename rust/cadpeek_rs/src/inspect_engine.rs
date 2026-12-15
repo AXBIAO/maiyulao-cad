@@ -132,7 +132,7 @@ pub fn inspect_doc_rs_with_opts(
     auto_rotate: bool,
     include_occluded: bool,
 ) -> Result<InspectOutput, String> {
-    inspect_with_rows(path_str, doc, probe, layout_arg, auto_rotate, include_occluded, true)
+    inspect_with_rows(path_str, doc, probe, layout_arg, auto_rotate, include_occluded, true, true)
 }
 
 /// CLI and MCP share a document snapshot and only retain rows needed for frame detection or output.
@@ -145,12 +145,28 @@ pub fn inspect_for_output(
     fields: Option<&str>,
     include_entities: bool,
 ) -> Result<(InspectOutput, Option<batch_frames::FramesOutput>), String> {
+    inspect_for_output_scoped(file, cached, layout, rotate, include_occluded, fields, include_entities, true)
+}
+
+/// Skip paper discovery when the caller already visits each tab separately.
+pub fn inspect_for_output_scoped(
+    file: &str,
+    cached: &CachedCadDoc,
+    layout: &str,
+    rotate: bool,
+    include_occluded: bool,
+    fields: Option<&str>,
+    include_entities: bool,
+    single_layout: bool,
+) -> Result<(InspectOutput, Option<batch_frames::FramesOutput>), String> {
     let selected = v7_bridge::parse_fields_set(fields);
     let wants = |key: &str| selected.as_ref().is_none_or(|set| set.contains(key));
     let frames = wants("frames");
     let rows = include_entities && wants("entity_rows");
+    let discover_paper = single_layout && (wants("paper_layouts_summary") || wants("other_layouts"));
     let mut res = inspect_with_rows(
         file, &cached.doc, cached.probe.clone(), layout, rotate, include_occluded, rows || frames,
+        discover_paper,
     )?;
     let detected = if frames && res.visible_entities > 0 {
         crate::cache_version::check_cancelled()?;
@@ -164,7 +180,7 @@ pub fn inspect_for_output(
 
 fn inspect_with_rows(
     path_str: &str, doc: &CadDocument, probe: ProbeInfo, layout_arg: &str,
-    auto_rotate: bool, include_occluded: bool, retain_rows: bool,
+    auto_rotate: bool, include_occluded: bool, retain_rows: bool, discover_paper: bool,
 ) -> Result<InspectOutput, String> {
     crate::cache_version::check_cancelled()?;
     crate::cad_trace!("inspect.extract", "retain_rows" => retain_rows);
@@ -1598,7 +1614,7 @@ fn inspect_with_rows(
     let xref_names_lower: HashSet<String> = doc
         .block_records
         .iter()
-        .filter(|b| b.flags.is_xref || b.flags.is_xref_overlay || !b.xref_path.trim().is_empty())
+        .filter(|b| fidelity_ext::is_xref_block(b))
         .map(|b| b.name.to_ascii_lowercase())
         .collect();
     if scene_ir::doc_has_any_wipeout_or_xref(doc) {
@@ -1733,7 +1749,7 @@ fn inspect_with_rows(
     let xrefs: Vec<String> = doc
         .block_records
         .iter()
-        .filter(|b| b.flags.is_xref)
+        .filter(|b| fidelity_ext::is_xref_block(b))
         .map(|b| b.name.clone())
         .collect();
 
@@ -1835,13 +1851,14 @@ fn inspect_with_rows(
             );
             let mut has_upright_tb = false;
             if let Some(ref tb) = z_tb {
-                let pad = ((tb.bbox[2] - tb.bbox[0]).max(tb.bbox[3] - tb.bbox[1]) * 0.05).max(1e-4);
+                let text_bbox = tb.text_bbox();
+                let pad = ((text_bbox[2] - text_bbox[0]).max(text_bbox[3] - text_bbox[1]) * 0.05).max(1e-4);
                 let (mut tb_up, mut tb_tot) = (0usize, 0usize);
                 for &(sx, sy, ang, w) in &angle_samples {
-                    if sx >= tb.bbox[0] - pad
-                        && sx <= tb.bbox[2] + pad
-                        && sy >= tb.bbox[1] - pad
-                        && sy <= tb.bbox[3] + pad
+                    if sx >= text_bbox[0] - pad
+                        && sx <= text_bbox[2] + pad
+                        && sy >= text_bbox[1] - pad
+                        && sy <= text_bbox[3] + pad
                     {
                         tb_tot += w;
                         let mut d = (ang + PI).rem_euclid(TAU) - PI;
@@ -2117,23 +2134,19 @@ fn inspect_with_rows(
         )
     };
 
-    // Hybrid ModelSpace + PaperSpace Extraction (`P1-11`):
-    // When layout == "auto" resolves to Model (`$TILEMODE=1`), scan non-empty PaperSpace layouts
-    // into `paper_layouts_summary` without overwriting ModelSpace's top-level `title_block`.
+    // Auto Model retains its historical hybrid output. Explicit Model only advertises
+    // paper content in summaries. The "all" caller already inspects each layout.
     let mut paper_layouts_summary: Vec<PaperLayoutSummary> = Vec::new();
-    if (layout_arg.is_empty() || layout_arg.eq_ignore_ascii_case("auto"))
-        && raw_layout.eq_ignore_ascii_case("Model")
-    {
+    let hybrid = layout_arg.is_empty() || layout_arg.eq_ignore_ascii_case("auto");
+    if (hybrid || discover_paper) && raw_layout.eq_ignore_ascii_case("Model") {
         for ls_sum in &layouts {
             crate::cache_version::check_cancelled()?;
             if ls_sum.raw_name.eq_ignore_ascii_case("Model") || ls_sum.entities == 0 {
                 continue;
             }
-            let Ok((_ps_raw, _ps_h, ps_ents, _)) =
-                resolve_active_layout(doc, &ls_sum.raw_name, &layer_states)
-            else {
-                continue;
-            };
+            let ps_ents = layout_entities(doc, ls_sum.block_handle);
+            let mut ps_styles = HashSet::new();
+            let mut ps_banners_filtered = 0;
             let mut ps_texts: Vec<TextItem> = Vec::new();
             let mut ps_dims: Vec<DimItem> = Vec::new();
             let mut ps_native_tables: Vec<NativeTableItem> = Vec::new();
@@ -2154,7 +2167,7 @@ fn inspect_with_rows(
                 let ph_hex = format!("{:X}", pe.common().handle.value());
                 match pe {
                     EntityType::Text(t) => {
-                        referenced_styles.insert(t.style.to_ascii_lowercase());
+                        ps_styles.insert(t.style.to_ascii_lowercase());
                         let sfont = style_font_name(&text_style_fonts, &t.style);
                         let txt = decode_ctx
                             .resolve_entity_field_text(doc, t.common.xdictionary_handle, sfont)
@@ -2187,7 +2200,7 @@ fn inspect_with_rows(
                         }
                     }
                     EntityType::MText(m) => {
-                        referenced_styles.insert(m.style.to_ascii_lowercase());
+                        ps_styles.insert(m.style.to_ascii_lowercase());
                         let sfont = style_font_name(&text_style_fonts, &m.style);
                         let txt = decode_ctx
                             .resolve_entity_field_text(doc, m.common.xdictionary_handle, sfont)
@@ -2243,7 +2256,7 @@ fn inspect_with_rows(
                             if att.flags.invisible || att.common.invisible || !eff_entity_visible(other, att_ly, &layer_states) {
                                 continue;
                             }
-                            referenced_styles.insert(att.text_style.to_ascii_lowercase());
+                            ps_styles.insert(att.text_style.to_ascii_lowercase());
                             let txt = decode_ctx.extract_attrib_text(
                                 doc,
                                 att,
@@ -2313,13 +2326,13 @@ fn inspect_with_rows(
                                 1,
                                 &mut ps_stack,
                                 Some(ls_sum.name.as_str()),
-                                &mut referenced_styles,
+                                &mut ps_styles,
                                 &mut ps_texts,
                                 &mut ps_dims,
                                 &mut ps_native_tables,
                                 &mut None,
                                 &proxy_banners,
-                                &mut proxy_banners_filtered,
+                                &mut ps_banners_filtered,
                                 &mut minsert_cells_truncated,
                                 &mut table_non_finite_bbox_count,
                             );
@@ -2327,6 +2340,10 @@ fn inspect_with_rows(
                     }
                     _ => {}
                 }
+            }
+            if hybrid {
+                referenced_styles.extend(ps_styles);
+                proxy_banners_filtered += ps_banners_filtered;
             }
             if ps_texts.is_empty() && ps_native_tables.is_empty() {
                 continue;
@@ -2364,7 +2381,7 @@ fn inspect_with_rows(
                 0.0,
                 &mut ps_pslg_capped,
             );
-            if ps_pslg_capped {
+            if hybrid && ps_pslg_capped {
                 pslg_budget_capped = true;
             }
             let mut ps_notes = extract_design_notes_rs(
@@ -2383,7 +2400,12 @@ fn inspect_with_rows(
                 design_notes_count: ps_notes.len(),
                 grid_tables_count: ps_grid_tables.len(),
                 native_tables_count: ps_native_tables.len(),
+                native_table_titles: ps_native_tables.iter().filter_map(|t| t.table_title.clone()).collect(),
+                title_block_budget_capped: ps_pslg_capped,
             });
+            if !hybrid {
+                continue;
+            }
             native_tables.extend(ps_native_tables);
             grid_tables_total += ps_gt_tot;
             if ps_gt_trunc || grid_tables.len() + ps_grid_tables.len() > 64 {
@@ -2454,8 +2476,11 @@ fn inspect_with_rows(
 
     let rich_other_layouts: Vec<LayoutSummary> = layouts
         .iter()
-        .filter(|l| l.raw_name != raw_layout && (l.entities >= 20 || l.annotations >= 5))
+        .filter(|l| l.raw_name != raw_layout && (l.entities >= 20 || l.annotations >= 5 || l.direct_native_tables > 0))
         .cloned()
+        .collect();
+    let paper_titles: HashMap<_, _> = paper_layouts_summary.iter()
+        .filter_map(|p| Some((p.name.as_str(), p.title_block.as_ref()?.drawing_title.as_ref()?)))
         .collect();
     let other_layouts: Vec<OtherLayoutHint> = layouts
         .iter()
@@ -2464,6 +2489,8 @@ fn inspect_with_rows(
             name: l.name.clone(),
             entities: l.entities,
             texts: l.annotations,
+            direct_native_tables: l.direct_native_tables,
+            drawing_title: paper_titles.get(l.name.as_str()).copied().cloned(),
             hint: format!("Re-run with --layout \"{}\"", l.name),
         })
         .collect();
@@ -4097,7 +4124,7 @@ pub(crate) fn extract_callout_clusters_from_parts(
         excl_boxes.push(gt.bbox);
     }
     if let Some(tb) = title_block {
-        excl_boxes.push(tb.bbox);
+        excl_boxes.push(tb.text_bbox());
     }
     for dn in design_notes {
         excl_boxes.push(dn.bbox);

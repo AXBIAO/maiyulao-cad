@@ -1,0 +1,125 @@
+# Create an editable 2D drawing
+
+Run these commands from the repository root with a build that lists `--create` in `maiyulao-cad schema annotate`.
+
+```sh
+maiyulao-cad annotate --create examples/apartment.json -o apartment.dwg --json
+maiyulao-cad render apartment.dwg -o plan.jpg --theme dark --max-px 1000 --max-kb 96
+maiyulao-cad measure apartment.dwg --loops --layer AREA --json
+```
+
+The [apartment](apartment.json) has a 10,000 × 7,200 mm exterior outline. Its AREA layer measures 72 m² including walls. Measuring every layer would also include furniture and other closed geometry. Six linear dimensions come from the specified coordinates. They check internal consistency only. They cannot validate a real site measurement.
+
+Use a new path ending in `.dwg` or `.dxf`. Use `--create -` to read JSON from stdin. To revise a plan, change the input and choose a new output path. For review notes on existing files use the separate `annotate <source> -o <copy> --note ...` mode.
+
+## MCP and Python
+
+Call `cad_annotate` with these arguments to draw a 4 × 3 m outline with a width dimension.
+
+```json
+{
+  "out": "outline.dxf",
+  "create": {
+    "units": "mm",
+    "layers": [{"name": "AREA", "color": 4}],
+    "dimension_height": 120,
+    "entities": [
+      {"type": "rect", "layer": "AREA", "from": [0,0], "to": [4000,3000]},
+      {"type": "dimension", "axis": "x", "from": [0,0], "to": [4000,0], "offset": -450}
+    ]
+  }
+}
+```
+
+The CLI file contains just the object inside `create`. Python accepts that same object as a dictionary.
+
+```python
+import json
+from pathlib import Path
+from cadpeek import create_drawing
+
+spec = json.loads(Path("examples/apartment.json").read_text(encoding="utf-8"))
+print(create_drawing(spec, "apartment.dxf"))
+```
+
+## Move a single block reference
+
+Query the source again for each revision. The snapshot identifies the document contents. The handle identifies one placement, even if several placements share a block definition. This example picks the door by its original position in the sample, then moves just that symbol by 300 mm.
+
+```python
+import json
+from pathlib import Path
+from cadpeek import block_instances, edit_drawing
+
+source = Path("apartment.dwg")
+query = block_instances(source, layout="Model", auto_rotate=False)
+door, = [i for i in query["instances"] if i["raw_block_name"] == "Door900"
+         and (i["x"], i["y"]) == (3900, 180)]
+spec = {
+    "snapshot_version": query["snapshot_version"],
+    "operations": [{"op": "move_insert", "handle_hex": door["handle_hex"],
+                    "block": door["raw_block_name"], "delta": [300, 0]}],
+}
+Path("moves.json").write_text(json.dumps(spec), encoding="utf-8")
+print(edit_drawing(source, spec, "moved.dwg"))
+```
+
+The CLI accepts the same specification as a file or via `--edit -` on stdin.
+
+```sh
+maiyulao-cad query apartment.dwg --instances --layout Model --no-rotate --json
+maiyulao-cad annotate apartment.dwg --edit moves.json -o moved-cli.dwg --json
+maiyulao-cad render moved-cli.dwg --bbox 3310,-250,5710,1310 -o door.jpg --max-px 800
+```
+
+For MCP, call `cad_query` with `file`, `instances: true` and `layout: "Model"`. Pass the specification as the inline `edit` argument of `cad_annotate` with `file` and a fresh `out` of the same format. See `schema annotate` for `edit_schema`.
+
+For the legacy move_insert operation, use 1–1,024 distinct top-level Model INSERT handles per request. Supply a nonzero world XY displacement in drawing units. Disable automatic UCS rotation when deriving a displacement from query coordinates. Nested, dynamic, array, attributed, linked, tilted and locked targets are unsupported, as are drawings with external references. A stale snapshot or a failed operation stops the batch before publication. Re-query after an input change.
+
+Check `changes` and `readback_verified`, then inspect the rendered result. The writer checks selected native properties after reopening the file. This check cannot certify every third-party CAD property or design constraint. The example deliberately leaves the wall opening in place. With `associations_updated: false`, the moved door no longer fits that opening. Review the surrounding geometry before using the result.
+
+## Edit multiple native entities
+
+Use `query --layout Model --no-rotate --json` for primitive handles or `--instances` for inserts. Choose source document 0 and an empty block path for model primitives. Each request accepts up to 1,024 distinct handles from one snapshot. Include the exact `etype` and `handle_hex` for each operation. For INSERT also supply `block` from `raw_block_name`. Use the same spec for CLI, MCP and Python.
+
+| Operation | Additional fields | Result |
+| --- | --- | --- |
+| move | delta | Translate in world XY |
+| copy | delta | Keep the source and return new_handle_hex |
+| rotate | center, angle_deg | Rotate counterclockwise about center |
+| scale | center, factor | Uniform positive scale about center |
+| delete | none | Remove the selected entity from the new file |
+
+The supported independent Model types are LINE, LWPOLYLINE (including rectangles), ARC, CIRCLE, ELLIPSE, SPLINE, TEXT, MTEXT, non-associative solid HATCH and static INSERT. Changes that produce no representable difference are refused. Re-query the new file to perform another operation on the same handle. Dimensions and viewport entities are excluded from these transforms.
+
+## Draw a detail sheet
+
+```sh
+maiyulao-cad annotate --create examples/detail-sheet.json -o detail.dwg --json
+maiyulao-cad render detail.dwg --layout "Detail Sheet" -o detail.jpg --max-px 880
+```
+
+The [sample](detail-sheet.json) defines a named dimension style in `dimension_styles` with `name`, `text_height`, optional `arrow_size` and `decimals` (0–8). Choose it via `style` on a dimension. Each `layouts` entry sets a name, `paper_mm` width and height, and one or more rectangular viewports. In a viewport, `center` and `size` are paper millimetres. The `view_center` and `view_height` are model coordinates and model height in drawing units. The writer maintains an overall paper viewport and assigns the visible views IDs starting at 2. Layout1 is the default CAD sheet and can be configured by name. Limits are 128 styles, 64 requested layouts and 256 user viewports per drawing.
+
+## Geometry
+
+Set `units` to `mm`, `cm`, `m`, `in` or `ft`. Points use Model XY coordinates in those units. Angles run counterclockwise from positive X in degrees. The optional `layer` defaults to `0`. Declare other layers with a unique name and an AutoCAD color index from 1 to 255.
+
+| type | Required fields | Details |
+| --- | --- | --- |
+| line | from, to | Distinct endpoints |
+| rect | from, to | Opposite corners of an axis-aligned closed polyline |
+| polyline | points | Set `closed: true` for a loop and omit the repeated last point |
+| circle | center, radius | Positive radius |
+| arc | center, radius, start_deg, end_deg | Counterclockwise sweep, less than a full turn |
+| text | at, value, height | Single line, optional rotation_deg |
+| insert | at, block | Optional rotation_deg and positive uniform scale |
+| ellipse | center, major_axis, ratio | Semi-major vector from center, minor/major ratio in (0, 1] |
+| spline | degree, control_points | Clamped spline of degree 1–10, degree + 1 to 4096 control points |
+| hatch | points | Solid polygon, optional holes as an array of interior rings. Omit repeated closing vertices. Up to 4096 vertices and 256 holes |
+| mtext | at, value, height, width | Plain text with JSON newline escapes, optional rotation_deg |
+| dimension | from, to, axis, offset | For x, dimension line y = from.y + offset. For y, line x = from.x + offset |
+
+Define reusable blocks in `blocks` with `name` and a nonempty `entities` list relative to [0,0]. Put inserts and dimensions directly in the top-level `entities`. Dimensions are editable linear entities with cached display geometry. They have no associative constraint to other entities. Set `dimension_height` in drawing units to control the label size.
+
+The CLI accepts up to 16 MiB of JSON. A plan may contain up to 50,000 input entities including definitions, 1,024 layers, 1,024 blocks and 1,024 dimensions. Repeated inserts count toward the expansion limit. Creation checks the saved file before publishing it. `readback_verified` reports that check. Inspect and render the file to verify the intended geometry and label placement.

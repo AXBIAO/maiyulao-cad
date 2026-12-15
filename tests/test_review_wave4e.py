@@ -248,19 +248,28 @@ def test_5_12_health_identity_bbox_matches_unfiltered() -> None:
     assert ident_codes == base_codes
 
 
-def test_5_13_inspect_elicitation_surfaces_missing_xrefs() -> None:
+def test_5_13_inspect_elicitation_surfaces_missing_xrefs(tmp_path: Path) -> None:
     """#5.13: build_scene_summary_view reads real xref_status schema (`found: false`) for elicitation."""
-    dwg = PUBLIC_DWGS / "canteen.dwg"
-    assert dwg.exists()
-    out = _run_json("inspect", str(dwg), "--json")
+    dxf = tmp_path / "host_missing_xref.dxf"
+    doc = ezdxf.new("R2010")
+    doc.header["$INSUNITS"] = 4
+    xr = doc.blocks.new("MISSING_GRID_XR")
+    xr.block.dxf.flags |= 4  # XREF flag
+    xr.block.dxf.xref_path = "nonexistent_grid_ref.dwg"
+    msp = doc.modelspace()
+    msp.add_line((0, 0), (100, 0))
+    msp.add_blockref("MISSING_GRID_XR", (0, 0))
+    doc.saveas(dxf)
+
+    out = _run_json("inspect", str(dxf), "--json")
     insp = out.get("inspect", out)
     missing_xrefs = [x["block_name"] for x in insp.get("xref_status", []) if not x.get("found")]
-    assert missing_xrefs, "Expected missing xrefs in canteen.dwg"
+    assert "MISSING_GRID_XR" in missing_xrefs, f"Expected MISSING_GRID_XR in {insp.get('xref_status')}"
     questions = out.get("elicitation", {}).get("questions", [])
     asset_q = next((q for q in questions if q.get("id") == "missing_assets_or_encoding"), None)
-    assert asset_q is not None
+    assert asset_q is not None, f"Expected missing_assets_or_encoding in {questions}"
     ev = asset_q.get("evidence_summary", "")
-    assert "XREF" in ev or any(mx in ev for mx in missing_xrefs), f"Expected XREF in evidence: {ev}"
+    assert "XREF" in ev or "MISSING_GRID_XR" in ev, f"Expected XREF in evidence: {ev}"
 
 
 def test_5_14_autolisp_quoted_lambda_repeat_function_div_minmax(tmp_path: Path) -> None:

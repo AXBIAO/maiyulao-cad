@@ -379,6 +379,8 @@ def test_p0_missing_xref_degrades_measure_loops_and_audit_consistently(tmp_path:
         assert rc_m == 0 and m is not None, err_m
         assert rc_l == 0 and l is not None, err_l
         assert rc_a == 0 and a is not None, err_a
+        missing = [f for f in a["health"]["findings"] if f["code"] == "MISSING_XREFS"]
+        assert len(missing) == 1 and missing[0]["severity"] == "critical" and missing[0]["count"] == 1
         for label, payload, net_key in [
             ("measure", m, "total_net_area"),
             ("loops", l, "total_net_area"),
@@ -401,6 +403,7 @@ def test_p0_missing_xref_degrades_measure_loops_and_audit_consistently(tmp_path:
         assert rc_m == 0 and m is not None, err_m
         assert rc_l == 0 and l is not None, err_l
         assert rc_a == 0 and a is not None, err_a
+        assert all(f["code"] != "MISSING_XREFS" for f in a["health"]["findings"])
         assert m["total_net_area"] == pytest.approx(64.0, abs=1e-4)
         assert l["total_net_area"] == pytest.approx(64.0, abs=1e-4)
         assert a["total_net_area_cad"] == pytest.approx(64.0, abs=1e-4)

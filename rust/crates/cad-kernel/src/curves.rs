@@ -20,6 +20,8 @@ use acadrust::entities::Spline;
 use acadrust::types::Vector3;
 
 mod crossings;
+mod prepared;
+pub use prepared::SplinePlans;
 mod sections;
 pub use sections::SplineSection;
 pub use crossings::{ArcCrossing, ArcLens};
@@ -195,6 +197,7 @@ pub struct SplineTrace {
     controls: Option<SplineControls>,
     project_xy: bool,
     metric_only: bool,
+    display_only: bool,
     contour_tol: f64,
     basis: SplineBasis,
 }
@@ -221,7 +224,7 @@ impl SplineTrace {
             return Err("spline_nonfinite");
         }
         let part = self.parts.last_mut().unwrap();
-        if !part.points.is_empty() {
+        if !self.display_only && !part.points.is_empty() {
             part.parameters.ends.push(t);
             part.parameters.projected.push(projected);
         }
@@ -246,16 +249,18 @@ impl SplineTrace {
     // Include extrema explicitly so display tolerances cannot erase bounding coordinates.
     fn polynomial(&mut self, seg: PathSeg, z: f64, scale: f64) -> CurveResult<()> {
         let tol = (scale * 1e-4).max(self.contour_tol);
-        // Keep kurbo's subdivisions near the origin if the requested length
-        // accuracy is finer than the resolution at the placement.
-        let accuracy = scale * 1e-10;
-        let origin = seg.start().to_vec2();
-        let metric = if origin.x.abs().max(origin.y.abs()) * f64::EPSILON > accuracy {
-            kurbo::Affine::translate(-origin) * seg
-        } else {
-            seg
-        };
-        self.parts.last_mut().unwrap().length_xy += metric.arclen(accuracy);
+        if !self.display_only {
+            // Keep kurbo's subdivisions near the origin if the requested length
+            // accuracy is finer than the resolution at the placement.
+            let accuracy = scale * 1e-10;
+            let origin = seg.start().to_vec2();
+            let metric = if origin.x.abs().max(origin.y.abs()) * f64::EPSILON > accuracy {
+                kurbo::Affine::translate(-origin) * seg
+            } else {
+                seg
+            };
+            self.parts.last_mut().unwrap().length_xy += metric.arclen(accuracy);
+        }
         if self.metric_only {
             return Ok(());
         }
@@ -272,16 +277,22 @@ impl SplineTrace {
                 if let PathEl::LineTo(p) = el {
                     if let Some(prev) = pending.replace(p) {
                         if result.is_ok() {
-                            let t = piece.nearest(prev, 1e-12).t;
                             // Kurbo's last quadratic sample can round onto the terminal
                             // parameter just before it emits the exact Bezier endpoint.
-                            if t == 1.0 && p == piece.end()
+                            let near_end = p == piece.end()
                                 && (p.x.next_down()..=p.x.next_up()).contains(&prev.x)
-                                && (p.y.next_down()..=p.y.next_up()).contains(&prev.y)
-                            {
-                                return;
-                            }
-                            let u = lerp_parameter(range.start, range.end, t);
+                                && (p.y.next_down()..=p.y.next_up()).contains(&prev.y);
+                            // Display consumes vertices only. Retain the projection
+                            // test wherever it can suppress a duplicate endpoint.
+                            let u = if self.display_only && !near_end {
+                                0.
+                            } else {
+                                let t = piece.nearest(prev, 1e-12).t;
+                                if near_end && t == 1.0 {
+                                    return;
+                                }
+                                lerp_parameter(range.start, range.end, t)
+                            };
                             result = self.append(Vector3::new(prev.x, prev.y, z), u, true);
                         }
                     }
@@ -394,7 +405,7 @@ impl SplineTrace {
             self.start(first.0)?;
         }
         let map = &mut self.parts.last_mut().unwrap().parameters;
-        if !self.metric_only {
+        if !self.metric_only && !self.display_only {
             map.spans.push(SplineSpan {
                 index,
                 domain,
@@ -407,7 +418,7 @@ impl SplineTrace {
                 .iter()
                 .any(|p| p.1 != first.1 || p.0.z != first.0.z)
         {
-            if !self.metric_only && controls.len() <= 4 {
+            if !self.metric_only && !self.display_only && controls.len() <= 4 {
                 let net = controls.iter().map(|p| [p.0.x, p.0.y, p.1]).collect();
                 map.spans.last_mut().unwrap().geometry = SpanGeometry::Weighted(net);
             }
@@ -432,8 +443,10 @@ impl SplineTrace {
         if self.metric_only {
             return self.polynomial(seg, first.0.z, scale);
         }
-        map.spans.last_mut().unwrap().geometry = SpanGeometry::Polynomial(seg);
-        let start = map.ends.len() + 1;
+        if !self.display_only {
+            map.spans.last_mut().unwrap().geometry = SpanGeometry::Polynomial(seg);
+        }
+        let start = self.parts.last().unwrap().points.len();
         self.polynomial(seg, first.0.z, scale)?;
         // A constant Bezier coordinate is exact. One ulp of flattening drift
         // can turn a returning line into a nonzero-area ring after placement.
@@ -517,6 +530,14 @@ pub fn trace_placed_spline(
     sp: &Spline,
     world: crate::transform::Mat4,
 ) -> CurveResult<(SplineTrace, SplineControls)> {
+    trace_placement(sp, world, |map, sink| trace_spline_into(sp, map, sink))
+}
+
+fn trace_placement(
+    sp: &Spline,
+    world: crate::transform::Mat4,
+    mut evaluate: impl FnMut(&dyn Fn(Vector3) -> Vector3, SplineTrace) -> CurveResult<SplineTrace>,
+) -> CurveResult<(SplineTrace, SplineControls)> {
     let origin = world.transform_point(Vector3::ZERO);
     let magnitude = origin.x.abs().max(origin.y.abs()).max(origin.z.abs());
     let points = if sp.control_points.is_empty() { &sp.fit_points } else { &sp.control_points };
@@ -526,8 +547,12 @@ pub fn trace_placed_spline(
         let size = if xy > 0. { xy } else { chord.z.abs() };
         size > 0. && magnitude * f64::EPSILON > size * 1e-10
     });
-    let (mut trace, controls) =
-        trace_spline_xy_with_controls(sp, |p| world.transform_point(p))?;
+    let mut trace = evaluate(&|p| world.transform_point(p), SplineTrace {
+        controls: Some(Vec::new()),
+        project_xy: true,
+        ..Default::default()
+    })?;
+    let controls = trace.controls.take().ok_or("missing_spline_controls")?;
     if needs_local {
         // Changing where flattening takes place can change the topology of
         // near-coincident edges. Preserve world-space sampling and provenance.
@@ -537,7 +562,7 @@ pub fn trace_placed_spline(
             metric_only: true,
             ..Default::default()
         };
-        let metric = trace_spline_into(sp, |p| world.transform_vector(p), sink);
+        let metric = evaluate(&|p| world.transform_vector(p), sink);
         if let Err(reason) = attach_metrics(&mut trace, &controls, metric) {
             for part in &mut trace.parts {
                 part.parameters.metric_error = Some(reason);
@@ -711,8 +736,12 @@ fn trace_knots(
     controls: &[Vector3],
     weights: &[f64],
     map: impl Fn(Vector3) -> Vector3,
-    mut trace: SplineTrace,
+    trace: SplineTrace,
 ) -> CurveResult<SplineTrace> {
+    trace_knot_spans(degree, knots, controls, weights, map, trace, None)
+}
+
+fn validate_knots(degree: i32, knots: &[f64], controls: &[Vector3], weights: &[f64]) -> CurveResult<usize> {
     let n = controls.len();
     if degree > MAX_DEGREE as i32 {
         return Err("spline_degree_exceeds_limit");
@@ -734,6 +763,27 @@ fn trace_knots(
     {
         return Err("spline_invalid_weights");
     }
+    Ok(d)
+}
+
+fn knot_fraction(knots: &[f64], d: usize, i: usize, r: usize, k: usize, u: f64) -> f64 {
+    let a = knots[i - d + k];
+    let b = knots[i + k + 1 - r];
+    (u - a) / (b - a)
+}
+
+fn trace_knot_spans(
+    degree: i32,
+    knots: &[f64],
+    controls: &[Vector3],
+    weights: &[f64],
+    map: impl Fn(Vector3) -> Vector3,
+    mut trace: SplineTrace,
+    prepared: Option<&[f64]>,
+) -> CurveResult<SplineTrace> {
+    let n = controls.len();
+    let d = validate_knots(degree, knots, controls, weights)?;
+    let mut blends = prepared.map(|values| values.iter());
     let mut src = [Weighted::default(); MAX_DEGREE + 1];
     let mut bez = src;
     if n > 64 && !trace.metric_only && (trace.controls.is_none() || trace.project_xy) {
@@ -765,9 +815,11 @@ fn trace_knots(
             for r in 1..=d {
                 let u = if r <= d - j { lo } else { hi };
                 for k in (r..=d).rev() {
-                    let a = knots[i - d + k];
-                    let b = knots[i + k + 1 - r];
-                    work[k] = work[k - 1].blend(work[k], (u - a) / (b - a))?;
+                    let t = match &mut blends {
+                        Some(values) => *values.next().ok_or("spline_invalid_knots")?,
+                        None => knot_fraction(knots, d, i, r, k, u),
+                    };
+                    work[k] = work[k - 1].blend(work[k], t)?;
                 }
             }
             *ctrl = work[d];
@@ -792,6 +844,38 @@ fn trace_fit(
     map: impl Fn(Vector3) -> Vector3,
     mut trace: SplineTrace,
 ) -> CurveResult<SplineTrace> {
+    let (pts, is_periodic) = fit_points(raw_fit_points, closed_flag, start_tangent, end_tangent)?;
+    if pts.len() == 2 {
+        trace.basis = SplineBasis::FitLine;
+        trace.bezier(
+            &mut [pts[0], pts[1]].map(|p| Weighted(map(p), 1.0)),
+            true,
+            0,
+            [0., 1.],
+        )?;
+        if let Some(part) = trace.parts.first_mut() {
+            part.parameters.fit_boundary = Some([FitBoundary::Linear; 2]);
+        }
+        return Ok(trace);
+    }
+
+    let boundary = fit_cubics(&pts, is_periodic, start_tangent, end_tangent, parameterization,
+        |i, controls, domain, basis| {
+            trace.basis = basis;
+            trace.bezier(&mut controls.map(|p| Weighted(map(p), 1.)), false, i, domain)
+        })?;
+    if let Some(part) = trace.parts.first_mut() {
+        part.parameters.fit_boundary = Some(boundary);
+    }
+    Ok(trace)
+}
+
+fn fit_points(
+    raw_fit_points: &[Vector3],
+    closed_flag: bool,
+    start_tangent: Option<Vector3>,
+    end_tangent: Option<Vector3>,
+) -> CurveResult<(std::borrow::Cow<'_, [Vector3]>, bool)> {
     if raw_fit_points.len() > MAX_POINTS || raw_fit_points.iter().any(|&p| !finite(p)) {
         return Err("spline_invalid_fit");
     }
@@ -811,21 +895,18 @@ fn trace_fit(
         pts.to_mut().push(first);
     }
 
-    let n = pts.len();
-    if n == 2 {
-        trace.basis = SplineBasis::FitLine;
-        trace.bezier(
-            &mut [first, last].map(|p| Weighted(map(p), 1.0)),
-            true,
-            0,
-            [0., 1.],
-        )?;
-        if let Some(part) = trace.parts.first_mut() {
-            part.parameters.fit_boundary = Some([FitBoundary::Linear; 2]);
-        }
-        return Ok(trace);
-    }
+    Ok((pts, is_periodic))
+}
 
+fn fit_cubics(
+    pts: &[Vector3],
+    is_periodic: bool,
+    start_tangent: Option<Vector3>,
+    end_tangent: Option<Vector3>,
+    parameterization: i32,
+    mut emit: impl FnMut(usize, [Vector3; 4], [f64; 2], SplineBasis) -> CurveResult<()>,
+) -> CurveResult<[FitBoundary; 2]> {
+    let n = pts.len();
     // Cumulative chord-length parameterization: t_0 = 0, h_i = ||P_{i+1} - P_i||.
     let mut h: Vec<f64> = Vec::with_capacity(n - 1);
     for i in 0..(n - 1) {
@@ -843,12 +924,12 @@ fn trace_fit(
 
     let periodic = is_periodic && n >= 4;
     let second = if periodic {
-        solve_periodic_second_derivs_3d(&h, &pts)
+        solve_periodic_second_derivs_3d(&h, pts)
     } else {
-        solve_clamped_or_natural_second_derivs_3d(&h, &pts, start_tangent, end_tangent)
+        solve_clamped_or_natural_second_derivs_3d(&h, pts, start_tangent, end_tangent)
     };
 
-    trace.basis = match parameterization {
+    let basis = match parameterization {
         0 => SplineBasis::FitChord,
         1 => SplineBasis::FitCentripetal,
         2 => SplineBasis::FitUniform,
@@ -864,24 +945,17 @@ fn trace_fit(
         let c1 = a + (b - a) / 3.0 - (m0 * 2.0 + m1) * scale;
         let c2 = b + (a - b) / 3.0 - (m1 * 2.0 + m0) * scale;
         let hi = lo + h[i];
-        trace.bezier(
-            &mut [a, c1, c2, b].map(|p| Weighted(map(p), 1.0)),
-            false,
-            i,
-            [lo, hi],
-        )?;
+        emit(i, [a, c1, c2, b], [lo, hi], basis)?;
         lo = hi;
     }
-    if let Some(part) = trace.parts.first_mut() {
-        part.parameters.fit_boundary = Some(if periodic {
-            [FitBoundary::Periodic; 2]
-        } else {
-            [start_tangent, end_tangent].map(|t| {
-                if t.is_some() { FitBoundary::UnitTangent } else { FitBoundary::Natural }
-            })
-        });
-    }
-    Ok(trace)
+    let boundary = if periodic {
+        [FitBoundary::Periodic; 2]
+    } else {
+        [start_tangent, end_tangent].map(|t| {
+            if t.is_some() { FitBoundary::UnitTangent } else { FitBoundary::Natural }
+        })
+    };
+    Ok(boundary)
 }
 
 /// Factorize a tridiagonal matrix `(a, b, c)` ONCE via Thomas LU (`cp`, `inv_denom`) and solve

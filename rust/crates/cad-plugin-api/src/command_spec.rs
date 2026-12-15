@@ -325,6 +325,12 @@ impl CommandSpec {
         obj.insert("key_flags".into(), json!(self.key_flags_list()));
         obj.insert("args".into(), Value::Array(positional));
         obj.insert("flags".into(), Value::Array(flags));
+        if let Some(create) = self.args.iter().find(|a| a.name == "create") {
+            obj.insert("drawing_schema".into(), create.to_mcp_property_schema());
+        }
+        if let Some(edit) = self.args.iter().find(|a| a.name == "edit") {
+            obj.insert("edit_schema".into(), edit.to_mcp_property_schema());
+        }
         obj.insert("json_output_keys".into(), json!(self.json_output_keys));
         obj.insert("examples".into(), json!(self.examples));
         Value::Object(obj)
@@ -796,6 +802,7 @@ const MEASURE_ARGS: &[ArgSpec] = &[
     flg("block", "--block", None, ArgType::String, false, None, &[], "Optional block name substring filter when instances=true"),
     flg("loops", "--loops", None, ArgType::Boolean, false, Some("false"), &[], "Extract individual closed planar polygon loops with area_m2 and contained_texts"),
     flg("line_faces", "--line-faces", None, ArgType::Boolean, false, Some("false"), &[], "Single-layout LINE faces in scene XY before gap repair, hole deduction and area filters. Use loops for edge sources. CLI requires JSON."),
+    flg("only", "--only", None, ArgType::String, false, None, &["blocks", "lengths"], "Skip area solving and return grouped blocks or Model lengths for one layout",),
     flg("mixed_faces", "--mixed-faces", None, ArgType::Boolean, false, Some("false"), &[], "Compare current and source-curve faces in bounded single-layout partitions before gap repair and area rules. CLI requires JSON."),
     flg("min_area", "--min-area", None, ArgType::Number, false, Some("0.0"), &[], "Minimum polygon area in CAD squared units when loops=true"),
     flg_cli_only("no_vertices", "--no-vertices", None, ArgType::Boolean, false, Some("false"), &[], "Omit polygon vertex coordinates from --loops output"),
@@ -891,8 +898,60 @@ const DIFF_ARGS: &[ArgSpec] = &[
     ARG_JSON_CLI_ONLY,
 ];
 
+const DRAWING_SCHEMA: &str = r#"{
+    "type":"object","additionalProperties":false,"required":["units","entities"],
+    "properties":{
+        "units":{"enum":["mm","cm","m","in","ft"]},
+        "dimension_height":{"type":"number","exclusiveMinimum":0},
+        "dimension_styles":{"type":"array","maxItems":128,"items":{"type":"object","required":["name","text_height"],"properties":{"name":{"type":"string"},"text_height":{"type":"number","exclusiveMinimum":0},"arrow_size":{"type":"number","exclusiveMinimum":0},"decimals":{"type":"integer","minimum":0,"maximum":8}}}},
+        "layouts":{"type":"array","maxItems":64,"items":{"type":"object","required":["name","paper_mm","viewports"],"properties":{"name":{"type":"string"},"paper_mm":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number","exclusiveMinimum":0}},"viewports":{"type":"array","minItems":1,"items":{"type":"object","required":["center","size","view_center","view_height"],"description":"center [x,y] and size [w,h] in paper mm, view_center [x,y] and view_height in model units."}}}}},
+        "layers":{"type":"array","items":{"type":"object","required":["name","color"],"properties":{"name":{"type":"string"},"color":{"type":"integer","minimum":1,"maximum":255}}}},
+        "blocks":{"type":"array","items":{"type":"object","required":["name","entities"],"properties":{"name":{"type":"string"},"entities":{"type":"array","minItems":1,"items":{"type":"object"},"description":"Local primitives relative to [0,0]. No inserts or dimensions."}}}},
+        "entities":{"type":"array","minItems":1,"items":{
+            "type":"object","required":["type"],
+            "properties":{"type":{"enum":["line","rect","polyline","circle","arc","text","insert","dimension","ellipse","spline","mtext","hatch"]},"layer":{"type":"string","default":"0"}},
+            "description":"All points [x,y]. line/rect: from,to. polyline: points,closed?. circle: center,radius. arc: center,radius,start_deg,end_deg (CCW). text: at,value,height,rotation_deg?. insert: at,block,scale?,rotation_deg?. dimension: from,to,axis (x or y),offset (signed perpendicular distance from first point), style?. ellipse: center,major_axis (semi-axis vector),ratio. spline: degree,control_points. mtext: at,value,height,width,rotation_deg?. hatch: points,holes? (interior rings)."
+        }}
+    }
+}"#;
+
+const EDIT_SCHEMA: &str = r#"{
+    "type":"object","additionalProperties":false,"required":["snapshot_version","operations"],
+    "properties":{
+        "snapshot_version":{"type":"string","minLength":1,"description":"From query --instances --layout Model"},
+        "operations":{"type":"array","minItems":1,"maxItems":1024,"items":{
+            "type":"object","additionalProperties":false,"required":["op","handle_hex"],
+            "oneOf":[
+              {"properties":{"op":{"const":"move_insert"}},"required":["block","delta"]},
+              {"properties":{"op":{"enum":["move","copy"]}},"required":["etype","delta"]},
+              {"properties":{"op":{"const":"rotate"}},"required":["etype","center","angle_deg"]},
+              {"properties":{"op":{"const":"scale"}},"required":["etype","center","factor"]},
+              {"properties":{"op":{"const":"delete"}},"required":["etype"]}
+            ],
+            "properties":{
+                "op":{"enum":["move_insert","move","copy","rotate","scale","delete"]},
+                "etype":{"enum":["LINE","ARC","CIRCLE","TEXT","LWPOLYLINE","INSERT","ELLIPSE","SPLINE","MTEXT","HATCH"]},
+                "center":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}},
+                "angle_deg":{"type":"number","description":"Counterclockwise angle"},
+                "factor":{"type":"number","exclusiveMinimum":0},
+                "handle_hex":{"type":"string","pattern":"^[a-fA-F0-9]{1,16}$"},
+                "block":{"type":"string","description":"INSERT only. Required exact raw_block_name from the selected Model insert"},
+                "delta":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2,"description":"World XY displacement in drawing units"}
+            }
+        }}
+    }
+}"#;
+
 const ANNOTATE_ARGS: &[ArgSpec] = &[
-    pos("file", ArgType::Path, true, "Path to source .dwg or .dxf file"),
+    ArgSpec {
+        mcp_schema_json: Some(EDIT_SCHEMA),
+        ..flg("edit", "--edit", None, ArgType::Path, false, None, &[], "Move, copy, rotate, uniformly scale or delete independent top-level Model entities. Supply file, edit and a new same-format out. CLI takes a JSON path or - for stdin, MCP takes an object. No associative updates.")
+    },
+    pos("file", ArgType::Path, false, "Source .dwg or .dxf file for edits or review. Omit for create."),
+    ArgSpec {
+        mcp_schema_json: Some(DRAWING_SCHEMA),
+        ..flg("create", "--create", None, ArgType::Path, false, None, &[], "Create a new Model drawing. CLI takes a JSON file or - for stdin. MCP takes the inline drawing object. Supply only create and out.")
+    },
     flg("out", "--out", Some("-o"), ArgType::Path, true, None, &[], "Output .dxf or .dwg file path (must differ from input file)"),
     flg_cli_only("note", "--note", None, ArgType::StringArray, false, None, &[], "Repeatable review callout: \"x,y,message\" (commas allowed in message)"),
     mcp_prop(
@@ -1025,14 +1084,18 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
         name: "annotate",
         mcp_tool_name: "cad_annotate",
         verb: VerbKind::Annotate,
-        summary: "Non-destructively draw AI review revision clouds & callouts on a dedicated layer to a new .dxf or .dwg file",
+        summary: "Create a .dxf or .dwg (create + out), edit Model entities (file + edit + out) or annotate a copy (file + out)",
         output_kind: "dxf|dwg+json",
         args: ANNOTATE_ARGS,
         json_output_keys: &[
             "ok", "input_path", "out_dxf_path", "layer",
             "annotations_added", "audit_anomalies_added", "elicitation",
+            "input_snapshot_version", "changes", "scope", "associations_updated",
+            "mode", "out_path", "format", "units", "entities_created", "blocks_created", "layers_created", "dimension_styles_created", "layouts_created", "viewports_created", "readback_verified",
         ],
         examples: &[
+            "maiyulao-cad annotate --create plan.json -o plan.dwg --json",
+            "maiyulao-cad annotate plan.dwg --edit moves.json -o moved.dwg --json",
             "maiyulao-cad annotate drawing.dwg -o reviewed.dxf --note \"1200,850,Verify clearance\" --include-audit --json",
         ],
     },

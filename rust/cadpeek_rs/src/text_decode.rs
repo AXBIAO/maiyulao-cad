@@ -302,7 +302,10 @@ pub(crate) fn resolve_effective_block_name_rs(
             .map(|br| br.name.clone())
             .filter(|n| !n.trim().is_empty())
     };
-    if let Some(def_h) = doc.dynamic_definition_for_insert(ins.common.handle) {
+    // acadrust also returns the referenced definition for ordinary static inserts.
+    if let Some(def_h) = doc.dynamic_definition_for_insert(ins.common.handle)
+        .filter(|h| cad_kernel::resolve_insert_block(doc, ins).is_some_and(|br| br.handle != *h))
+    {
         if let Some(name) = find_name_by_handle(def_h) {
             return (name, true);
         }

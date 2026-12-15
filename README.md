@@ -232,6 +232,8 @@ maiyulao-cad query drawing.dwg --instances --block "DOOR*" --json
 maiyulao-cad query drawing.dwg --like-bbox 100,200,150,250 --json
 
 # 3. MEASURE — BOM CSV export & closed-room net area with 1.0 drawing unit gap closure
+maiyulao-cad measure drawing.dwg --only blocks --json
+maiyulao-cad measure drawing.dwg --layout Model --only lengths --json
 maiyulao-cad measure drawing.dwg --csv-dir ./bom_csv --json
 maiyulao-cad measure drawing.dwg --loops --min-area 1.0 --gap-tol 1.0 --json
 
@@ -248,9 +250,23 @@ maiyulao-cad audit drawing.dwg --domain aec --with-axes --json
 # 6. DIFF — RANSAC auto-aligned revision diff with wavy redline PDF
 maiyulao-cad diff v1.dwg v2.dwg --tol 0.5 --auto-align -o redline.pdf --json
 
+# Create a new editable drawing from the sample JSON
+maiyulao-cad annotate --create examples/apartment.json -o apartment.dwg --json
+maiyulao-cad measure apartment.dwg --layer AREA --loops --json
+
 # 7. ANNOTATE — Write AI review clouds & callouts to a new .dwg / .dxf
 maiyulao-cad annotate drawing.dwg -o reviewed.dwg --note "1200,850,Verify beam depth" --include-audit --json
 ```
+
+The [detail sheet](examples/detail-sheet.json) shows solid hatching with a hole, a spline, an ellipse, multiline text, a dimension style and a paper viewport. Use `--edit` to move, copy, rotate, uniformly scale or delete independent Model entities.
+
+To move an existing block reference, get its handle and snapshot with `query --instances --layout Model --no-rotate`, then run `annotate apartment.dwg --edit moves.json -o moved.dwg --json`. Only the selected placements move. Wall openings and dimensions stay in place. The [drawing guide](examples/drawing.md) shows how to build the request for CLI, MCP and Python.
+
+### Repeated measurements
+
+Use `--only blocks` for grouped block counts or `--layout Model --only lengths` for model lengths. Both skip the area solver. MCP accepts the same `only` values. In a persistent process, a full default Model measurement supplies loops and layer areas for subsequent requests, including changes of unit or scale. Layers, windows, gap repair and nondefault visibility are computed separately.
+
+For reuse across CLI processes, set `export CADPEEK_MEASURE_CACHE_DIR="$HOME/.cache/maiyulao-cad"`. Use a private directory because entries contain the original JSON. Single-layout summaries and loop reports are keyed by arguments, build, settings, drawing and XREF snapshot. The cache holds up to 32 entries of up to 4 MiB each. Degraded results, CSV exports and context writes bypass reuse. Unset the variable to disable it or delete the `measure-v1` subdirectory to clear it.
 
 ### Python SDK (Thin PyO3 Binding)
 ```python

@@ -254,6 +254,45 @@ def test_public_text_pages_match_inspect(drawing):
     assert [(e["handle_hex"], e.get("text")) for e in rows] == expected
 
 
+def test_local_blocks_and_paper_schedules_are_discoverable_from_model():
+    drawing = str(PUBLIC_DIR / "blocks_and_tables_-_metric.dwg")
+    model = _run_cli("inspect", drawing, "--layout", "Model", "--json")["inspect"]
+    assert model["active_layout"] == "Model"
+    assert model["xref_status"] == model["xrefs"] == []
+    assert not model["native_tables"] and not model["grid_tables"] and not model.get("title_block")
+    assert model["texts_total"] == 75
+    paper, = model["paper_layouts_summary"]
+    assert paper["name"] == "ISO A1"
+    assert paper["title_block"]["drawing_title"] == "FLOOR PLANS"
+    assert paper["native_tables_count"] == 2
+    assert sorted(paper["native_table_titles"]) == ["DOOR SCHEDULE", "WINDOW SCHEDULE"]
+    hint, = model["other_layouts"]
+    assert hint["direct_native_tables"] == 2 and hint["drawing_title"] == "FLOOR PLANS"
+    health = _run_cli("audit", drawing, "--layout", "Model", "--json")["health"]
+    codes = {row["code"] for row in health["findings"]}
+    assert paper["design_notes_count"] > 0
+    # The title INSERT includes the sheet border. Its full extent must not
+    # hide independent MTEXT inside the border.
+    sheet = _run_cli("inspect", drawing, "--layout", paper["name"], "--json")["inspect"]
+    notes = next(n for n in sheet["design_notes"] if n["header"] == "GENERAL NOTES:")
+    assert notes["line_count"] == 9
+    x0, y0, x1, y1 = sheet["title_block"]["bbox"]
+    nx, ny = notes["bbox"][:2]
+    assert x0 < nx < x1 and y0 < ny < y1
+    assert not codes.intersection({"MISSING_XREFS", "MISSING_TITLE_BLOCK", "MISSING_DESIGN_NOTES"})
+    assert "ZERO_LENGTH_ENTITIES" in codes
+    assert health["paper_title_block_layouts"] == ["ISO A1"]
+    assert not health["has_title_block"] and health["table_count"] == 0
+
+    request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+               "params": {"name": "cad_inspect", "arguments": {
+                   "file": drawing, "layout": "Model", "fields": "paper_layouts_summary,other_layouts"}}}
+    out = subprocess.check_output([str(RUST_BIN), "mcp"], text=True, input=json.dumps(request) + "\n", timeout=60)
+    result = json.loads(json.loads(out)["result"]["content"][0]["text"])
+    assert result["paper_layouts_summary"] == [paper]
+    assert result["other_layouts"] == [hint]
+
+
 def test_each_layout_extracted_once(tmp_path, monkeypatch):
     drawing = str(PUBLIC_DIR / "sample_AC1018.dwg")
     for transport in ("cli", "mcp"):

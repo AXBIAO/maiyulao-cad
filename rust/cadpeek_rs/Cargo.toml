@@ -56,7 +56,7 @@ required-features = ["engine-eval"]
 source-audit = ["cli", "acadrust/serde"]
 default = ["python"]
 python = ["dep:pyo3"]
-cli = ["dep:clap"]
+cli = ["dep:clap", "dep:sha2"]
 engine-eval = []
 polygonize-eval = ["engine-eval"]
 # Opt-in feature to embed a user-supplied OFL subset CJK font (<= 5 MiB) via
@@ -67,6 +67,7 @@ embedded-cjk-font = []
 sha2 = "0.10"
 
 [dependencies]
+sha2 = { version = "0.10", optional = true }
 acadrust = { workspace = true, features = ["render", "export"] }
 cad-enablers = { path = "../crates/cad-enablers" }
 cad-kernel = { path = "../crates/cad-kernel" }

@@ -913,6 +913,9 @@ pub struct OtherLayoutHint {
     pub name: String,
     pub entities: usize,
     pub texts: usize,
+    pub direct_native_tables: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drawing_title: Option<String>,
     pub hint: String,
 }
 
@@ -925,6 +928,10 @@ pub struct RejectedTitleField {
 
 #[derive(Serialize, Clone)]
 pub struct TitleBlockInfo {
+    // An attributed INSERT may include the entire sheet border. Keep its
+    // text footprint separate from the public geometry used for framing.
+    #[serde(skip)]
+    pub(crate) attribute_bbox: Option<[f64; 4]>,
     pub source: &'static str,
     pub bbox: [f64; 4],
     pub company: Option<String>,
@@ -945,6 +952,12 @@ pub struct TitleBlockInfo {
     pub title_block_raw_cells: Vec<(String, String)>,
     #[serde(default)]
     pub grid: Vec<Vec<String>>,
+}
+
+impl TitleBlockInfo {
+    pub(crate) fn text_bbox(&self) -> [f64; 4] {
+        self.attribute_bbox.unwrap_or(self.bbox)
+    }
 }
 
 #[derive(Serialize, Clone)]
@@ -2404,6 +2417,10 @@ pub struct PaperLayoutSummary {
     pub design_notes_count: usize,
     pub grid_tables_count: usize,
     pub native_tables_count: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub native_table_titles: Vec<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub title_block_budget_capped: bool,
 }
 
 #[derive(Serialize, Clone)]

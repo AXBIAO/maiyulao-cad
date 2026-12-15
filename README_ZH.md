@@ -151,7 +151,7 @@ flowchart LR
 | **`render`** | **全能高清输出器** | 按后缀自动出高清裁图 JPG/PNG、中文可搜索矢量 PDF、分层 SVG、`--split-frames` 拆图、`--tiles` 卫星地图瓦片 |
 | **`audit`** | **客观审图质检员** | 抓手改假尺寸（文本 vs 几何）、引线指向绑定、`--domain aec`（建筑轴网/表图核对/天正）、`--domain mcad`（机械公差） |
 | **`diff`** | **版本对比找茬王** | 平移不变容差 + `--auto-align` 自动配准比对增删改，直出 CAD 修订云线红线 PDF / JPG |
-| **`annotate`** | **无损批注回写器** | 把审图意见与假尺寸告警画成修订云线写进新 `.dwg` / `.dxf` 的专属图层，绝不破坏原图 |
+| **`annotate`** | **绘图、移块和批注** | 用 `--create` 从 JSON 新建二维图纸，或用 `--edit` 移动、复制、旋转、等比缩放和删除独立图元。审图批注可写入新 `.dwg` / `.dxf` 的专属图层 |
 
 ---
 
@@ -242,6 +242,8 @@ maiyulao-cad query drawing.dwg --instances --block "DOOR*" --json
 maiyulao-cad query drawing.dwg --like-bbox 100,200,150,250 --json
 
 # 3. 工程算量导出 CSV / 提取闭合房间净面积（按 1 个图纸单位修补间隙）
+maiyulao-cad measure drawing.dwg --only blocks --json
+maiyulao-cad measure drawing.dwg --layout Model --only lengths --json
 maiyulao-cad measure drawing.dwg --csv-dir ./bom_csv --json
 maiyulao-cad measure drawing.dwg --loops --min-area 1.0 --gap-tol 1.0 --json
 
@@ -258,9 +260,25 @@ maiyulao-cad audit drawing.dwg --domain aec --with-axes --json
 # 6. 两版图纸自动配准找茬并输出修订云线红线 PDF
 maiyulao-cad diff v1.dwg v2.dwg --tol 0.5 --auto-align -o redline.pdf --json
 
+# 从零创建可编辑平面图，再单独测量外轮廓
+maiyulao-cad annotate --create examples/apartment.json -o apartment.dwg --json
+maiyulao-cad measure apartment.dwg --layer AREA --loops --json
+
 # 7. 把审图批注与假尺寸告警无损写回新 .dwg 文件
 maiyulao-cad annotate drawing.dwg -o reviewed.dwg --note "1200,850,核对梁高与配筋" --include-audit --json
 ```
+
+[平面图示例](examples/apartment.json) 的外轮廓是 10 米 × 7.2 米，包含墙体，面积为 72 平方米。[绘图指南](examples/drawing.md) 包含 JSON 字段、MCP 调用和 Python 示例。
+
+[详图样例](examples/detail-sheet.json) 演示了带孔实体填充、椭圆、样条、多行文字、命名尺寸样式和布局视口。用 `annotate --create examples/detail-sheet.json -o detail.dwg --json` 建图，再用 `render detail.dwg --layout "Detail Sheet" -o detail.jpg` 查看纸空间。
+
+要单独移动其中一扇门，先用 `query apartment.dwg --instances --layout Model --no-rotate --json` 获取版本、句柄和原始块名，再按指南生成 `moves.json`，执行 `annotate apartment.dwg --edit moves.json -o moved.dwg --json`。输出须为同格式新文件。仅图块移动，墙洞和尺寸保持原位，需渲染复核。
+
+### 重复算量
+
+只统计图块用 `--only blocks`，只统计模型空间线长用 `--layout Model --only lengths`。两者都跳过闭环求解。MCP 的 `cad_measure` 接受相同的 `only` 值。同一进程内，先做一次默认的完整模型算量，后续查询可复用闭环和分层面积。更换单位或比例尺只需重新换算。图层、区域、吸附间隙和非默认可见性会独立计算。
+
+要让多次 CLI 调用共享结果，可设置 `export CADPEEK_MEASURE_CACHE_DIR="$HOME/.cache/maiyulao-cad"`。请使用私有目录，缓存文件包含原始 JSON。单布局的完整汇总和闭环 JSON 会按命令参数、构建版本、项目设置、主图和外部参照校验。最多保留 32 份，每份最多 4 MiB。降级结果、CSV 导出和保存设置会跳过缓存。取消设置即可停用，删除该目录下的 `measure-v1` 可清空缓存。
 
 ### Python SDK（超薄 PyO3 原生绑定）
 ```python

@@ -75,7 +75,7 @@ fn same_acis(a: &AcisData, b: &AcisData) -> bool {
     matches!((sat(a),sat(b)),(Some(x),Some(y)) if !x.records.is_empty() && x == y)
 }
 
-pub(super) fn same_review(a: &EntityType, b: &EntityType) -> bool {
+pub(crate) fn same_review(a: &EntityType, b: &EntityType) -> bool {
     match (a, b) {
         // Keep the mandatory annotation check focused on placement and
         // message. Styling changes still go through the publication gate.
@@ -353,7 +353,7 @@ pub(super) fn same_payload(a: &EntityType, b: &EntityType) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::health_annotate::{
+    use crate::writeback::{
         enforce_writeback_publication_gate, publish_annotation, writeback_differences,
     };
     use acadrust::entities::{Insert, Solid3D};
