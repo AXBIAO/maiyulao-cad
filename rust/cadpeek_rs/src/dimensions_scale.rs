@@ -1567,6 +1567,7 @@ pub(crate) enum DegradedReasonKind {
     DegradedSplineGeometry,
     SceneTruncated,
     LoopNodingBudgetExceeded,
+    LoopCycleStepLimitReached,
     ConicOverlayPointBudget,
     NonPlanViewport,
     PerspectiveViewport,
@@ -1594,10 +1595,11 @@ impl DegradedReasonKind {
         } else if raw.contains("conic_overlay_point_budget") {
             Self::ConicOverlayPointBudget
         } else if raw.contains("loop_noding_budget_exceeded")
-            || raw.contains("loop_cycle")
             || raw.contains("viewport_model_loops_incomplete")
         {
             Self::LoopNodingBudgetExceeded
+        } else if raw.contains("loop_cycle") {
+            Self::LoopCycleStepLimitReached
         } else if raw == "non_plan_viewport" {
             Self::NonPlanViewport
         } else if raw == "perspective_viewport" {
@@ -1619,6 +1621,7 @@ impl DegradedReasonKind {
             | Self::DegradedSplineGeometry
             | Self::SceneTruncated
             | Self::LoopNodingBudgetExceeded
+            | Self::LoopCycleStepLimitReached
             | Self::ConicOverlayPointBudget
             | Self::Other => DegradedScope::Scene,
         }
@@ -1642,6 +1645,7 @@ impl DegradedReasonKind {
             Self::DegradedSplineGeometry => Some("degraded_spline_geometry"),
             Self::SceneTruncated => Some("scene_truncated"),
             Self::LoopNodingBudgetExceeded => Some("loop_noding_budget_exceeded"),
+            Self::LoopCycleStepLimitReached => Some("loop_cycle_step_limit_reached"),
             Self::ConicOverlayPointBudget => Some("conic_overlay_point_budget"),
             Self::NonPlanViewport | Self::PerspectiveViewport | Self::Other => None,
         }
@@ -1657,7 +1661,8 @@ impl DegradedReasonKind {
             Self::DegradedSplineGeometry => 4,
             Self::SceneTruncated => 5,
             Self::LoopNodingBudgetExceeded => 6,
-            Self::ConicOverlayPointBudget => 7,
+            Self::LoopCycleStepLimitReached => 7,
+            Self::ConicOverlayPointBudget => 8,
             Self::NonPlanViewport | Self::PerspectiveViewport | Self::Other => 255,
         }
     }
@@ -1671,6 +1676,7 @@ impl DegradedReasonKind {
             Self::NonPlanViewport => "non_plan_viewport".to_string(),
             Self::PerspectiveViewport => "perspective_viewport".to_string(),
             Self::LoopNodingBudgetExceeded => "loop_noding_budget_exceeded".to_string(),
+            Self::LoopCycleStepLimitReached => "loop_cycle_step_limit_reached".to_string(),
             Self::ConicOverlayPointBudget => "conic_overlay_point_budget".to_string(),
             Self::MemoryBudgetExceeded => "ResourceLimitExceeded".to_string(),
             Self::DegradedSplineGeometry => "degraded_spline_geometry".to_string(),
@@ -1704,6 +1710,42 @@ pub(crate) fn append_doc_degraded_reasons(
         if !reasons.iter().any(|r| r == &tag) {
             reasons.push(tag);
         }
+    }
+}
+
+/// Append full document & render-fidelity degradation reasons shared across `render`, `pdf`, and `svg`
+/// so render verbs report the same missing SHX fonts, invalid coordinates, and block-expansion
+/// limits as `inspect` (#7.7).
+pub(crate) fn append_render_doc_degraded_reasons(
+    reasons: &mut Vec<String>,
+    doc: &CadDocument,
+    probe: &ProbeInfo,
+    xref_status: &[fidelity_ext::XrefStatusItem],
+    shx_dir: Option<&str>,
+    cycle_refs_count: usize,
+    depth_truncated_count: usize,
+) {
+    append_doc_degraded_reasons(reasons, probe, xref_status);
+    let mut push_unique = |tag: String| {
+        if !reasons.iter().any(|r| r == &tag) {
+            reasons.push(tag);
+        }
+    };
+    if probe.invalid_entities > 0 {
+        push_unique(format!("invalid_coordinates({})", probe.invalid_entities));
+    }
+    if cycle_refs_count > 0 {
+        push_unique(format!("block_cycle_refs({cycle_refs_count})"));
+    }
+    if depth_truncated_count > 0 {
+        push_unique(format!("block_depth_truncated({depth_truncated_count})"));
+    }
+    let shx_reg = crate::render::cached_shx_registry(
+        shx_dir.filter(|s| !s.trim().is_empty()).map(std::path::Path::new),
+    );
+    let missing_shx = crate::shx_font::find_missing_shx_fonts_with_registry(doc, &shx_reg);
+    if !missing_shx.is_empty() {
+        push_unique(format!("missing_shx_fonts({})", missing_shx.len()));
     }
 }
 

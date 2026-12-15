@@ -553,6 +553,21 @@ pub fn enrich_audit_json_with_domain_filtered_returning_grid(
                 .as_ref()
                 .map(|r| r.door_openings.clone())
                 .unwrap_or_default();
+            if let Some(ref r) = vrooms_rep {
+                if r.degradation.degraded {
+                    audit_obj.insert("degraded".into(), json!(true));
+                    let entry = audit_obj
+                        .entry("degraded_reasons")
+                        .or_insert_with(|| json!([]));
+                    if let Some(arr) = entry.as_array_mut() {
+                        for reason in &r.degradation.degraded_reasons {
+                            if !arr.iter().any(|v| v.as_str() == Some(reason.as_str())) {
+                                arr.push(json!(reason));
+                            }
+                        }
+                    }
+                }
+            }
             audit_obj.insert(
                 "aec".into(),
                 json!({
@@ -569,6 +584,10 @@ pub fn enrich_audit_json_with_domain_filtered_returning_grid(
                         "area_m2_unavailable_reason": r.area_m2_unavailable_reason,
                         "wall_pairs_detected": r.wall_pairs_detected,
                         "virtual_bridges_inserted": r.virtual_bridges_inserted,
+                        "segments_filtered": r.segments_filtered,
+                        "door_openings_truncated": r.door_openings_truncated,
+                        "degraded": r.degradation.degraded,
+                        "degraded_reasons": r.degradation.degraded_reasons,
                     })),
                     "annotation_attributions": arrow_attrs,
                 }),

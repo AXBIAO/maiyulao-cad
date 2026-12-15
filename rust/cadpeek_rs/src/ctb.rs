@@ -172,19 +172,26 @@ pub fn parse_ctb_bytes(name: &str, raw: &[u8]) -> Result<PlotStyleTable, String>
     Err("Failed to parse CTB/STB plot style table".to_string())
 }
 
-/// Parse an AutoCAD `.ctb` / `.stb` file using `acadrust::plot_style::PlotStyleTable`.
-pub fn parse_ctb_file(path: &Path) -> CtbMap {
-    let Ok(raw) = fs::read(path) else {
-        return HashMap::new();
-    };
+/// Parse an AutoCAD `.ctb` / `.stb` file using `acadrust::plot_style::PlotStyleTable`,
+/// returning an explicit error when the file cannot be read or decoded (#7.8).
+pub fn parse_ctb_file_checked(path: &Path) -> Result<CtbMap, String> {
+    let raw = fs::read(path)
+        .map_err(|e| format!("Failed to read CTB/STB '{}': {e}", path.display()))?;
     let name = path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("style.ctb");
-    let Ok(table) = parse_ctb_bytes(name, &raw) else {
-        return HashMap::new();
-    };
-    ctb_map_from_table(&table)
+    let table = parse_ctb_bytes(name, &raw)?;
+    let map = ctb_map_from_table(&table);
+    if map.is_empty() {
+        return Err(format!("CTB/STB '{}' contained no valid plot styles", path.display()));
+    }
+    Ok(map)
+}
+
+/// Parse an AutoCAD `.ctb` / `.stb` file using `acadrust::plot_style::PlotStyleTable`.
+pub fn parse_ctb_file(path: &Path) -> CtbMap {
+    parse_ctb_file_checked(path).unwrap_or_default()
 }
 
 #[cfg(test)]

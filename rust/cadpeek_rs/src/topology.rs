@@ -36,6 +36,8 @@ pub struct DetectedFrame {
     pub layer: String,
     pub title: String,
     pub jpg_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jpg_error: Option<String>,
 }
 
 #[derive(Serialize, Clone)]
@@ -50,6 +52,8 @@ pub struct FramesOutcome {
     pub frames_truncated: bool,
     #[serde(default)]
     pub total_frames_detected: usize,
+    #[serde(flatten)]
+    pub degradation: cad_kernel::DegradationMeta,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -66,6 +70,7 @@ pub fn frames_impl(
     let detected = crate::batch_frames::detect_frames_rs(path_str, layout_arg, auto_rotate)?;
     let mut frames_out = Vec::with_capacity(detected.frames.len());
     let mut pdf_frame_args: Vec<(String, (f64, f64, f64, f64))> = Vec::new();
+    let mut degradation = detected.degradation.clone();
 
     for f in &detected.frames {
         let bb = (f.bbox[0], f.bbox[1], f.bbox[2], f.bbox[3]);
@@ -76,10 +81,11 @@ pub fn frames_impl(
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| format!("Frame_{}", f.index));
         let mut jpg_path = None;
+        let mut jpg_error = None;
         if let Some(dir) = export_dir {
             let p = Path::new(dir).join(format!("frame_{:02}.jpg", f.index));
             let p_str = p.to_string_lossy().into_owned();
-            if render_file_ex(
+            match render_file_ex(
                 path_str,
                 &p_str,
                 layout_arg,
@@ -91,10 +97,12 @@ pub fn frames_impl(
                 None,
                 None,
                 false,
-            )
-            .is_ok()
-            {
-                jpg_path = Some(p_str);
+            ) {
+                Ok(_) => jpg_path = Some(p_str),
+                Err(err) => {
+                    degradation.push(format!("frame_{}_jpg_export_failed({err})", f.index));
+                    jpg_error = Some(err);
+                }
             }
         }
         pdf_frame_args.push((title.clone(), bb));
@@ -108,6 +116,7 @@ pub fn frames_impl(
             layer: f.layer.clone(),
             title,
             jpg_path,
+            jpg_error,
         });
     }
 
@@ -137,6 +146,7 @@ pub fn frames_impl(
         pdf_path: pdf_out,
         frames_truncated: detected.frames_truncated,
         total_frames_detected: detected.total_frames_detected,
+        degradation,
     })
 }
 

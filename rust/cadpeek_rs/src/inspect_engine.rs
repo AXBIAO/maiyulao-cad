@@ -1057,6 +1057,7 @@ fn inspect_with_rows(
 
     let r2 = |v: f64| (v * 100.0).round() / 100.0;
     let mut blk_stack: Vec<String> = Vec::new();
+    let mut spline_error_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
     let ordered_ents = sort_index.entity_view(br_h, ents.as_slice().into());
     for &e in ordered_ents.iter() {
         crate::cache_version::check_cancelled()?;
@@ -1160,6 +1161,10 @@ fn inspect_with_rows(
             entity_rows_total += 1;
             if retain_rows {
                 entity_rows.push((h_hex_str.clone(), dt.to_string(), ly.clone(), aci, eb.0, eb.1, eb.2, eb.3));
+            }
+        } else if let EntityType::Spline(sp) = e {
+            if let Err(err_code) = crate::curves::trace_spline(sp, |p| p) {
+                *spline_error_counts.entry(err_code).or_insert(0) += 1;
             }
         }
 
@@ -2546,8 +2551,21 @@ fn inspect_with_rows(
     if probe.minsert_clamped_count > 0 {
         warning_counts.insert("minsert_grid_clamped".to_string(), probe.minsert_clamped_count);
     }
+    for (&err_code, &cnt) in &spline_error_counts {
+        *warning_counts.entry(err_code.to_string()).or_insert(0) += cnt;
+    }
 
     let mut degraded_reasons: Vec<String> = Vec::new();
+    for (&err_code, &cnt) in &spline_error_counts {
+        let tag = if cnt > 1 {
+            format!("{err_code}({cnt})")
+        } else {
+            err_code.to_string()
+        };
+        if !degraded_reasons.iter().any(|r| r == &tag) {
+            degraded_reasons.push(tag);
+        }
+    }
     if grid_tables_skipped_reason.as_deref() == Some("segment_budget_exhausted") {
         degraded_reasons.push("grid_tables_segment_budget_exhausted".into());
     }
@@ -2865,15 +2883,45 @@ pub fn attach_frames_to_inspect_obj(
     fr: &batch_frames::FramesOutput,
 ) {
     obj.insert("multi_frame".into(), serde_json::Value::Bool(fr.frame_count > 1));
-    obj.insert(
-        "frames".into(),
-        serde_json::json!({
-            "frame_count": fr.frame_count,
-            "total_frames_detected": fr.total_frames_detected,
-            "frames_truncated": fr.frames_truncated,
-            "frames": fr.frames,
-        }),
+    let mut frames_map = serde_json::Map::new();
+    frames_map.insert("frame_count".into(), serde_json::json!(fr.frame_count));
+    frames_map.insert(
+        "total_frames_detected".into(),
+        serde_json::json!(fr.total_frames_detected),
     );
+    frames_map.insert(
+        "frames_truncated".into(),
+        serde_json::json!(fr.frames_truncated),
+    );
+    if fr.sub_views_truncated {
+        frames_map.insert("sub_views_truncated".into(), serde_json::json!(true));
+    }
+    if fr.total_sub_views_detected > 0 {
+        frames_map.insert(
+            "total_sub_views_detected".into(),
+            serde_json::json!(fr.total_sub_views_detected),
+        );
+    }
+    if fr.degradation.degraded {
+        frames_map.insert("degraded".into(), serde_json::json!(true));
+        frames_map.insert(
+            "degraded_reasons".into(),
+            serde_json::json!(fr.degradation.degraded_reasons),
+        );
+        obj.insert("degraded".into(), serde_json::json!(true));
+        let entry = obj
+            .entry("degraded_reasons")
+            .or_insert_with(|| serde_json::json!([]));
+        if let Some(arr) = entry.as_array_mut() {
+            for r in &fr.degradation.degraded_reasons {
+                if !arr.iter().any(|v| v.as_str() == Some(r.as_str())) {
+                    arr.push(serde_json::json!(r));
+                }
+            }
+        }
+    }
+    frames_map.insert("frames".into(), serde_json::json!(fr.frames));
+    obj.insert("frames".into(), serde_json::Value::Object(frames_map));
     if !fr.sub_views.is_empty() {
         obj.insert("sub_views".into(), serde_json::json!(fr.sub_views));
     }
@@ -2985,6 +3033,15 @@ pub fn apply_inspect_token_budget(
         ),
     ];
 
+    // Track live native_tables length so frames[].table_indices (which packs
+    // `0..native_len` followed by `native_len + grid_idx`) stays synchronized and
+    // free of dangling indices when native_tables or grid_tables are pruned (#7.3).
+    let mut cur_native_len = obj
+        .get("native_tables")
+        .and_then(|v| v.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
+
     for &(field, trunc_flag, hint_tpl) in steps {
         if cur_len(obj) <= max_bytes {
             break;
@@ -3006,7 +3063,57 @@ pub fn apply_inspect_token_budget(
                 if let Some(arr) = obj.get_mut(field).and_then(|v| v.as_array_mut()) {
                     arr.truncate(target);
                 }
-                if field == "design_notes" {
+                if field == "native_tables" {
+                    let prev_native_len = cur_native_len;
+                    cur_native_len = target;
+                    if let Some(fr_obj) = obj.get_mut("frames").and_then(|v| v.as_object_mut()) {
+                        if let Some(farr) = fr_obj.get_mut("frames").and_then(|v| v.as_array_mut()) {
+                            for f in farr.iter_mut() {
+                                if let Some(idxs) = f
+                                    .as_object_mut()
+                                    .and_then(|fm| fm.get_mut("table_indices"))
+                                    .and_then(|v| v.as_array_mut())
+                                {
+                                    let mut remapped = Vec::with_capacity(idxs.len());
+                                    for v in idxs.iter() {
+                                        if let Some(idx_u64) = v.as_u64() {
+                                            let idx = idx_u64 as usize;
+                                            if idx < prev_native_len {
+                                                if idx < target {
+                                                    remapped.push(serde_json::json!(idx));
+                                                }
+                                            } else {
+                                                let grid_idx = idx - prev_native_len;
+                                                remapped.push(serde_json::json!(target + grid_idx));
+                                            }
+                                        }
+                                    }
+                                    *idxs = remapped;
+                                }
+                            }
+                        }
+                    }
+                } else if field == "grid_tables" {
+                    let native_len = cur_native_len;
+                    if let Some(fr_obj) = obj.get_mut("frames").and_then(|v| v.as_object_mut()) {
+                        if let Some(farr) = fr_obj.get_mut("frames").and_then(|v| v.as_array_mut()) {
+                            for f in farr.iter_mut() {
+                                if let Some(idxs) = f
+                                    .as_object_mut()
+                                    .and_then(|fm| fm.get_mut("table_indices"))
+                                    .and_then(|v| v.as_array_mut())
+                                {
+                                    idxs.retain(|v| {
+                                        v.as_u64().is_some_and(|idx_u64| {
+                                            let idx = idx_u64 as usize;
+                                            idx < native_len || (idx - native_len) < target
+                                        })
+                                    });
+                                }
+                            }
+                        }
+                    }
+                } else if field == "design_notes" {
                     // Synchronize frames[].design_note_indices so zero out-of-bounds indices survive!
                     if let Some(fr_obj) = obj.get_mut("frames").and_then(|v| v.as_object_mut()) {
                         if let Some(farr) = fr_obj.get_mut("frames").and_then(|v| v.as_array_mut()) {

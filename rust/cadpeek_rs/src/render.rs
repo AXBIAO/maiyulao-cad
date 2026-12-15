@@ -6,7 +6,7 @@
 //! `.ctb` plot-style support, SHX + CJK TTF text, dense-GIS label de-confliction,
 //! clipped vector hatches, embedded `RasterImage`s, and adaptive JPEG compression.
 
-use crate::ctb::{parse_ctb_file, CtbMap};
+use crate::ctb::CtbMap;
 use crate::rich_ir::{
     build_rich_scene_ir_prepared_with_font, PreparedLayout, ResolvedColor, RichBuildOptions, RichFillRule,
     RichPrimitive, RichSceneIR, StyleEntry,
@@ -206,6 +206,27 @@ pub fn load_cached_doc(path: &Path) -> Result<(Arc<CadDocument>, ProbeInfo, bool
     let key_path = path.to_string_lossy();
     let (cached, hit) = crate::load_cad_doc_cached_with_hit(&key_path)?;
     Ok((Arc::clone(&cached.doc), cached.probe.clone(), hit))
+}
+
+pub(crate) fn load_font_with_source_checked(
+    font_path: Option<&str>,
+) -> (Option<(Arc<Font>, String)>, Option<String>) {
+    let explicit = font_path.map(str::trim).filter(|s| !s.is_empty());
+    let loaded = load_font_with_source(explicit);
+    let warning = if let Some(req) = explicit {
+        let matched = loaded.as_ref().is_some_and(|(_, used)| {
+            used == req
+                || Path::new(used).canonicalize().ok() == Path::new(req).canonicalize().ok()
+        });
+        if matched {
+            None
+        } else {
+            Some(format!("font_unavailable({req})"))
+        }
+    } else {
+        None
+    };
+    (loaded, warning)
 }
 
 pub(crate) fn load_font_with_source(font_path: Option<&str>) -> Option<(Arc<Font>, String)> {
@@ -2862,6 +2883,8 @@ pub struct RenderOutcome {
     pub fallback_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub missing_glyphs: Option<MissingGlyphsReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_source: Option<String>,
     #[serde(default)]
     pub degraded: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -3205,17 +3228,23 @@ pub fn render_file_with_labels(
         fallback_reason = Some("tianzheng_suspected".to_string());
     } else if probe.unknown_entities > 0 {
         fallback_reason = Some(format!("unknown_entities={}", probe.unknown_entities));
-    } else if prepared.has_image {
-        fallback_reason = Some("unsupported_IMAGE".to_string());
     } else if prepared.has_underlay {
         fallback_reason = Some("unsupported_UNDERLAY".to_string());
     }
 
     crate::error_classify::validate_theme(theme)?;
     let theme_mode = ThemeMode::parse(theme);
-    let ctb_map = ctb_path
-        .map(|cp| parse_ctb_file(Path::new(cp)))
-        .filter(|m| !m.is_empty());
+    let mut degraded_reasons: Vec<String> = Vec::new();
+    let ctb_map = match ctb_path.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(cp) => match crate::ctb::parse_ctb_file_checked(Path::new(cp)) {
+            Ok(m) => Some(m),
+            Err(err) => {
+                degraded_reasons.push(format!("ctb_unreadable({cp}: {err})"));
+                None
+            }
+        },
+        None => None,
+    };
     let vp = Viewport::new(target_bbox, max_px, prepared.ucs_deg);
     let _canvas = crate::memory_budget::reserve("raster canvas", (vp.width as usize).saturating_mul(vp.height as usize).saturating_mul(12))?;
     let lut = PaletteLut::new_with_ctb(theme_mode, ctb_map.as_ref());
@@ -3249,7 +3278,11 @@ pub fn render_file_with_labels(
         shx_dir: shx_dir.map(String::from),
         layer_filter,
     };
-    let font_pair = load_font_with_source(font_path);
+    let (font_pair, font_warn) = load_font_with_source_checked(font_path);
+    if let Some(w) = font_warn {
+        degraded_reasons.push(w);
+    }
+    let font_source = font_pair.as_ref().map(|(_, s)| s.clone());
     let ir = build_rich_scene_ir_prepared_with_font(
         &doc, path, &prepared, &opts, font_pair.as_ref().map(|(f, _)| f.as_ref()),
     );
@@ -3351,9 +3384,16 @@ pub fn render_file_with_labels(
         scene_bbox.2,
         scene_bbox.3,
     ]);
-    let mut degraded_reasons: Vec<String> = Vec::new();
     let xref_status = crate::fidelity_ext::collect_xref_status_rs(&doc, path);
-    crate::append_doc_degraded_reasons(&mut degraded_reasons, &probe, &xref_status);
+    crate::append_render_doc_degraded_reasons(
+        &mut degraded_reasons,
+        &doc,
+        &probe,
+        &xref_status,
+        shx_dir,
+        ir.cycle_refs_count,
+        ir.depth_truncated_count,
+    );
     let degraded = !degraded_reasons.is_empty();
     let labels = labels_path.map(|path| crate::svg_labels::export_labels_from_scene(
         path, &ir, vp, (final_w, final_h), out_bb, font, shx_reg,
@@ -3376,6 +3416,7 @@ pub fn render_file_with_labels(
         recommend_fallback: fallback_reason.is_some(),
         fallback_reason,
         missing_glyphs,
+        font_source,
         degraded,
         degraded_reasons,
     }, labels))

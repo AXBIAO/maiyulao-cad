@@ -714,6 +714,9 @@ fn trace_knots(
     mut trace: SplineTrace,
 ) -> CurveResult<SplineTrace> {
     let n = controls.len();
+    if degree > MAX_DEGREE as i32 {
+        return Err("spline_degree_exceeds_limit");
+    }
     let d = degree as usize;
     if !(1..=MAX_DEGREE).contains(&d)
         || d >= n

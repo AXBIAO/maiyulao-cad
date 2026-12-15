@@ -79,9 +79,17 @@ pub struct FrameInfo {
     pub inferred_scale: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sub_views: Vec<SubViewRegion>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sub_views_truncated: bool,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub total_sub_views_detected: usize,
     pub matched_title_block: Option<TitleBlockInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title_block: Option<TitleBlockInfo>,
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
 }
 
 #[derive(Serialize, Clone)]
@@ -95,9 +103,15 @@ pub struct FramesOutput {
     pub total_frames_detected: usize,
     #[serde(default)]
     pub frames_truncated: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sub_views_truncated: bool,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub total_sub_views_detected: usize,
     pub frames: Vec<FrameInfo>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sub_views: Vec<SubViewRegion>,
+    #[serde(flatten)]
+    pub degradation: cad_kernel::DegradationMeta,
 }
 
 #[derive(Serialize, Clone)]
@@ -166,14 +180,29 @@ pub struct CatalogEntry {
     pub visible_entities: usize,
     pub text_count: usize,
     pub table_count: usize,
-    pub frame_count: usize,
+    pub frame_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_error: Option<String>,
     pub design_note_count: usize,
     pub title_block: Option<TitleBlockInfo>,
     pub table_titles: Vec<String>,
     pub design_notes_preview: Vec<String>,
     pub needs_oda_fallback: bool,
-    pub elapsed_ms: u64,
+    pub elapsed_ms: Option<u64>,
     pub keywords: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct SkippedDirEntry {
+    pub path: String,
+    pub error: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct FailedSearchFile {
+    pub rel_path: String,
+    pub file: String,
+    pub error: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -200,7 +229,11 @@ struct CatalogIndexFile {
     total_files: usize,
     succeeded: usize,
     failed: usize,
-    elapsed_ms: u64,
+    elapsed_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    skipped_dirs: Vec<SkippedDirEntry>,
+    #[serde(flatten)]
+    degradation: cad_kernel::DegradationMeta,
     entries: Vec<CatalogEntry>,
 }
 
@@ -212,7 +245,7 @@ pub struct BatchCatalogOutcome {
     pub total_files: usize,
     pub succeeded: usize,
     pub failed: usize,
-    pub elapsed_ms: u64,
+    pub elapsed_ms: Option<u64>,
     pub catalog_json_path: String,
     pub catalog_csv_path: String,
     pub catalog_jsonl_path: String,
@@ -222,6 +255,10 @@ pub struct BatchCatalogOutcome {
     pub manifest: Option<CatalogIntegrityManifest>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_graph: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_dirs: Vec<SkippedDirEntry>,
+    #[serde(flatten)]
+    pub degradation: cad_kernel::DegradationMeta,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -278,6 +315,14 @@ pub struct CatalogSearchOutput {
     pub truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_offset: Option<usize>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub failed_drawings: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_files: Vec<FailedSearchFile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_dirs: Vec<SkippedDirEntry>,
+    #[serde(flatten)]
+    pub degradation: cad_kernel::DegradationMeta,
     pub results: Vec<CatalogSearchHit>,
 }
 
@@ -664,6 +709,13 @@ fn infer_subview_scale(sub_dims: &[&DimItem]) -> Option<f64> {
     counts.first().map(|(s, _)| *s)
 }
 
+struct SubViewExtractionResult {
+    sub_views: Vec<SubViewRegion>,
+    total_detected: usize,
+    truncated: bool,
+    geom_budget_capped: bool,
+}
+
 fn extract_sub_views_in_frame(
     frame_id: usize,
     frame_bbox: [f64; 4],
@@ -671,12 +723,17 @@ fn extract_sub_views_in_frame(
     frame_texts: &[TextItem],
     frame_dims: &[&DimItem],
     exclude_boxes: &[[f64; 4]],
-) -> Vec<SubViewRegion> {
+) -> SubViewExtractionResult {
     let fw = (frame_bbox[2] - frame_bbox[0]).abs();
     let fh = (frame_bbox[3] - frame_bbox[1]).abs();
     let frame_area = fw * fh;
     if fw <= 1e-6 || fh <= 1e-6 || frame_area <= 1e-9 {
-        return Vec::new();
+        return SubViewExtractionResult {
+            sub_views: Vec::new(),
+            total_detected: 0,
+            truncated: false,
+            geom_budget_capped: false,
+        };
     }
     let frame_diag = fw.hypot(fh);
     let mut hs: Vec<f64> = frame_texts
@@ -696,7 +753,7 @@ fn extract_sub_views_in_frame(
         })
     };
 
-    let mut geom_boxes: Vec<[f64; 4]> = Vec::new();
+    let mut geom_boxes: Vec<([f64; 4], usize)> = Vec::new();
     let mut horiz_lines: Vec<[f64; 4]> = Vec::new();
     for (_h, et, _ly, _aci, x0, y0, x1, y1) in entity_rows {
         let (bx0, by0, bx1, by1) = (x0.min(*x1), y0.min(*y1), x0.max(*x1), y0.max(*y1));
@@ -725,26 +782,62 @@ fn extract_sub_views_in_frame(
         if et == "LINE" && eh <= med_h * 0.2 && ew >= med_h {
             horiz_lines.push([bx0, by0, bx1, by1]);
         }
-        geom_boxes.push([bx0, by0, bx1, by1]);
+        geom_boxes.push(([bx0, by0, bx1, by1], 1));
     }
     if geom_boxes.len() < 3 {
-        return Vec::new();
-    }
-    if geom_boxes.len() > 8000 {
-        geom_boxes.truncate(8000);
+        return SubViewExtractionResult {
+            sub_views: Vec::new(),
+            total_detected: 0,
+            truncated: false,
+            geom_budget_capped: false,
+        };
     }
 
     let gap = (frame_diag * 0.015).max(med_h * 2.8);
+    let mut geom_budget_capped = false;
+    // Order-independent spatial grid aggregation when raw entity count exceeds 8000 (#7.14):
+    // dense micro-geometry collapses into cell-merged boxes (preserving exact entity_count)
+    // so later-written sub-views never disappear regardless of DXF/DWG entity order.
+    if geom_boxes.len() > 8000 {
+        let cell_sz = (gap * 0.5).max(frame_diag / 256.0).max(1e-6);
+        let mut cells: std::collections::BTreeMap<(i64, i64), ([f64; 4], usize)> =
+            std::collections::BTreeMap::new();
+        for (b, c) in geom_boxes {
+            let cx = 0.5 * (b[0] + b[2]);
+            let cy = 0.5 * (b[1] + b[3]);
+            let gx = ((cx - frame_bbox[0]) / cell_sz).floor() as i64;
+            let gy = ((cy - frame_bbox[1]) / cell_sz).floor() as i64;
+            let e = cells.entry((gx, gy)).or_insert((b, 0));
+            e.0[0] = e.0[0].min(b[0]);
+            e.0[1] = e.0[1].min(b[1]);
+            e.0[2] = e.0[2].max(b[2]);
+            e.0[3] = e.0[3].max(b[3]);
+            e.1 += c;
+        }
+        geom_boxes = cells.into_values().collect();
+        if geom_boxes.len() > 8000 {
+            geom_boxes.sort_by(|a, b| {
+                a.0[0]
+                    .total_cmp(&b.0[0])
+                    .then_with(|| a.0[1].total_cmp(&b.0[1]))
+                    .then_with(|| a.0[2].total_cmp(&b.0[2]))
+                    .then_with(|| a.0[3].total_cmp(&b.0[3]))
+            });
+            geom_boxes.truncate(8000);
+            geom_budget_capped = true;
+        }
+    }
+
     let n = geom_boxes.len();
     let mut sets = crate::components::UnionFind::new(n);
 
     let rt_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = geom_boxes
         .iter()
         .enumerate()
-        .map(|(i, b)| GeomWithData::new(Rectangle::from_corners([b[0], b[1]], [b[2], b[3]]), i))
+        .map(|(i, (b, _))| GeomWithData::new(Rectangle::from_corners([b[0], b[1]], [b[2], b[3]]), i))
         .collect();
     let rt = RTree::bulk_load(rt_items);
-    for (i, b) in geom_boxes.iter().enumerate() {
+    for (i, (b, _)) in geom_boxes.iter().enumerate() {
         let env = AABB::from_corners([b[0] - gap, b[1] - gap], [b[2] + gap, b[3] + gap]);
         for hit in rt.locate_in_envelope_intersecting(env) {
             if hit.data > i {
@@ -758,7 +851,7 @@ fn extract_sub_views_in_frame(
         count: usize,
     }
     let mut comps = std::collections::BTreeMap::<usize, CompAcc>::new();
-    for (i, b) in geom_boxes.iter().enumerate() {
+    for (i, (b, c)) in geom_boxes.iter().enumerate() {
         let root = sets.find_mut(i);
         let entry = comps.entry(root).or_insert_with(|| CompAcc {
             bbox: *b,
@@ -768,7 +861,7 @@ fn extract_sub_views_in_frame(
         entry.bbox[1] = entry.bbox[1].min(b[1]);
         entry.bbox[2] = entry.bbox[2].max(b[2]);
         entry.bbox[3] = entry.bbox[3].max(b[3]);
-        entry.count += 1;
+        entry.count += *c;
     }
 
     let min_area = frame_area * 0.003;
@@ -781,7 +874,12 @@ fn extract_sub_views_in_frame(
         })
         .collect();
     if valid_comps.is_empty() {
-        return Vec::new();
+        return SubViewExtractionResult {
+            sub_views: Vec::new(),
+            total_detected: 0,
+            truncated: false,
+            geom_budget_capped,
+        };
     }
 
     // Collect view title candidates excluding tables/titleblocks
@@ -875,6 +973,8 @@ fn extract_sub_views_in_frame(
         .zip(comp_titles.into_iter())
         .collect();
     sort_frames_reading_order(&mut pairs, |(c, _)| c.bbox);
+    let total_detected = pairs.len();
+    let truncated = total_detected > 24;
     pairs.truncate(24);
 
     let mut out = Vec::with_capacity(pairs.len());
@@ -917,7 +1017,12 @@ fn extract_sub_views_in_frame(
             dims_count: sub_dims.len(),
         });
     }
-    out
+    SubViewExtractionResult {
+        sub_views: out,
+        total_detected,
+        truncated,
+        geom_budget_capped,
+    }
 }
 
 /// Sort frames in reading order: top-to-bottom rows, left-to-right within each row.
@@ -1596,6 +1701,8 @@ pub fn detect_frames_from_loaded(
             design_note_indices,
             inferred_scale: frame_inferred_scale,
             sub_views: Vec::new(),
+            sub_views_truncated: false,
+            total_sub_views_detected: 0,
             matched_title_block: matched_tb.clone(),
             title_block: matched_tb,
         });
@@ -1693,8 +1800,10 @@ pub fn detect_frames_from_loaded(
         }
     }
 
+    let mut sub_views_geom_capped = false;
     if frames.is_empty() && !single_table_frame_rejected {
-        if let Some(fb) = build_smart_bbox_fallback_frame(inspect) {
+        if let Some((fb, geom_capped)) = build_smart_bbox_fallback_frame(inspect) {
+            sub_views_geom_capped |= geom_capped;
             frames.push(fb);
         }
     } else if !frames.is_empty() {
@@ -1736,7 +1845,7 @@ pub fn detect_frames_from_loaded(
                     excl.push(nt.bbox);
                 }
             }
-            f.sub_views = extract_sub_views_in_frame(
+            let sv_res = extract_sub_views_in_frame(
                 f.index,
                 f.bbox,
                 &inspect.entity_rows,
@@ -1744,6 +1853,10 @@ pub fn detect_frames_from_loaded(
                 &f_dims,
                 &excl,
             );
+            f.sub_views = sv_res.sub_views;
+            f.sub_views_truncated = sv_res.truncated;
+            f.total_sub_views_detected = sv_res.total_detected;
+            sub_views_geom_capped |= sv_res.geom_budget_capped;
         }
     }
 
@@ -1777,11 +1890,34 @@ pub fn detect_frames_from_loaded(
         .iter()
         .flat_map(|f| f.sub_views.iter().cloned())
         .collect();
+    let sub_views_truncated = frames.iter().any(|f| f.sub_views_truncated);
+    let total_sub_views_detected: usize = frames.iter().map(|f| f.total_sub_views_detected).sum();
     let total_frames_detected = if frames_truncated {
         total_frames_detected_raw
     } else {
         frames.len()
     };
+    let mut degradation = cad_kernel::DegradationMeta::default();
+    if pslg_budget_capped {
+        degradation.push("titleblock_pslg_budget_capped".to_string());
+    }
+    if frames_truncated {
+        degradation.push(format!(
+            "frames_truncated(kept={},total={})",
+            frames.len(),
+            total_frames_detected
+        ));
+    }
+    if sub_views_truncated {
+        degradation.push(format!(
+            "sub_views_truncated(kept={},total={})",
+            sub_views.len(),
+            total_sub_views_detected
+        ));
+    }
+    if sub_views_geom_capped {
+        degradation.push("sub_views_geom_budget_capped".to_string());
+    }
     Ok(FramesOutput {
         ok: true,
         file: path_str.to_string(),
@@ -1790,12 +1926,15 @@ pub fn detect_frames_from_loaded(
         frame_count: frames.len(),
         total_frames_detected,
         frames_truncated,
+        sub_views_truncated,
+        total_sub_views_detected,
         frames,
         sub_views,
+        degradation,
     })
 }
 
-fn build_smart_bbox_fallback_frame(inspect: &InspectOutput) -> Option<FrameInfo> {
+fn build_smart_bbox_fallback_frame(inspect: &InspectOutput) -> Option<(FrameInfo, bool)> {
     let sb = inspect.bbox.as_ref()?;
     let span = sb.width.max(sb.height);
     let tb = inspect.title_block.clone();
@@ -1823,7 +1962,7 @@ fn build_smart_bbox_fallback_frame(inspect: &InspectOutput) -> Option<FrameInfo>
     for nt in &inspect.native_tables {
         excl.push(nt.bbox);
     }
-    let sub_views = extract_sub_views_in_frame(
+    let sv_res = extract_sub_views_in_frame(
         1,
         [sb.xmin, sb.ymin, sb.xmax, sb.ymax],
         &inspect.entity_rows,
@@ -1831,28 +1970,33 @@ fn build_smart_bbox_fallback_frame(inspect: &InspectOutput) -> Option<FrameInfo>
         &dim_refs,
         &excl,
     );
-    Some(FrameInfo {
-        index: 1,
-        bbox: round_bbox_array((sb.xmin, sb.ymin, sb.xmax, sb.ymax)),
-        width: round_coord(sb.width, span),
-        height: round_coord(sb.height, span),
-        aspect_ratio: ((sb.width / sb.height.max(1e-9)) * 1000.0).round() / 1000.0,
-        source: "smart_bbox_fallback".to_string(),
-        layer: String::new(),
-        drawing_no,
-        drawing_title,
-        text_count: inspect.texts.len(),
-        table_count: inspect.grid_tables.len() + inspect.native_tables.len(),
-        dims_count: inspect.dims.len(),
-        table_titles,
-        table_indices: fallback_table_indices,
-        design_notes: inspect.design_notes.clone(),
-        design_note_indices: fallback_note_indices,
-        inferred_scale: fallback_scale,
-        sub_views,
-        matched_title_block: tb.clone(),
-        title_block: tb,
-    })
+    Some((
+        FrameInfo {
+            index: 1,
+            bbox: round_bbox_array((sb.xmin, sb.ymin, sb.xmax, sb.ymax)),
+            width: round_coord(sb.width, span),
+            height: round_coord(sb.height, span),
+            aspect_ratio: ((sb.width / sb.height.max(1e-9)) * 1000.0).round() / 1000.0,
+            source: "smart_bbox_fallback".to_string(),
+            layer: String::new(),
+            drawing_no,
+            drawing_title,
+            text_count: inspect.texts.len(),
+            table_count: inspect.grid_tables.len() + inspect.native_tables.len(),
+            dims_count: inspect.dims.len(),
+            table_titles,
+            table_indices: fallback_table_indices,
+            design_notes: inspect.design_notes.clone(),
+            design_note_indices: fallback_note_indices,
+            inferred_scale: fallback_scale,
+            sub_views: sv_res.sub_views,
+            sub_views_truncated: sv_res.truncated,
+            total_sub_views_detected: sv_res.total_detected,
+            matched_title_block: tb.clone(),
+            title_block: tb,
+        },
+        sv_res.geom_budget_capped,
+    ))
 }
 
 /// Detect all independent engineering drawing sheet frames inside ModelSpace or active layout.
@@ -1950,6 +2094,7 @@ pub fn split_frames_export_with_shx_rs(
     let export_frames: &[FrameInfo] = if detected.frames.is_empty() {
         let inspect = inspect_impl(path_str, layout_arg, auto_rotate)?;
         fallback_frames = build_smart_bbox_fallback_frame(&inspect)
+            .map(|(f, _)| f)
             .into_iter()
             .collect();
         &fallback_frames
@@ -2465,22 +2610,67 @@ fn collect_cad_files_walk(
     recursive: bool,
     exclude: Option<&Path>,
     out: &mut Vec<(String, PathBuf)>,
+    skipped_dirs: &mut Vec<SkippedDirEntry>,
 ) -> Result<(), String> {
-    let entries = fs::read_dir(cur)
-        .map_err(|e| format!("Failed reading directory {}: {e}", cur.display()))?;
+    let entries = match fs::read_dir(cur) {
+        Ok(rd) => rd,
+        Err(e) => {
+            if cur == root {
+                return Err(format!("Failed reading directory {}: {e}", cur.display()));
+            }
+            let rel = cur
+                .strip_prefix(root)
+                .unwrap_or(cur)
+                .to_string_lossy()
+                .replace('\\', "/");
+            skipped_dirs.push(SkippedDirEntry {
+                path: rel,
+                error: e.to_string(),
+            });
+            return Ok(());
+        }
+    };
     for entry in entries {
         crate::cache_version::check_cancelled()?;
-        let entry = entry.map_err(|e| format!("Failed reading entry in {}: {e}", cur.display()))?;
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                let rel = cur
+                    .strip_prefix(root)
+                    .unwrap_or(cur)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                skipped_dirs.push(SkippedDirEntry {
+                    path: rel,
+                    error: format!("Failed reading directory entry: {e}"),
+                });
+                continue;
+            }
+        };
         let path = entry.path();
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        let ft = entry.file_type().map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
+        let ft = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(e) => {
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                skipped_dirs.push(SkippedDirEntry {
+                    path: rel,
+                    error: format!("Failed reading file type: {e}"),
+                });
+                continue;
+            }
+        };
         if ft.is_dir() {
             if recursive && !should_skip_dir_name(&name_str) {
                 if exclude.is_some_and(|dir| path.canonicalize().as_deref().ok() == Some(dir)) {
                     continue;
                 }
-                collect_cad_files_walk(root, &path, recursive, exclude, out)?;
+                collect_cad_files_walk(root, &path, recursive, exclude, out, skipped_dirs)?;
             }
             continue;
         }
@@ -2509,19 +2699,21 @@ fn discover_cad_files(
     out_root: &Path,
     recursive: bool,
     max_files: Option<usize>,
-) -> Result<Vec<(String, PathBuf)>, String> {
+) -> Result<(Vec<(String, PathBuf)>, Vec<SkippedDirEntry>), String> {
     let root = Path::new(input_dir);
     if !root.exists() || !root.is_dir() {
         return Err(format!("Input directory does not exist: {input_dir}"));
     }
     let mut files = Vec::new();
+    let mut skipped_dirs = Vec::new();
     let exclude = out_root.canonicalize().ok().filter(|p| root.canonicalize().as_ref().ok() != Some(p));
-    collect_cad_files_walk(root, root, recursive, exclude.as_deref(), &mut files)?;
+    collect_cad_files_walk(root, root, recursive, exclude.as_deref(), &mut files, &mut skipped_dirs)?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
+    skipped_dirs.sort_by(|a, b| a.path.cmp(&b.path));
     if let Some(limit) = max_files {
         files.truncate(limit);
     }
-    Ok(files)
+    Ok((files, skipped_dirs))
 }
 
 mod csv_export;
@@ -2718,20 +2910,22 @@ fn process_single_catalog_file(
         crate::cache_version::check_cancelled()?;
         let (doc, probe) = load_cad_doc(path)?;
         let inspect = inspect_doc_rs(&file_str, &doc, probe, layout_arg, auto_rotate)?;
-        let frame_count = detect_frames_from_loaded(&file_str, &doc, &inspect, layout_arg, auto_rotate)
-            .map(|f| f.frame_count)
-            .unwrap_or(if inspect.bbox.is_some() { 1 } else { 0 });
+        let (frame_count, frame_error) =
+            match detect_frames_from_loaded(&file_str, &doc, &inspect, layout_arg, auto_rotate) {
+                Ok(f) => (Some(f.frame_count), None),
+                Err(err) => (None, Some(err)),
+            };
         let vis = inspect.visible_entities;
         crate::cache_version::check_cancelled()?;
         let summary = with_graph.then(|| cad_sidecar::project_graph::SheetSummary::from_document(rel_path, &doc));
         drop(doc);
         maybe_trim_heap(vis);
-        Ok((inspect, frame_count, summary))
+        Ok((inspect, frame_count, frame_error, summary))
     }));
 
-    let elapsed_ms: u64 = 0;
+    let elapsed_ms: Option<u64> = None;
     match res {
-        Ok(Ok((inspect, frame_count, summary))) => {
+        Ok(Ok((inspect, frame_count, frame_error, summary))) => {
             let mut table_titles: Vec<String> = Vec::new();
             for gt in &inspect.grid_tables {
                 if let Some(t) = &gt.table_title {
@@ -2776,6 +2970,7 @@ fn process_single_catalog_file(
                 text_count: inspect.texts.len(),
                 table_count: inspect.grid_tables.len() + inspect.native_tables.len(),
                 frame_count,
+                frame_error,
                 design_note_count,
                 title_block: inspect.title_block.clone(),
                 table_titles,
@@ -2800,7 +2995,8 @@ fn process_single_catalog_file(
                 visible_entities: 0,
                 text_count: 0,
                 table_count: 0,
-                frame_count: 0,
+                frame_count: None,
+                frame_error: None,
                 design_note_count: 0,
                 title_block: None,
                 table_titles: Vec::new(),
@@ -2836,7 +3032,8 @@ fn process_single_catalog_file(
                 visible_entities: 0,
                 text_count: 0,
                 table_count: 0,
-                frame_count: 0,
+                frame_count: None,
+                frame_error: None,
                 design_note_count: 0,
                 title_block: None,
                 table_titles: Vec::new(),
@@ -2921,7 +3118,8 @@ fn catalog_impl(
     auto_rotate: bool, max_files: Option<usize>, with_graph: bool,
 ) -> Result<BatchCatalogOutcome, String> {
     crate::rule_telemetry::record_hit("batch_frames.batch_catalog");
-    let files = discover_cad_files(input_dir, Path::new(out_dir), recursive, max_files)?;
+    let (files, skipped_dirs) =
+        discover_cad_files(input_dir, Path::new(out_dir), recursive, max_files)?;
     let out_root = Path::new(out_dir);
     fs::create_dir_all(out_root)
         .map_err(|e| format!("Failed creating output dir {out_dir}: {e}"))?;
@@ -2984,7 +3182,15 @@ fn catalog_impl(
     check_cancelled()?;
     let succeeded = entries.iter().filter(|e| e.ok).count();
     let failed = entries.len().saturating_sub(succeeded);
-    let elapsed_ms: u64 = 0;
+    let elapsed_ms: Option<u64> = None;
+    let mut degradation = cad_kernel::DegradationMeta::default();
+    if !skipped_dirs.is_empty() {
+        degradation.push(format!("skipped_unreadable_dirs({})", skipped_dirs.len()));
+    }
+    let frame_errors = entries.iter().filter(|e| e.frame_error.is_some()).count();
+    if frame_errors > 0 {
+        degradation.push(format!("frame_detection_failed({frame_errors})"));
+    }
 
     let catalog_json_path = out_root.join("catalog.json");
     let catalog_csv_path = out_root.join("catalog_summary.csv");
@@ -3025,6 +3231,8 @@ fn catalog_impl(
         succeeded,
         failed,
         elapsed_ms,
+        skipped_dirs: skipped_dirs.clone(),
+        degradation: degradation.clone(),
         entries,
     };
     let json_tmp = NamedTempFile::new_in(out_root)
@@ -3078,6 +3286,8 @@ fn catalog_impl(
         catalog_jsonl_path: catalog_jsonl_path.to_string_lossy().into_owned(),
         generation_id,
         manifest: Some(manifest),
+        skipped_dirs,
+        degradation,
     })
 }
 
@@ -3709,6 +3919,10 @@ pub fn search_catalog_paged_rs(
         limit,
         truncated,
         next_offset,
+        failed_drawings: 0,
+        failed_files: Vec::new(),
+        skipped_dirs: Vec::new(),
+        degradation: cad_kernel::DegradationMeta::default(),
         results: sliced,
     })
 }
@@ -3740,6 +3954,17 @@ pub fn search_dir_or_catalog_paged_rs(
     if q_trimmed.is_empty() {
         return Err("Search query cannot be empty".to_string());
     }
+    if is_regex {
+        if q_trimmed.len() > 2048 {
+            return Err("Invalid regex pattern: exceeds maximum length of 2048 bytes".to_string());
+        }
+        RegexBuilder::new(q_trimmed)
+            .case_insensitive(true)
+            .size_limit(2 * 1024 * 1024)
+            .dfa_size_limit(2 * 1024 * 1024)
+            .build()
+            .map_err(|e| format!("Invalid regex pattern: {e}"))?;
+    }
     let root = Path::new(dir_or_catalog);
     if root.is_file() || root.join("catalog_search.jsonl").is_file() {
         return search_catalog_paged_rs(dir_or_catalog, q_trimmed, is_regex, offset, limit);
@@ -3751,8 +3976,14 @@ pub fn search_dir_or_catalog_paged_rs(
         ));
     }
     let mut files: Vec<(String, PathBuf)> = Vec::new();
-    collect_cad_files_walk(root, root, true, None, &mut files)?;
+    let mut skipped_dirs: Vec<SkippedDirEntry> = Vec::new();
+    collect_cad_files_walk(root, root, true, None, &mut files, &mut skipped_dirs)?;
+    skipped_dirs.sort_by(|a, b| a.path.cmp(&b.path));
     if files.is_empty() {
+        let mut degradation = cad_kernel::DegradationMeta::default();
+        if !skipped_dirs.is_empty() {
+            degradation.push(format!("skipped_unreadable_dirs({})", skipped_dirs.len()));
+        }
         return Ok(CatalogSearchOutput {
             ok: true,
             catalog_dir: dir_or_catalog.to_string(),
@@ -3765,10 +3996,13 @@ pub fn search_dir_or_catalog_paged_rs(
             limit,
             truncated: false,
             next_offset: None,
+            failed_drawings: 0,
+            failed_files: Vec::new(),
+            skipped_dirs,
+            degradation,
             results: Vec::new(),
         });
     }
-    let total_drawings_searched = files.len();
     const MEGA_FILE_THRESHOLD_BYTES: u64 = 10 * 1024 * 1024;
     let (mega_files, small_files): (Vec<_>, Vec<_>) = files.into_iter().partition(|(_, p)| {
         fs::metadata(p)
@@ -3777,29 +4011,39 @@ pub fn search_dir_or_catalog_paged_rs(
     });
     let request = crate::mcp_stdio::RequestContext::capture();
 
-    let search_one = |(rel_path, p): &(String, PathBuf)| -> Option<(String, PathBuf, crate::SearchOutput)> {
+    let search_one = |(rel_path, p): &(String, PathBuf)|
+        -> Result<Option<(String, PathBuf, crate::SearchOutput)>, FailedSearchFile> {
         let p_str = p.to_string_lossy();
-        let res = panic::catch_unwind(AssertUnwindSafe(|| {
+        match panic::catch_unwind(AssertUnwindSafe(|| {
             search_file_rs(&p_str, q_trimmed, is_regex, layout_arg, auto_rotate, 32)
-        }))
-        .ok()?
-        .ok()?;
-        if res.hits.is_empty() {
-            None
-        } else {
-            Some((rel_path.clone(), p.clone(), res))
+        })) {
+            Ok(Ok(res)) => {
+                if res.hits.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some((rel_path.clone(), p.clone(), res)))
+                }
+            }
+            Ok(Err(err)) => Err(FailedSearchFile {
+                rel_path: rel_path.clone(),
+                file: p_str.into_owned(),
+                error: err,
+            }),
+            Err(_) => Err(FailedSearchFile {
+                rel_path: rel_path.clone(),
+                file: p_str.into_owned(),
+                error: "Internal panic while searching drawing".to_string(),
+            }),
         }
     };
 
-    let run_small = || -> Vec<(String, PathBuf, crate::SearchOutput)> {
+    let run_small = || -> Vec<Result<Option<(String, PathBuf, crate::SearchOutput)>, FailedSearchFile>> {
         small_files
             .par_iter()
-            .filter_map(|item| {
-                request.run(|| search_one(item))
-            })
+            .map(|item| request.run(|| search_one(item)))
             .collect()
     };
-    let mut per_file_outcomes: Vec<(String, PathBuf, crate::SearchOutput)> =
+    let mut raw_outcomes: Vec<Result<Option<(String, PathBuf, crate::SearchOutput)>, FailedSearchFile>> =
         if let Some(pool) = batch_rayon_pool() {
             pool.install(run_small)
         } else {
@@ -3809,10 +4053,27 @@ pub fn search_dir_or_catalog_paged_rs(
     for item in &mega_files {
         let _permit = crate::cache_version::wait_for_key(mega_file_gate())?;
         crate::cache_version::check_cancelled()?;
-        if let Some(hit) = search_one(item) {
-            per_file_outcomes.push(hit);
+        raw_outcomes.push(search_one(item));
+    }
+
+    let mut total_drawings_searched = 0usize;
+    let mut per_file_outcomes: Vec<(String, PathBuf, crate::SearchOutput)> = Vec::new();
+    let mut failed_files: Vec<FailedSearchFile> = Vec::new();
+    for out in raw_outcomes {
+        match out {
+            Ok(Some(hit)) => {
+                total_drawings_searched += 1;
+                per_file_outcomes.push(hit);
+            }
+            Ok(None) => {
+                total_drawings_searched += 1;
+            }
+            Err(fail) => {
+                failed_files.push(fail);
+            }
         }
     }
+    failed_files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
 
     let mut total_hits = 0usize;
     crate::cache_version::check_cancelled()?;
@@ -3876,6 +4137,14 @@ pub fn search_dir_or_catalog_paged_rs(
     let end = offset.saturating_add(sliced.len());
     let truncated = end < matched_drawings;
     let next_offset = truncated.then_some(end);
+    let mut degradation = cad_kernel::DegradationMeta::default();
+    if !skipped_dirs.is_empty() {
+        degradation.push(format!("skipped_unreadable_dirs({})", skipped_dirs.len()));
+    }
+    if !failed_files.is_empty() {
+        degradation.push(format!("search_failed_files({})", failed_files.len()));
+    }
+    let failed_drawings = failed_files.len();
     Ok(CatalogSearchOutput {
         ok: true,
         catalog_dir: dir_or_catalog.to_string(),
@@ -3888,6 +4157,10 @@ pub fn search_dir_or_catalog_paged_rs(
         limit,
         truncated,
         next_offset,
+        failed_drawings,
+        failed_files,
+        skipped_dirs,
+        degradation,
         results: sliced,
     })
 }
@@ -3917,7 +4190,8 @@ mod tests {
             visible_entities: 420,
             text_count: 30,
             table_count: table_titles.len(),
-            frame_count: 1,
+            frame_count: Some(1),
+            frame_error: None,
             design_note_count: 4,
             title_block: Some(TitleBlockInfo {
                 source: "grid_table",
@@ -3938,7 +4212,7 @@ mod tests {
             table_titles: table_titles.into_iter().map(String::from).collect(),
             design_notes_preview: vec!["1. 混凝土强度等级C30".to_string()],
             needs_oda_fallback: false,
-            elapsed_ms: 15,
+            elapsed_ms: Some(15),
             keywords: vec![no.to_string(), title.to_string()],
         }
     }

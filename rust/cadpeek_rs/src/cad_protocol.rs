@@ -1704,6 +1704,7 @@ pub fn extract_pslg_title_block(
 
     let mut grid_segs: Vec<((f64, f64), (f64, f64))> = Vec::new();
     let mut border_segs: Vec<((f64, f64), (f64, f64))> = Vec::new();
+    let mut grid_segs_capped = false;
     let xf = |x: f64, y: f64| -> (f64, f64) {
         if do_rot { rot_xy(x, y, cos_a, sin_a) } else { (x, y) }
     };
@@ -1747,12 +1748,67 @@ pub fn extract_pslg_title_block(
         // Filter by text after clustering so wide cells keep their outer edges.
         if grid_segs.len() < 12_000 {
             grid_segs.push((p0, p1));
+        } else {
+            grid_segs_capped = true;
         }
     };
 
-    walk_entity_dag_with_mat4(
+    // Pre-filter top-level entities strictly inside the sheet center band so dense interior
+    // linework does not exhaust the DAG entity budget before perimeter title-block geometry.
+    let perim_ents: Vec<&EntityType> = ents
+        .iter()
+        .copied()
+        .filter(|e| match e {
+            EntityType::Line(ln) => {
+                let p0 = xf(ln.start.x, ln.start.y);
+                let p1 = xf(ln.end.x, ln.end.y);
+                let s_x0 = p0.0.min(p1.0);
+                let s_x1 = p0.0.max(p1.0);
+                let s_y0 = p0.1.min(p1.1);
+                let s_y1 = p0.1.max(p1.1);
+                !(s_x0 > inner_x0 && s_x1 < inner_x1 && s_y0 > inner_y0 && s_y1 < inner_y1)
+            }
+            EntityType::LwPolyline(lp) => {
+                if lp.vertices.is_empty() {
+                    false
+                } else {
+                    let (mut x0, mut y0, mut x1, mut y1) =
+                        (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+                    for v in &lp.vertices {
+                        let w = Mat4::IDENTITY.apply_ocs_xy(lp.normal, v.location.x, v.location.y, lp.elevation);
+                        let p = xf(w.0, w.1);
+                        x0 = x0.min(p.0);
+                        y0 = y0.min(p.1);
+                        x1 = x1.max(p.0);
+                        y1 = y1.max(p.1);
+                    }
+                    !(x0 > inner_x0 && x1 < inner_x1 && y0 > inner_y0 && y1 < inner_y1)
+                }
+            }
+            EntityType::Polyline2D(p2) => {
+                if p2.vertices.is_empty() {
+                    false
+                } else {
+                    let (mut x0, mut y0, mut x1, mut y1) =
+                        (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+                    for v in &p2.vertices {
+                        let w = Mat4::IDENTITY.apply_ocs_xy(p2.normal, v.location.x, v.location.y, p2.elevation);
+                        let p = xf(w.0, w.1);
+                        x0 = x0.min(p.0);
+                        y0 = y0.min(p.1);
+                        x1 = x1.max(p.0);
+                        y1 = y1.max(p.1);
+                    }
+                    !(x0 > inner_x0 && x1 < inner_x1 && y0 > inner_y0 && y1 < inner_y1)
+                }
+            }
+            other => cad_kernel::is_insert(other),
+        })
+        .collect();
+
+    let dag_truncated = walk_entity_dag_with_mat4(
         doc,
-        ents,
+        &perim_ents,
         layer_states,
         Mat4::IDENTITY,
         DagWalkOpts {
@@ -1804,6 +1860,9 @@ pub fn extract_pslg_title_block(
             }
         },
     );
+    if dag_truncated || grid_segs_capped {
+        *pslg_budget_capped = true;
+    }
 
     if grid_segs.len() < 2 {
         return None;

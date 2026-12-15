@@ -299,25 +299,70 @@ pub struct InsertCellTransform {
     pub cell_origin: [f64; 2],
 }
 
-/// Convenience 2D projection of [`expand_insert_cells_se3`] capped to `max_cells` total cells.
-pub fn expand_insert_cells(
+/// Single authoritative SE(3) `INSERT` / `MINSERT` grid expansion capped to `max_cells`.
+///
+/// Generates at most `max_cells` cells on demand (never materializing a full `dim_cap^2` grid
+/// only to slice it afterwards) and returns `(cells, truncated)`.
+pub fn expand_insert_cells_se3_capped(
+    ins: &Insert,
+    base_pt: Vector3,
+    xref_insbase: Option<Vector3>,
+    max_dim: u16,
+    max_cells: usize,
+) -> (Vec<InsertCellSe3>, bool) {
+    let (rows, cols, dims_truncated) = minsert_grid_dims(ins, max_dim);
+    let total = (rows as usize).saturating_mul(cols as usize);
+    let limit = max_cells.max(1);
+    let cap = total.min(limit);
+    let truncated = dims_truncated || total > limit;
+    let mut out = Vec::with_capacity(cap);
+    'outer: for r in 0..rows {
+        for c in 0..cols {
+            if out.len() >= limit {
+                break 'outer;
+            }
+            let mat4 = Mat4::from_insert_cell(ins, base_pt, r, c, xref_insbase);
+            let (ox, oy) = mat4.apply_xy(base_pt.x, base_pt.y);
+            out.push(InsertCellSe3 {
+                row: r,
+                col: c,
+                mat4,
+                cell_origin: [ox, oy],
+            });
+        }
+    }
+    (out, truncated)
+}
+
+/// Convenience 2D projection of [`expand_insert_cells_se3_capped`] returning `(cells, truncated)`.
+pub fn expand_insert_cells_checked(
     doc: &CadDocument,
     ins: &Insert,
     max_cells: usize,
-) -> Vec<InsertCellTransform> {
+) -> (Vec<InsertCellTransform>, bool) {
     let base_pt = block_base_point(doc, &ins.block_name);
-    let dim_cap = (max_cells.max(1).min(MAX_MINSERT_DIM as usize)) as u16;
-    let (se3_cells, _) = expand_insert_cells_se3(ins, base_pt, None, dim_cap);
-    se3_cells
+    let limit = max_cells.max(1);
+    let dim_cap = limit.min(MAX_MINSERT_DIM as usize) as u16;
+    let (se3_cells, truncated) = expand_insert_cells_se3_capped(ins, base_pt, None, dim_cap, limit);
+    let out = se3_cells
         .into_iter()
-        .take(max_cells.max(1))
         .map(|cell| InsertCellTransform {
             row: cell.row as usize,
             col: cell.col as usize,
             mat2d: cell.mat2d(),
             cell_origin: cell.cell_origin,
         })
-        .collect()
+        .collect();
+    (out, truncated)
+}
+
+/// Convenience 2D projection of [`expand_insert_cells_se3`] capped to `max_cells` total cells.
+pub fn expand_insert_cells(
+    doc: &CadDocument,
+    ins: &Insert,
+    max_cells: usize,
+) -> Vec<InsertCellTransform> {
+    expand_insert_cells_checked(doc, ins, max_cells).0
 }
 
 /// Compose two 2D affine matrices `[a, b, c, d, tx, ty]`: `parent * child`.
@@ -354,8 +399,9 @@ impl Default for DagWalkOpts {
 /// Single authoritative SE(3) DAG walker over entities and nested `INSERT` / `MINSERT` blocks.
 ///
 /// Handles layer `"0"` inheritance, visibility filtering, block cycle & depth guards,
-/// `BlockRecord.base_point`, 3D OCS normals via Arbitrary Axis Algorithm, and `MINSERT` grids
-/// in one single place.
+/// `block_base_point`, 3D OCS normals via Arbitrary Axis Algorithm, and `MINSERT` grids
+/// in one single place. Returns `true` if traversal was truncated by entity budget, block
+/// depth/cycle guard, or MINSERT grid clamp.
 pub fn walk_entity_dag_with_mat4<'a, F>(
     doc: &'a CadDocument,
     ents: &[&'a EntityType],
@@ -363,9 +409,11 @@ pub fn walk_entity_dag_with_mat4<'a, F>(
     root_mat: Mat4,
     opts: DagWalkOpts,
     visitor: &mut F,
-) where
+) -> bool
+where
     F: FnMut(&'a CadDocument, &'a EntityType, &Mat4, &str, usize),
 {
+    #[allow(clippy::too_many_arguments)]
     fn rec<'a, F>(
         doc: &'a CadDocument,
         e: &'a EntityType,
@@ -376,11 +424,13 @@ pub fn walk_entity_dag_with_mat4<'a, F>(
         opts: DagWalkOpts,
         stack: &mut Vec<String>,
         seen: &mut usize,
+        truncated: &mut bool,
         visitor: &mut F,
     ) where
         F: FnMut(&'a CadDocument, &'a EntityType, &Mat4, &str, usize),
     {
         if depth > opts.max_depth || *seen >= opts.max_entities {
+            *truncated = true;
             return;
         }
         let eff_ly = effective_child_layer(e.common().layer.as_str(), parent_layer, depth);
@@ -396,48 +446,65 @@ pub fn walk_entity_dag_with_mat4<'a, F>(
         visitor(doc, e, &mat, eff_ly, depth);
 
         if let Some(ins) = as_insert(e) {
-            if depth < opts.max_depth
-                && check_block_expand(depth, &ins.block_name, stack) == BlockExpandGuard::Allow
-            {
-                if let Some(br) = resolve_insert_block(doc, ins) {
-                    let (cells, _) =
-                        expand_insert_cells_se3(ins, br.base_point, None, opts.max_minsert_dim);
-                    stack.push(ins.block_name.clone());
-                    for cell in cells {
+            if depth >= opts.max_depth {
+                *truncated = true;
+                return;
+            }
+            match check_block_expand(depth, &ins.block_name, stack) {
+                BlockExpandGuard::Allow => {}
+                BlockExpandGuard::DepthExceeded | BlockExpandGuard::CycleDetected => {
+                    *truncated = true;
+                    return;
+                }
+                BlockExpandGuard::EmptyName => return,
+            }
+            if let Some(br) = resolve_insert_block(doc, ins) {
+                let base_pt = block_base_point(doc, &ins.block_name);
+                let (cells, cells_trunc) =
+                    expand_insert_cells_se3(ins, base_pt, None, opts.max_minsert_dim);
+                if cells_trunc {
+                    *truncated = true;
+                }
+                stack.push(ins.block_name.clone());
+                for cell in cells {
+                    if *seen >= opts.max_entities {
+                        *truncated = true;
+                        break;
+                    }
+                    let child_mat = mat.mul(&cell.mat4);
+                    for &bh in &br.entity_handles {
                         if *seen >= opts.max_entities {
+                            *truncated = true;
                             break;
                         }
-                        let child_mat = mat.mul(&cell.mat4);
-                        for &bh in &br.entity_handles {
-                            if *seen >= opts.max_entities {
-                                break;
-                            }
-                            if let Some(be) = doc.get_entity(bh) {
-                                rec(
-                                    doc,
-                                    be,
-                                    layer_states,
-                                    child_mat,
-                                    eff_ly,
-                                    depth + 1,
-                                    opts,
-                                    stack,
-                                    seen,
-                                    visitor,
-                                );
-                            }
+                        if let Some(be) = doc.get_entity(bh) {
+                            rec(
+                                doc,
+                                be,
+                                layer_states,
+                                child_mat,
+                                eff_ly,
+                                depth + 1,
+                                opts,
+                                stack,
+                                seen,
+                                truncated,
+                                visitor,
+                            );
                         }
                     }
-                    stack.pop();
                 }
+                stack.pop();
             }
         }
     }
 
     let mut stack: Vec<String> = Vec::with_capacity(opts.max_depth + 2);
     let mut seen = 0usize;
+    let mut truncated = false;
     for &e in ents {
         if seen >= opts.max_entities {
+            truncated = true;
             break;
         }
         rec(
@@ -450,9 +517,11 @@ pub fn walk_entity_dag_with_mat4<'a, F>(
             opts,
             &mut stack,
             &mut seen,
+            &mut truncated,
             visitor,
         );
     }
+    truncated
 }
 
 /// Deterministically walk direct child entities of one `Insert` (expanding MINSERT grids via

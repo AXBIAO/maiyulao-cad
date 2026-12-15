@@ -779,6 +779,7 @@ struct RichBuildCtx<'a> {
     raster_quads: usize,
     nonrect_vpclips: usize,
     depth_truncated_count: usize,
+    cycle_refs_count: usize,
     /// Cumulative non-solid HATCH pattern segments emitted across the entire sheet (OOM cap).
     hatch_segments_total: usize,
     /// Cumulative decoded raster RGBA bytes cached in `raster_cache` (OOM cap).
@@ -1583,7 +1584,10 @@ impl<'a> RichBuildCtx<'a> {
                 self.depth_truncated_count += 1;
                 return skip_block("block_depth");
             }
-            crate::BlockExpandGuard::CycleDetected => return skip_block("block_cycle"),
+            crate::BlockExpandGuard::CycleDetected => {
+                self.cycle_refs_count += 1;
+                return skip_block("block_cycle");
+            }
             crate::BlockExpandGuard::EmptyName => return skip_block("empty_block_name"),
         }
         let br_opt = self.doc.block_records.get(bname);
@@ -3986,6 +3990,7 @@ fn normalize_layout<'a>(
         raster_quads: 0,
         nonrect_vpclips: 0,
         depth_truncated_count: 0,
+        cycle_refs_count: 0,
         hatch_segments_total: 0,
         raster_decoded_bytes: 0,
     };
@@ -4270,6 +4275,7 @@ fn normalize_layout<'a>(
         raster_quads: ctx.raster_quads,
         nonrect_vpclips: ctx.nonrect_vpclips,
         depth_truncated_count: ctx.depth_truncated_count,
+        cycle_refs_count: ctx.cycle_refs_count,
     }
 }
 

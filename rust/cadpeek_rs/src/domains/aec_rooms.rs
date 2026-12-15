@@ -55,6 +55,10 @@ pub struct DoorOpeningItem {
     pub xy: [f64; 2],
 }
 
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct VirtualRoomsReport {
     pub unit_to_mm: f64,
@@ -67,6 +71,12 @@ pub struct VirtualRoomsReport {
     pub virtual_rooms_total_area_m2: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub door_openings: Vec<DoorOpeningItem>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub segments_filtered: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub door_openings_truncated: bool,
+    #[serde(flatten)]
+    pub degradation: cad_kernel::DegradationMeta,
 }
 
 fn r2(v: f64) -> f64 {
@@ -449,13 +459,13 @@ fn infer_unit_to_mm(
 
 /// Union-find for vertex snapping.
 /// Delegate planar noding + minimal bounded CCW face extraction to the single kernel
-/// engine (`scene_ir::extract_minimal_faces_with_tag`), eliminating duplicate DCEL logic.
+/// engine (`scene_ir::extract_minimal_faces_with_tag_checked`), eliminating duplicate DCEL logic.
 fn extract_planar_minimal_faces(
     segs_world: &[([f64; 2], [f64; 2], bool)],
     snap_tol: f64,
     min_seg_len: f64,
-) -> Vec<(Vec<[f64; 2]>, usize)> {
-    crate::scene_ir::extract_minimal_faces_with_tag(segs_world, snap_tol, min_seg_len)
+) -> (Vec<(Vec<[f64; 2]>, usize)>, Option<String>) {
+    crate::scene_ir::extract_minimal_faces_with_tag_checked(segs_world, snap_tol, min_seg_len)
 }
 
 fn format_room_axis_location(
@@ -997,17 +1007,34 @@ pub(super) fn extract_rooms_on_layers_with_tarch(
         }
     }
 
-    // If huge drawing with explicit wall layers, focus on explicit wall layers to keep runtime crisp.
+    // If huge drawing with explicit wall layers, focus on explicit wall layers to keep runtime crisp,
+    // and always record dropped segments in `degradation` so callers can distinguish truncation (#7.13).
+    let mut degradation = cad_kernel::DegradationMeta::default();
+    let total_raw_segs = all_segs.len();
     let explicit_wall_count = all_segs.iter().filter(|s| s.is_wall_layer).count();
-    let cand_segs: Vec<RawSeg> = if explicit_wall_count >= 4 && all_segs.len() > 4000 {
-        all_segs.into_iter().filter(|s| s.is_wall_layer).collect()
-    } else if all_segs.len() > 16_000 {
+    let mut segments_filtered = 0usize;
+    let cand_segs: Vec<RawSeg> = if explicit_wall_count >= 4 && total_raw_segs > 4000 {
+        let kept: Vec<RawSeg> = all_segs.into_iter().filter(|s| s.is_wall_layer).collect();
+        segments_filtered = total_raw_segs.saturating_sub(kept.len());
+        if segments_filtered > 0 {
+            degradation.push(format!(
+                "virtual_rooms_wall_layer_filter_applied(kept={},dropped={})",
+                kept.len(),
+                segments_filtered
+            ));
+        }
+        kept
+    } else if total_raw_segs > 16_000 {
         // Keep longest 16,000 segments to bound worst-case complexity
         let mut indexed: Vec<(f64, RawSeg)> = all_segs
             .into_iter()
             .map(|s| ((s.b[0] - s.a[0]).hypot(s.b[1] - s.a[1]), s))
             .collect();
         indexed.sort_by(|a, b| b.0.total_cmp(&a.0));
+        segments_filtered = total_raw_segs.saturating_sub(16_000);
+        degradation.push(format!(
+            "virtual_rooms_segment_cap_applied(kept=16000,dropped={segments_filtered})"
+        ));
         indexed.into_iter().take(16_000).map(|(_, s)| s).collect()
     } else {
         all_segs
@@ -1023,6 +1050,9 @@ pub(super) fn extract_rooms_on_layers_with_tarch(
             virtual_rooms: Vec::new(),
             virtual_rooms_total_area_m2: None,
             door_openings: Vec::new(),
+            segments_filtered,
+            door_openings_truncated: false,
+            degradation,
         });
     }
 
@@ -1192,7 +1222,14 @@ pub(super) fn extract_rooms_on_layers_with_tarch(
             })
             .collect();
         door_openings.sort_by(|a, b| a.clear_width_mm.total_cmp(&b.clear_width_mm));
-        door_openings.truncate(256);
+        let total_doors = door_openings.len();
+        let door_openings_truncated = total_doors > 256;
+        if door_openings_truncated {
+            degradation.push(format!(
+                "virtual_rooms_door_openings_truncated(kept=256,total={total_doors})"
+            ));
+            door_openings.truncate(256);
+        }
         return Ok(VirtualRoomsReport {
             unit_to_mm,
             unit_inferred,
@@ -1202,6 +1239,9 @@ pub(super) fn extract_rooms_on_layers_with_tarch(
             virtual_rooms: Vec::new(),
             virtual_rooms_total_area_m2: None,
             door_openings,
+            segments_filtered,
+            door_openings_truncated,
+            degradation,
         });
     }
 
@@ -1624,7 +1664,11 @@ pub(super) fn extract_rooms_on_layers_with_tarch(
     if col_segs.len() >= 3 {
         let col_graph: Vec<([f64; 2], [f64; 2], bool)> =
             col_segs.iter().map(|&(a, b)| (a, b, false)).collect();
-        for (pts, _) in extract_planar_minimal_faces(&col_graph, snap_tol, min_seg_len) {
+        let (col_faces, col_abort) = extract_planar_minimal_faces(&col_graph, snap_tol, min_seg_len);
+        if let Some(reason) = col_abort {
+            degradation.push(format!("virtual_rooms_column_faces_aborted({reason})"));
+        }
+        for (pts, _) in col_faces {
             let area = poly_signed_area(&pts).abs();
             if area >= min_island_area_cad && area <= max_island_area_cad {
                 island_polys.push((pts, true));
@@ -1638,7 +1682,12 @@ pub(super) fn extract_rooms_on_layers_with_tarch(
         .map(|(_, s)| (s.a, s.b, false))
         .collect();
     if unconf_line_graph.len() >= 3 {
-        for (pts, _) in extract_planar_minimal_faces(&unconf_line_graph, snap_tol, min_seg_len) {
+        let (unconf_faces, unconf_abort) =
+            extract_planar_minimal_faces(&unconf_line_graph, snap_tol, min_seg_len);
+        if let Some(reason) = unconf_abort {
+            degradation.push(format!("virtual_rooms_island_faces_aborted({reason})"));
+        }
+        for (pts, _) in unconf_faces {
             let area = poly_signed_area(&pts).abs();
             if area >= min_island_area_cad && area <= max_island_area_cad {
                 let bb = poly_bbox(&pts);
@@ -1675,7 +1724,10 @@ pub(super) fn extract_rooms_on_layers_with_tarch(
         graph_segs.push((a, b, true));
     }
 
-    let raw_faces = extract_planar_minimal_faces(&graph_segs, snap_tol, min_seg_len);
+    let (raw_faces, face_abort) = extract_planar_minimal_faces(&graph_segs, snap_tol, min_seg_len);
+    if let Some(reason) = face_abort {
+        degradation.push(format!("virtual_rooms_face_extraction_aborted({reason})"));
+    }
 
     struct CandFace {
         pts: Vec<[f64; 2]>,
@@ -2077,7 +2129,14 @@ pub(super) fn extract_rooms_on_layers_with_tarch(
         }
     }
     door_openings.sort_by(|a, b| a.clear_width_mm.total_cmp(&b.clear_width_mm));
-    door_openings.truncate(256);
+    let total_doors = door_openings.len();
+    let door_openings_truncated = total_doors > 256;
+    if door_openings_truncated {
+        degradation.push(format!(
+            "virtual_rooms_door_openings_truncated(kept=256,total={total_doors})"
+        ));
+        door_openings.truncate(256);
+    }
 
     Ok(VirtualRoomsReport {
         unit_to_mm,
@@ -2088,6 +2147,9 @@ pub(super) fn extract_rooms_on_layers_with_tarch(
         virtual_rooms,
         virtual_rooms_total_area_m2: total_m2,
         door_openings,
+        segments_filtered,
+        door_openings_truncated,
+        degradation,
     })
 }
 

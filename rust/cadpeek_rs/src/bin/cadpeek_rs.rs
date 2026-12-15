@@ -1854,7 +1854,8 @@ fn execute_batch_cmd(
     max_files: Option<usize>,
     json: bool,
 ) -> Result<(), String> {
-    let res = batch_catalog_rs(
+    let t0 = std::time::Instant::now();
+    let mut res = batch_catalog_rs(
         input_dir,
         out,
         effective_recursive,
@@ -1862,12 +1863,17 @@ fn execute_batch_cmd(
         !no_rotate,
         max_files,
     )?;
+    res.elapsed_ms = Some(t0.elapsed().as_millis() as u64);
     if json {
         print_json_pretty(&res)?;
     } else {
         println!(
             "Batch Catalog -> {} (files={}, ok={}, err={}, {} ms)",
-            res.out_dir, res.total_files, res.succeeded, res.failed, res.elapsed_ms
+            res.out_dir,
+            res.total_files,
+            res.succeeded,
+            res.failed,
+            res.elapsed_ms.unwrap_or(0)
         );
         println!("  JSON  : {}", res.catalog_json_path);
         println!("  CSV   : {}", res.catalog_csv_path);
@@ -2530,7 +2536,9 @@ fn execute_tile_cmd(
                 fit.count, fit.rms_m, fit.scale_m_per_unit, fit.rotation_deg
             );
         }
-        println!("Viewer: {}", res.index_html_path);
+        if let Some(ref html) = res.index_html_path {
+            println!("Viewer: {html}");
+        }
     }
     Ok(())
 }
@@ -2658,7 +2666,8 @@ fn run() -> Result<(), String> {
                     .into_owned();
                 let out_dir = out.as_deref().unwrap_or(&default_out);
                 if json {
-                    let res = _rust_core::batch_frames::inspect_directory_rs(
+                    let t0 = std::time::Instant::now();
+                    let mut res = _rust_core::batch_frames::inspect_directory_rs(
                         &file,
                         out_dir,
                         effective_recursive,
@@ -2666,6 +2675,7 @@ fn run() -> Result<(), String> {
                         !no_rotate,
                         max_files,
                     )?;
+                    res.elapsed_ms = Some(t0.elapsed().as_millis() as u64);
                     let mut val = serde_json::to_value(&res)
                         .map_err(|e| format!("Failed serializing batch catalog: {e}"))?;
                     if let Some(ctx_v) =

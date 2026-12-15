@@ -657,7 +657,41 @@ impl RulePack {
             }
         }
         pack.context.normalize_flat_keys();
+        pack.validate_regexes()?;
         Ok(pack)
+    }
+
+    /// Validate all `[semantic_layers]` regular expressions eagerly so invalid or oversized
+    /// patterns never silently degrade into always-false matches.
+    pub fn validate_regexes(&self) -> Result<(), String> {
+        const MAX_PAT_BYTES: usize = 2048;
+        for (semantic_name, rules) in &self.semantic_layers {
+            for (idx, rule) in rules.iter().enumerate() {
+                for (field, pat_opt) in [
+                    ("layer_regex", rule.layer_regex.as_deref()),
+                    ("linetype_regex", rule.linetype_regex.as_deref()),
+                    ("block_regex", rule.block_regex.as_deref()),
+                ] {
+                    if let Some(pat) = pat_opt.filter(|s| !s.is_empty()) {
+                        if pat.len() > MAX_PAT_BYTES {
+                            return Err(format!(
+                                "InvalidArgs: semantic_layers.{semantic_name}[{idx}].{field} exceeds maximum regex length of {MAX_PAT_BYTES} bytes"
+                            ));
+                        }
+                        regex::RegexBuilder::new(pat)
+                            .size_limit(2 * 1024 * 1024)
+                            .dfa_size_limit(2 * 1024 * 1024)
+                            .build()
+                            .map_err(|e| {
+                                format!(
+                                    "InvalidArgs: semantic_layers.{semantic_name}[{idx}].{field} invalid regex: {e}"
+                                )
+                            })?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Serialize this `RulePack` into deterministic pretty TOML.
@@ -696,6 +730,7 @@ impl RulePack {
                 pack.context.apply_flat_json_map(obj);
             }
             pack.context.normalize_flat_keys();
+            pack.validate_regexes()?;
             Ok(pack)
         } else {
             let mut ctx: ProjectContext = serde_json::from_value(val.clone())

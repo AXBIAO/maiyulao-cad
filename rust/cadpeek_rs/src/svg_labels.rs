@@ -5,7 +5,6 @@
 //! zero duplicated CAD entity walkers, automatically inheriting `SORTENTSTABLE` draw order,
 //! XREF, XCLIP, non-rectangular VPCLIP, complex linetypes, `explode()`, and SHX font styles.
 
-use crate::ctb::parse_ctb_file;
 use crate::render::{
     cached_shx_registry, load_cached_doc, load_font, resolve_linetype_dash_vector, PaletteLut,
     ThemeMode,
@@ -65,6 +64,13 @@ pub struct SvgExportOutcome {
     pub elements_written: usize,
     pub text_elements: usize,
     pub bbox: [f64; 4],
+    pub unsupported_count: usize,
+    pub unsupported_kinds: Vec<String>,
+    pub recommend_fallback: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_source: Option<String>,
     #[serde(default)]
     pub degraded: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1573,7 +1579,6 @@ pub fn export_svg_with_font(
     let (doc, probe, _doc_hit) = load_cached_doc(path)?;
     let mut degraded_reasons: Vec<String> = Vec::new();
     let xref_status = crate::fidelity_ext::collect_xref_status_rs(&doc, path);
-    crate::append_doc_degraded_reasons(&mut degraded_reasons, &probe, &xref_status);
     let prepared = PreparedLayout::prepare(&doc, path, layout_arg, auto_rotate, bbox_override.is_none())?;
     let scene_bbox = if let Some(b) = bbox_override {
         (b.0.min(b.2), b.1.min(b.3), b.0.max(b.2), b.1.max(b.3))
@@ -1584,9 +1589,16 @@ pub fn export_svg_with_font(
 
     crate::error_classify::validate_theme(theme)?;
     let theme_mode = ThemeMode::parse(theme);
-    let ctb_map = ctb_path
-        .map(|cp| parse_ctb_file(Path::new(cp)))
-        .filter(|m| !m.is_empty());
+    let ctb_map = match ctb_path.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(cp) => match crate::ctb::parse_ctb_file_checked(Path::new(cp)) {
+            Ok(m) => Some(m),
+            Err(err) => {
+                degraded_reasons.push(format!("ctb_unreadable({cp}: {err})"));
+                None
+            }
+        },
+        None => None,
+    };
     let vp = SvgViewport::new(target_bbox, max_px, prepared.ucs_deg);
     let lut = PaletteLut::new_with_ctb(theme_mode, ctb_map.as_ref());
 
@@ -1611,7 +1623,12 @@ pub fn export_svg_with_font(
         shx_dir: None,
         layer_filter,
     };
-    let font = load_font(font_path);
+    let (font_pair, font_warn) = crate::render::load_font_with_source_checked(font_path);
+    if let Some(w) = font_warn {
+        degraded_reasons.push(w);
+    }
+    let font_source = font_pair.as_ref().map(|(_, s)| s.clone());
+    let font = font_pair.map(|(f, _)| f);
     let ir = build_rich_scene_ir_prepared_with_font(&doc, path, &prepared, &opts, font.as_deref());
     ir.check_text_layout()?;
 
@@ -1688,6 +1705,47 @@ pub fn export_svg_with_font(
         total_bytes
     };
 
+    crate::append_render_doc_degraded_reasons(
+        &mut degraded_reasons,
+        &doc,
+        &probe,
+        &xref_status,
+        None,
+        ir.cycle_refs_count,
+        ir.depth_truncated_count,
+    );
+    let mut fallback_reason: Option<String> = None;
+    if probe.tianzheng_suspected {
+        fallback_reason = Some("tianzheng_suspected".to_string());
+    } else if probe.unknown_entities > 0 {
+        fallback_reason = Some(format!("unknown_entities={}", probe.unknown_entities));
+    } else if ir.unsupported_count > 0 {
+        for &k in &ir.unsupported_kinds {
+            if matches!(k, "IMAGE" | "UNDERLAY" | "UNKNOWN") {
+                fallback_reason = Some(format!("unsupported_{k}"));
+                break;
+            }
+        }
+    }
+    if ir.unsupported_count > 0
+        && ir
+            .unsupported_kinds
+            .iter()
+            .any(|&k| matches!(k, "IMAGE" | "UNDERLAY"))
+    {
+        let kinds = ir
+            .unsupported_kinds
+            .iter()
+            .filter(|&&k| matches!(k, "IMAGE" | "UNDERLAY"))
+            .copied()
+            .collect::<Vec<_>>()
+            .join(",");
+        let tag = format!("svg_unsupported_entities({kinds})");
+        if !degraded_reasons.iter().any(|r| r == &tag) {
+            degraded_reasons.push(tag);
+        }
+    }
+
     let degraded = !degraded_reasons.is_empty();
     Ok(SvgExportOutcome {
         ok: true,
@@ -1704,6 +1762,11 @@ pub fn export_svg_with_font(
             scene_bbox.2,
             scene_bbox.3,
         ]),
+        unsupported_count: ir.unsupported_count,
+        unsupported_kinds: ir.unsupported_kinds.iter().map(|s| (*s).to_string()).collect(),
+        recommend_fallback: fallback_reason.is_some(),
+        fallback_reason,
+        font_source,
         degraded,
         degraded_reasons,
     })

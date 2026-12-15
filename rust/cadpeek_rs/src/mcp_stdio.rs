@@ -1091,8 +1091,10 @@ fn tool_cad_inspect(args: &Value) -> Result<Value, String> {
             .get("max_files")
             .and_then(|v| v.as_u64())
             .map(|n| n as usize);
-        let batch_res =
+        let t0 = std::time::Instant::now();
+        let mut batch_res =
             crate::batch_frames::inspect_directory_rs(file, out_dir, recursive, layout, !no_rotate, max_files)?;
+        batch_res.elapsed_ms = Some(t0.elapsed().as_millis() as u64);
         let mut val = serde_json::to_value(&batch_res)
             .map_err(|e| format!("Failed serializing batch catalog result: {e}"))?;
         if let Some(ctx_v) = v7_bridge::build_context_applied_json(source_file.as_deref(), &pack) {
@@ -2158,7 +2160,9 @@ fn tool_cad_batch(args: &Value) -> Result<Value, String> {
     let is_regex = opt_bool(args, "regex", false);
     let limit = opt_usize(args, "limit", 50).max(1);
 
-    let batch_res = batch_catalog_rs(input_dir, out_dir, recursive, layout, !no_rotate, max_files)?;
+    let t0 = std::time::Instant::now();
+    let mut batch_res = batch_catalog_rs(input_dir, out_dir, recursive, layout, !no_rotate, max_files)?;
+    batch_res.elapsed_ms = Some(t0.elapsed().as_millis() as u64);
     if let Some(q) = query {
         let search_res = search_catalog_rs(out_dir, q, is_regex, limit)?;
         Ok(json!({

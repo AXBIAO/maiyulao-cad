@@ -6818,8 +6818,8 @@ pub fn query_layouts_paged(
     if !diagnostics.is_empty() {
         page["layout_diagnostics"] = Value::Array(diagnostics);
     }
+    page["degraded"] = json!(!reasons.is_empty());
     if !reasons.is_empty() {
-        page["degraded"] = json!(true);
         page["degraded_reasons"] = json!(reasons);
     }
     if text_filter.is_some() {
@@ -8949,14 +8949,14 @@ pub(crate) fn extract_cycles_from_point_segments_deterministic(
 
 /// Shared kernel minimal bounded CCW face extractor for tagged planar segment graphs
 /// (used by `domains::aec_rooms` to eliminate duplicate planar noding & half-edge DCEL code).
-/// Each segment is `(a_world, b_world, is_tagged)`; returns `(ccw_world_ring, tagged_edge_count)`.
-pub(crate) fn extract_minimal_faces_with_tag(
+/// Each segment is `(a_world, b_world, is_tagged)`; returns `((ccw_world_ring, tagged_edge_count), abort_or_truncation_reason)`.
+pub(crate) fn extract_minimal_faces_with_tag_checked(
     segs_world: &[([f64; 2], [f64; 2], bool)],
     snap_tol: f64,
     min_seg_len: f64,
-) -> Vec<(Vec<[f64; 2]>, usize)> {
+) -> (Vec<(Vec<[f64; 2]>, usize)>, Option<String>) {
     if segs_world.len() < 3 {
-        return Vec::new();
+        return (Vec::new(), None);
     }
     let (mut ox, mut oy) = (0.0_f64, 0.0_f64);
     let mut cnt = 0usize;
@@ -8968,7 +8968,7 @@ pub(crate) fn extract_minimal_faces_with_tag(
         }
     }
     if cnt == 0 {
-        return Vec::new();
+        return (Vec::new(), None);
     }
     ox /= cnt as f64;
     oy /= cnt as f64;
@@ -8991,9 +8991,9 @@ pub(crate) fn extract_minimal_faces_with_tag(
         })
         .collect();
     if wrapped.len() < 3 {
-        return Vec::new();
+        return (Vec::new(), None);
     }
-    let (cycles, _trunc, _budget) = extract_cycles_from_open_segments_local_with_limits(
+    let (cycles, trunc, budget) = extract_cycles_from_open_segments_local_with_limits(
         &wrapped,
         snap_tol.max(eps_len),
         eps_len,
@@ -9004,13 +9004,24 @@ pub(crate) fn extract_minimal_faces_with_tag(
         FacePolicy { minimal: true, ..Default::default() },
         None,
     );
-    cycles
+    let reason = budget.or_else(|| trunc.then(|| "loop_cycle_step_limit_reached".to_string()));
+    let faces = cycles
         .into_iter()
         .map(|c| {
             let world_pts = c.pts.into_iter().map(|[x, y]| [x + ox, y + oy]).collect();
             (world_pts, c.tagged_edge_count)
         })
-        .collect()
+        .collect();
+    (faces, reason)
+}
+
+#[allow(dead_code)]
+pub(crate) fn extract_minimal_faces_with_tag(
+    segs_world: &[([f64; 2], [f64; 2], bool)],
+    snap_tol: f64,
+    min_seg_len: f64,
+) -> Vec<(Vec<[f64; 2]>, usize)> {
+    extract_minimal_faces_with_tag_checked(segs_world, snap_tol, min_seg_len).0
 }
 
 /// Candidate contour signature (cyclic shift + orientation CW/CCW invariant,
