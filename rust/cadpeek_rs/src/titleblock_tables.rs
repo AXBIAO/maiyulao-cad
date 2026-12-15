@@ -1368,9 +1368,27 @@ pub(crate) fn join_cell_texts_rs(items: &mut [&TextItem]) -> String {
                 let prev = line[i - 1];
                 let prev_h = prev.height.abs().max(med_h);
                 let cur_h = it.height.abs();
+                let prev_end_x = prev.visual_bbox.map(|vb| vb[2]).unwrap_or_else(|| {
+                    let est_w: f64 = prev
+                        .text
+                        .trim()
+                        .chars()
+                        .map(|c| {
+                            if c.is_ascii_whitespace() {
+                                prev_h * 0.35
+                            } else if c.is_ascii() {
+                                prev_h * 0.62
+                            } else {
+                                prev_h * 0.95
+                            }
+                        })
+                        .sum();
+                    prev.x + est_w
+                });
                 let is_sup_digit = matches!(t, "2" | "3")
                     && (cur_h <= prev_h * 0.82 || it.y > prev.y + prev_h * 0.12)
-                    && (it.x - prev.x) <= prev_h * 2.2
+                    && it.x >= prev.x
+                    && (it.x - prev_end_x) <= prev_h * 2.2
                     && (s.ends_with('m') || s.ends_with('M'));
                 if is_sup_digit {
                     s.push(if t == "3" { '³' } else { '²' });
@@ -1663,7 +1681,7 @@ pub(crate) fn score_title_block_candidate_unified(
             None
         };
         if let Some(h) = hooks {
-            if (h.is_label)(trimmed) || (h.is_boilerplate)(trimmed) {
+            if (h.is_label)(trimmed) || (h.boilerplate_reason)(trimmed).is_some() {
                 continue;
             }
         }
@@ -1896,11 +1914,19 @@ pub(crate) fn extract_title_block_rs(
                     c += 1;
                     continue;
                 }
-                // Check inline "KEY: VALUE" / "KEY：VALUE" / "KEY; VALUE"
+                let is_ratio_or_time_split = |kp: &str, vp: &str| -> bool {
+                    kp.chars().next_back().is_some_and(|ch| ch.is_ascii_digit())
+                        && vp.chars().next().is_some_and(|ch| ch.is_ascii_digit())
+                };
+                // Check inline "KEY: VALUE" / "KEY：VALUE" / "KEY; VALUE" for raw_cells,
+                // never splitting numeric ratios/times like `1:100` or `SCALE 1:100` (#4.19).
                 if let Some((k_part, v_part)) = cell_txt.split_once([':', '：', ';', '；']) {
                     let kp = k_part.trim();
                     let vp = v_part.trim();
-                    if !kp.is_empty() && !vp.is_empty() {
+                    if !kp.is_empty()
+                        && !vp.is_empty()
+                        && (exact_key_label(kp).is_some() || !is_ratio_or_time_split(kp, vp))
+                    {
                         raw_cells.push((kp.to_string(), vp.to_string()));
                     }
                 }
@@ -1910,24 +1936,33 @@ pub(crate) fn extract_title_block_rs(
                 if let Some((kl, is_dt)) = exact_key_label(cell_txt) {
                     matched_key = Some(kl);
                     is_date_key = is_dt;
-                } else if let Some((k_part, v_part)) = cell_txt.split_once([':', '：', ';', '；']) {
-                    // Pass 2a: Explicit delimiter inline "KEY: VALUE" / "KEY; VALUE"
-                    let vp = v_part.trim();
-                    if !vp.is_empty() {
-                        if let Some((kl, is_dt)) = exact_key_label(k_part) {
-                            if !is_dt || is_valid_date_field(vp) {
-                                fields.entry(kl.to_string()).or_insert_with(|| vp.to_string());
-                                raw_cells.push((kl.to_string(), vp.to_string()));
+                } else {
+                    // Pass 2a: Explicit delimiter inline "KEY: VALUE" / "KEY; VALUE" ONLY when
+                    // the left side is a recognized exact label; otherwise fall through to Pass 2b
+                    // so space-prefixed values containing `:` like `SCALE 1:100` match (#4.16).
+                    let mut consumed_2a = false;
+                    if let Some((k_part, v_part)) = cell_txt.split_once([':', '：', ';', '；']) {
+                        let vp = v_part.trim();
+                        if !vp.is_empty() {
+                            if let Some((kl, is_dt)) = exact_key_label(k_part) {
+                                if !is_dt || is_valid_date_field(vp) {
+                                    fields.entry(kl.to_string()).or_insert_with(|| vp.to_string());
+                                    raw_cells.push((kl.to_string(), vp.to_string()));
+                                }
+                                consumed_2a = true;
                             }
                         }
                     }
-                } else if let Some((kl, is_dt, val)) =
-                    crate::cad_protocol::tb_hooks().and_then(|h| (h.match_inline_prefix)(cell_txt))
-                {
-                    // Pass 2b: Space-delimited or code-prefixed inline label (gated by domain lexicon).
-                    if !is_dt || is_valid_date_field(&val) {
-                        fields.entry(kl.to_string()).or_insert_with(|| val.clone());
-                        raw_cells.push((kl.to_string(), val));
+                    if !consumed_2a {
+                        if let Some((kl, is_dt, val)) =
+                            crate::cad_protocol::tb_hooks().and_then(|h| (h.match_inline_prefix)(cell_txt))
+                        {
+                            // Pass 2b: Space-delimited or code-prefixed inline label (gated by domain lexicon).
+                            if !is_dt || is_valid_date_field(&val) {
+                                fields.entry(kl.to_string()).or_insert_with(|| val.clone());
+                                raw_cells.push((kl.to_string(), val));
+                            }
+                        }
                     }
                 }
                 if let Some(kl) = matched_key {
@@ -2018,12 +2053,26 @@ pub(crate) fn extract_title_block_rs(
                 if let Some((kp, vp)) = cell_txt.split_once([':', '：', ';', '；']) {
                     let kp = kp.trim();
                     let vp = vp.trim();
+                    let is_ratio_or_time = kp
+                        .chars()
+                        .next_back()
+                        .is_some_and(|ch| ch.is_ascii_digit())
+                        && vp.chars().next().is_some_and(|ch| ch.is_ascii_digit());
                     if !kp.is_empty() && !vp.is_empty() {
-                        raw_cells.push((kp.to_string(), vp.to_string()));
                         if let Some((kl, is_dt)) = exact_key_label(kp) {
+                            raw_cells.push((kp.to_string(), vp.to_string()));
                             if !is_dt || is_valid_date_field(vp) {
                                 fields.entry(kl.to_string()).or_insert_with(|| vp.to_string());
                             }
+                        } else if let Some((kl, is_dt, val)) =
+                            crate::cad_protocol::tb_hooks().and_then(|h| (h.match_inline_prefix)(cell_txt))
+                        {
+                            if !is_dt || is_valid_date_field(&val) {
+                                fields.entry(kl.to_string()).or_insert_with(|| val.clone());
+                                raw_cells.push((kl.to_string(), val));
+                            }
+                        } else if !is_ratio_or_time {
+                            raw_cells.push((kp.to_string(), vp.to_string()));
                         }
                     } else if !kp.is_empty() && vp.is_empty() && idx + 1 < parts.len() {
                         let nxt = parts[idx + 1];
@@ -2076,8 +2125,8 @@ pub(crate) fn extract_title_block_rs(
         &fields,
         crate::cad_protocol::CanonicalTbSlot::Project,
     );
-    let is_title_boilerplate = |s: &str| -> bool {
-        crate::cad_protocol::tb_is_boilerplate(s)
+    let boilerplate_reason = |s: &str| -> Option<&'static str> {
+        crate::cad_protocol::tb_boilerplate_reason(s)
     };
 
     let mut fields_rejected: Vec<RejectedTitleField> = Vec::new();
@@ -2085,23 +2134,27 @@ pub(crate) fn extract_title_block_rs(
         &fields,
         crate::cad_protocol::CanonicalTbSlot::DrawingTitle,
     ) {
-        Some(v) if is_title_boilerplate(&v) => {
-            rule_telemetry::record_hit("titleblock.reject_title_boilerplate");
-            fields_rejected.push(RejectedTitleField {
-                field: "drawing_title".to_string(),
-                value: v,
-                reason: "sheet_count_boilerplate",
-            });
-            None
+        Some(v) => {
+            if let Some(reason) = boilerplate_reason(&v) {
+                rule_telemetry::record_hit("titleblock.reject_title_boilerplate");
+                fields_rejected.push(RejectedTitleField {
+                    field: "drawing_title".to_string(),
+                    value: v,
+                    reason,
+                });
+                None
+            } else {
+                Some(v)
+            }
         }
-        other => other,
+        None => None,
     };
     let drawing_no = match crate::cad_protocol::tb_lookup_slot(
         &fields,
         crate::cad_protocol::CanonicalTbSlot::DrawingNo,
     ) {
         Some(v) => {
-            if let Some(reason) = validate_title_drawing_no(&v, is_strict_calendar_date, is_title_boilerplate) {
+            if let Some(reason) = validate_title_drawing_no(&v, is_strict_calendar_date, boilerplate_reason) {
                 rule_telemetry::record_hit("titleblock.reject_drawing_no");
                 fields_rejected.push(RejectedTitleField {
                     field: "drawing_no".to_string(),
@@ -2174,6 +2227,11 @@ pub(crate) fn extract_title_block_rs(
         use_domain_exclusions,
     );
 
+    let author = crate::cad_protocol::tb_lookup_slot(
+        &fields,
+        crate::cad_protocol::CanonicalTbSlot::Author,
+    );
+
     Some(TitleBlockInfo {
         source,
         bbox: tb_bbox,
@@ -2184,6 +2242,7 @@ pub(crate) fn extract_title_block_rs(
         drawing_no,
         scale,
         date,
+        author,
         fields,
         fields_rejected,
         raw_rows,

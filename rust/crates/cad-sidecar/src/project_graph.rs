@@ -129,6 +129,13 @@ pub struct CrossSheetContradiction {
     pub detail: String,
 }
 
+/// A CAD file in the project directory that failed header/parse validation (`#4.14`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FailedSheetFile {
+    pub file_path: String,
+    pub error: String,
+}
+
 /// Unified multi-sheet relational graph across an engineering drawing set.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ProjectGraph {
@@ -139,6 +146,12 @@ pub struct ProjectGraph {
     pub dangling_callout_refs: Vec<DanglingCalloutRef>,
     pub cross_sheet_contradictions: Vec<CrossSheetContradiction>,
     pub plan_tag_counts: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_files: Vec<FailedSheetFile>,
+    #[serde(default)]
+    pub degraded: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub degraded_reasons: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -219,13 +232,35 @@ impl ProjectGraph {
         }
 
         let mut sheets = Vec::new();
+        let mut failed_files = Vec::new();
         for path in &unique_cad_files {
             if path.is_file() {
-                let doc = load_cad_document(path)?;
-                sheets.push(SheetSummary::reduce(extract_sheet(&path.to_string_lossy(), &doc, &dst_meta)));
+                match load_cad_document(path) {
+                    Ok(doc) => {
+                        sheets.push(SheetSummary::reduce(extract_sheet(
+                            &path.to_string_lossy(),
+                            &doc,
+                            &dst_meta,
+                        )));
+                    }
+                    Err(err) => {
+                        failed_files.push(FailedSheetFile {
+                            file_path: path.to_string_lossy().into_owned(),
+                            error: err.to_string(),
+                        });
+                    }
+                }
             }
         }
-        Ok(join_summaries(sheets, &dst_sheets))
+        let mut graph = join_summaries(sheets, &dst_sheets);
+        if !failed_files.is_empty() {
+            graph
+                .degraded_reasons
+                .push(format!("project_graph_failed_files({})", failed_files.len()));
+            graph.degraded = true;
+            graph.failed_files = failed_files;
+        }
+        Ok(graph)
     }
 
     /// Build a [`ProjectGraph`] starting from an Autodesk `.dst` sheet set file.
@@ -258,13 +293,35 @@ impl ProjectGraph {
         );
 
         let mut sheets = Vec::new();
+        let mut failed_files = Vec::new();
         for path in &cad_files {
             if path.is_file() {
-                let doc = load_cad_document(path)?;
-                sheets.push(SheetSummary::reduce(extract_sheet(&path.to_string_lossy(), &doc, &dst_meta)));
+                match load_cad_document(path) {
+                    Ok(doc) => {
+                        sheets.push(SheetSummary::reduce(extract_sheet(
+                            &path.to_string_lossy(),
+                            &doc,
+                            &dst_meta,
+                        )));
+                    }
+                    Err(err) => {
+                        failed_files.push(FailedSheetFile {
+                            file_path: path.to_string_lossy().into_owned(),
+                            error: err.to_string(),
+                        });
+                    }
+                }
             }
         }
-        Ok(join_summaries(sheets, &dst_sheets))
+        let mut graph = join_summaries(sheets, &dst_sheets);
+        if !failed_files.is_empty() {
+            graph
+                .degraded_reasons
+                .push(format!("project_graph_failed_files({})", failed_files.len()));
+            graph.degraded = true;
+            graph.failed_files = failed_files;
+        }
+        Ok(graph)
     }
 
     /// Build a [`ProjectGraph`] directly from in-memory `(file_path, &CadDocument)` pairs.
@@ -406,6 +463,20 @@ fn load_cad_document(path: &Path) -> Result<CadDocument, ProjectGraphError> {
         .unwrap_or("")
         .to_ascii_lowercase();
     if ext == "dwg" {
+        use std::io::Read;
+        let mut hdr = [0u8; 32];
+        let mut f = std::fs::File::open(path).map_err(ProjectGraphError::Io)?;
+        let n = f.read(&mut hdr).map_err(ProjectGraphError::Io)?;
+        let valid_magic = n >= 6
+            && &hdr[0..4] == b"AC10"
+            && hdr[4].is_ascii_digit()
+            && hdr[5].is_ascii_digit();
+        if !valid_magic {
+            return Err(ProjectGraphError::CadParse {
+                path: path.to_path_buf(),
+                message: "invalid DWG header magic (expected AC10xx)".to_string(),
+            });
+        }
         let opts = DwgReadOptions::failsafe().with_max_decompressed_bytes(512 * 1024 * 1024);
         let mut reader =
             DwgReader::from_file_with_options(path, opts).map_err(|e| {
@@ -419,6 +490,26 @@ fn load_cad_document(path: &Path) -> Result<CadDocument, ProjectGraphError> {
             message: e.to_string(),
         })
     } else {
+        // Reject non-DXF garbage before failsafe DXF reader silently yields an empty document (#4.14).
+        let raw_head = {
+            use std::io::Read;
+            let mut f = std::fs::File::open(path).map_err(ProjectGraphError::Io)?;
+            let mut buf = vec![0u8; 4096.min(file_len as usize)];
+            let n = f.read(&mut buf).map_err(ProjectGraphError::Io)?;
+            buf.truncate(n);
+            buf
+        };
+        let is_binary_dxf = raw_head.starts_with(b"AutoCAD Binary DXF");
+        let head_str = String::from_utf8_lossy(&raw_head);
+        let has_dxf_section = head_str
+            .lines()
+            .any(|l| l.trim().eq_ignore_ascii_case("SECTION") || l.trim().eq_ignore_ascii_case("EOF"));
+        if !is_binary_dxf && !has_dxf_section {
+            return Err(ProjectGraphError::CadParse {
+                path: path.to_path_buf(),
+                message: "invalid DXF structure (missing SECTION/EOF header)".to_string(),
+            });
+        }
         let cfg = DxfReaderConfiguration {
             failsafe: true,
             ..Default::default()
@@ -775,7 +866,7 @@ fn classify_sheet_role(title: &str, texts: &[TextItem], has_native_table: bool) 
     } else if has_native_table || has_schedule_kw(&joined) {
         "schedule".to_string()
     } else {
-        "plan".to_string()
+        "unknown".to_string()
     }
 }
 

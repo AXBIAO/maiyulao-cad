@@ -644,10 +644,46 @@ fn chunk_header_depth(ch: &TableChunk<'_>) -> usize {
     }
 }
 
+fn normalize_stitch_table_title(raw: &str) -> String {
+    let mut s = raw.trim().to_ascii_uppercase();
+    for suf in [
+        "(CONT.)",
+        "(CONT)",
+        "(CONTINUED)",
+        "CONT.",
+        "CONTINUED",
+        "（续）",
+        "(续)",
+        "（续表）",
+        "(续表)",
+        "续表",
+        "续",
+    ] {
+        if let Some(stripped) = s.strip_suffix(suf) {
+            s = stripped.trim().to_string();
+        }
+    }
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn are_sibling_table_chunks(a: &TableChunk<'_>, b: &TableChunk<'_>) -> bool {
     let col_diff = (a.col_count as isize - b.col_count as isize).abs();
     if col_diff > 1 {
         return false;
+    }
+    // Reject distinct non-empty table titles (e.g. "SCHEDULE A" vs "SCHEDULE B", #4.13).
+    let ta = a
+        .table_title
+        .map(normalize_stitch_table_title)
+        .filter(|s| !s.is_empty());
+    let tb = b
+        .table_title
+        .map(normalize_stitch_table_title)
+        .filter(|s| !s.is_empty());
+    if let (Some(ta), Some(tb)) = (ta.as_deref(), tb.as_deref()) {
+        if ta != tb {
+            return false;
+        }
     }
     let idx_a = chunk_header_depth(a) - 1;
     let idx_b = chunk_header_depth(b) - 1;
@@ -670,17 +706,21 @@ fn are_sibling_table_chunks(a: &TableChunk<'_>, b: &TableChunk<'_>) -> bool {
     let max_w = aw.max(bw);
     let max_h = ah.max(bh);
 
-    // Horizontal side-by-side: aligned top ymax within 15% of table height, disjoint X intervals
+    // Horizontal side-by-side: aligned top ymax within 15% of table height, disjoint X intervals,
+    // and bounded horizontal separation (<= 1.5x table width, #4.13).
     let h_aligned = (ay1 - by1).abs() <= 0.15 * max_h;
     let x_disjoint = ax1 <= bx0 + 0.05 * max_w || bx1 <= ax0 + 0.05 * max_w;
-    if h_aligned && x_disjoint {
+    let x_gap = (bx0 - ax1).max(ax0 - bx1).max(0.0);
+    if h_aligned && x_disjoint && x_gap <= max_w * 1.5 {
         return true;
     }
 
-    // Vertical stacked: aligned left/right edges within 15% of width, disjoint Y intervals
+    // Vertical stacked: aligned left/right edges within 15% of width, disjoint Y intervals,
+    // and bounded vertical separation (<= 1.5x table height, #4.13).
     let v_aligned = (ax0 - bx0).abs() <= 0.15 * max_w && (ax1 - bx1).abs() <= 0.15 * max_w;
     let y_disjoint = ay0 >= by1 - 0.05 * max_h || by0 >= ay1 - 0.05 * max_h;
-    v_aligned && y_disjoint
+    let y_gap = (ay0 - by1).max(by0 - ay1).max(0.0);
+    v_aligned && y_disjoint && y_gap <= max_h * 1.5
 }
 
 fn header_jaccard_similarity(r1: &[String], r2: &[String]) -> f64 {

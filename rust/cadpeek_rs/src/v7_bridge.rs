@@ -1472,11 +1472,25 @@ fn scene_summary(
                 .and_then(Value::as_array)
             {
                 for c in cells {
-                    let s = c
+                    let owned: String;
+                    let s = if let Some(st) = c
                         .as_str()
                         .or_else(|| c.get("text").and_then(Value::as_str))
-                        .map(str::trim)
-                        .unwrap_or("");
+                    {
+                        st.trim()
+                    } else if let Some(arr) = c.as_array() {
+                        let k = arr.first().and_then(Value::as_str).map(str::trim).unwrap_or("");
+                        let v = arr.get(1).and_then(Value::as_str).map(str::trim).unwrap_or("");
+                        owned = match (k.is_empty(), v.is_empty()) {
+                            (false, false) => format!("{k}: {v}"),
+                            (false, true) => k.to_string(),
+                            (true, false) => v.to_string(),
+                            (true, true) => String::new(),
+                        };
+                        owned.as_str()
+                    } else {
+                        ""
+                    };
                     if !s.is_empty() && headerless_titleblock_cells.len() < 4 {
                         headerless_titleblock_cells.push(s.to_string());
                     }
@@ -2064,8 +2078,11 @@ pub fn audit_project_graph_path(path: &Path) -> Result<Value, String> {
         "ok": true,
         "mode": "project_graph",
         "sheets_count": graph.sheets.len(),
+        "failed_files_count": graph.failed_files.len(),
         "contradictions_count": graph.cross_sheet_contradictions.len(),
         "dangling_callouts_count": graph.dangling_callout_refs.len(),
+        "degraded": graph.degraded,
+        "degraded_reasons": graph.degraded_reasons,
         "project_graph": graph,
     }))
 }

@@ -326,12 +326,18 @@ fn has_en_token_phrase(haystack: &str, phrase: &str) -> bool {
     false
 }
 
-/// True when `raw` is a sheet-count boilerplate (`共 2 张 第 1 张`, `SHEET 1 OF 3`, etc.),
-/// design-phase label, organization name, template placeholder, or prefixed metadata code.
-pub fn is_titleblock_boilerplate(raw: &str) -> bool {
+/// Classify title-block boilerplate into a specific rejection reason code (`#4.11`, `#4.20`):
+/// - `"empty"`
+/// - `"sheet_count_boilerplate"` (`共 2 张 第 1 张`, `SHEET 1 OF 3`, etc.)
+/// - `"phase_stamp"` (design phase / drawing status stamps)
+/// - `"placeholder"` (unfilled template placeholders)
+/// - `"org_name"` (organization / company names — ZH requires suffix at end of string, never substring)
+/// - `"meta_prefix"` (prefixed metadata codes like `合同编号: ...`)
+/// - `"disclaimer"` (copyright / do-not-scale disclaimers)
+pub fn titleblock_boilerplate_reason(raw: &str) -> Option<&'static str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return true;
+        return Some("empty");
     }
     let zh = compact_zh(trimmed);
     let zh_inner = zh.trim_matches(|c| matches!(c, '(' | ')' | '（' | '）' | '[' | ']' | '【' | '】'));
@@ -347,26 +353,27 @@ pub fn is_titleblock_boilerplate(raw: &str) -> bool {
         && en_inner.contains(" OF ")
         && en_inner.len() <= 24;
     if is_zh_sheet_counter || is_en_sheet_counter {
-        return true;
+        return Some("sheet_count_boilerplate");
     }
 
     // 2. Design phase / drawing status stamps (ZH & EN)
     if PHASE_OR_STATUS_ZH.contains(&zh_inner) || PHASE_OR_STATUS_EN.contains(&en_inner) {
-        return true;
+        return Some("phase_stamp");
     }
 
     // 3. Unfilled template placeholders (exact whole-cell or unambiguous multi-word phrase ONLY)
     if PLACEHOLDER_EXACT_EN.contains(&en_inner)
         || PLACEHOLDER_PHRASE_EN.iter().any(|&p| en_inner.contains(p))
     {
-        return true;
+        return Some("placeholder");
     }
 
-    // 4. Organization / company names
-    if ORG_SUFFIX_ZH.iter().any(|&suf| zh_inner.ends_with(suf) || zh_inner.contains(suf))
+    // 4. Organization / company names — ZH must END with org suffix (never substring `.contains`,
+    //    so real drawing titles like "某某设计研究院科研楼一层平面图" are preserved, #4.11).
+    if ORG_SUFFIX_ZH.iter().any(|&suf| zh_inner.ends_with(suf))
         || ORG_SUFFIX_EN.iter().any(|&suf| has_en_token_phrase(&en, suf))
     {
-        return true;
+        return Some("org_name");
     }
 
     // 5. Prefixed metadata cells ("合同编号: ...", "CONTRACT NO: ...")
@@ -377,7 +384,7 @@ pub fn is_titleblock_boilerplate(raw: &str) -> bool {
                 || en_inner.starts_with(&format!("{pre}:"))
         })
     {
-        return true;
+        return Some("meta_prefix");
     }
 
     // 6. Standard copyright / do-not-scale disclaimers
@@ -386,10 +393,16 @@ pub fn is_titleblock_boilerplate(raw: &str) -> bool {
         || en_inner.contains("COPYRIGHT")
         || en_inner.contains("CONFIDENTIAL")
     {
-        return true;
+        return Some("disclaimer");
     }
 
-    false
+    None
+}
+
+/// True when `raw` is a sheet-count boilerplate (`共 2 张 第 1 张`, `SHEET 1 OF 3`, etc.),
+/// design-phase label, organization name, template placeholder, or prefixed metadata code.
+pub fn is_titleblock_boilerplate(raw: &str) -> bool {
+    titleblock_boilerplate_reason(raw).is_some()
 }
 
 /// Domain-layer ATTRIB/ATTDEF tag & prompt lexicon classifier (GB ZH / ANSI-ISO EN / DIN DE / JIS JA / KS KO).
@@ -470,21 +483,26 @@ pub fn classify_attrib_slot_lexicon(tag: &str, prompt: &str) -> AttribLexiconSlo
         return AttribLexiconSlot::RevisionLog;
     }
 
-    // 3. Project name (GB / EN / DIN / JIS / KS)
-    if has_tok("PROJECT")
-        || has_tok("JOB")
-        || has_tok("PROJEKT")
-        || has_tok("BAUVORHABEN")
-        || tag_up.contains("PROJ")
-        || ck_tag.contains("工程名称")
-        || ck_tag.contains("项目名称")
-        || ck_prompt.contains("工程名称")
-        || ck_prompt.contains("项目名称")
-        || ck_tag.contains("工事名")
-        || ck_prompt.contains("工事名")
-        || ck_tag.contains("공사명")
-        || ck_tag.contains("사업명")
-        || ck_prompt.contains("공사명")
+    // 3. Project name (GB / EN / DIN / JIS / KS) — exact token match; explicitly exclude PROJECTION/PROJECTOR (#4.18)
+    let is_projection_tag = has_tok("PROJECTION") || has_tok("PROJECTOR");
+    if !is_projection_tag
+        && (has_tok("PROJECT")
+            || has_tok("PROJ")
+            || has_tok("PRJ")
+            || has_tok("PROJNAME")
+            || has_tok("PROJECTNAME")
+            || has_tok("JOB")
+            || has_tok("PROJEKT")
+            || has_tok("BAUVORHABEN")
+            || ck_tag.contains("工程名称")
+            || ck_tag.contains("项目名称")
+            || ck_prompt.contains("工程名称")
+            || ck_prompt.contains("项目名称")
+            || ck_tag.contains("工事名")
+            || ck_prompt.contains("工事名")
+            || ck_tag.contains("공사명")
+            || ck_tag.contains("사업명")
+            || ck_prompt.contains("공사명"))
     {
         if has_tok("NO") || has_tok("NUM") || has_tok("NUMBER") || has_tok("NR") || tag_up.ends_with("NO") {
             return AttribLexiconSlot::Other;
@@ -910,12 +928,47 @@ pub fn lookup_canonical_tb_field(
         }
         crate::cad_protocol::CanonicalTbSlot::Scale => &["比例", "SCALE"],
         crate::cad_protocol::CanonicalTbSlot::Date => &["日期", "DATE"],
+        crate::cad_protocol::CanonicalTbSlot::Author => &[
+            "设计",
+            "设计人",
+            "制图",
+            "绘图",
+            "绘图人",
+            "DRAWN BY",
+            "DRAWN",
+            "DESIGNED BY",
+            "DESIGNED",
+            "DESIGNER",
+            "AUTHOR",
+        ],
     };
     for &k in keys {
         if let Some(v) = fields.get(k) {
             let tv = v.trim();
             if !tv.is_empty() {
                 return Some(tv.to_string());
+            }
+        }
+    }
+    if matches!(slot, crate::cad_protocol::CanonicalTbSlot::Author) {
+        for &k in keys {
+            let kn = k
+                .replace(['_', '-', '.'], " ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_ascii_uppercase();
+            for (fk, fv) in fields {
+                let fnm = fk
+                    .trim()
+                    .replace(['_', '-', '.'], " ")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_ascii_uppercase();
+                if fnm == kn && !fv.trim().is_empty() {
+                    return Some(fv.trim().to_string());
+                }
             }
         }
     }
@@ -927,16 +980,31 @@ pub fn is_canonical_title_key(k: &str) -> bool {
 }
 
 /// Extract frame/catalog metadata roles from `TitleBlockInfo` for CSV export (`batch_frames`).
+/// Uses exact normalized key matching (never `.contains()`), excludes `"专业"` from project and
+/// `"设计单位"` from designer (`#4.10`).
 pub fn extract_frame_tb_csv_roles(
     tb: Option<&crate::TitleBlockInfo>,
 ) -> [String; 8] {
-    let get_field_any = |keys: &[&str]| -> String {
+    let norm_key = |raw: &str| -> String {
+        let mut s = raw
+            .trim()
+            .replace(['_', '-', '.', ':', '：'], " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_uppercase();
+        if s.chars().any(|c| !c.is_ascii()) {
+            s = s.chars().filter(|c| !c.is_whitespace()).collect();
+        }
+        s
+    };
+    let get_field_exact = |keys: &[&str]| -> String {
         if let Some(t) = tb {
             for want in keys {
-                let wu = want.to_ascii_uppercase();
+                let wn = norm_key(want);
                 for (fk, fv) in &t.fields {
-                    if fk.to_ascii_uppercase().contains(&wu) && !fv.is_empty() {
-                        return fv.clone();
+                    if !fv.trim().is_empty() && norm_key(fk) == wn {
+                        return fv.trim().to_string();
                     }
                 }
             }
@@ -946,26 +1014,64 @@ pub fn extract_frame_tb_csv_roles(
     let drawing_no = tb
         .and_then(|t| t.drawing_no.clone())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| get_field_any(&["DWG NO", "DRAWING NO", "DOC NO", "图号"]));
+        .unwrap_or_else(|| {
+            get_field_exact(&[
+                "DWG NO",
+                "DWGNO",
+                "DRAWING NO",
+                "DRAWINGNO",
+                "DOC NO",
+                "DOCUMENT NO",
+                "SHEET NO",
+                "图号",
+                "图纸编号",
+            ])
+        });
     let drawing_title = tb
         .and_then(|t| t.drawing_title.clone())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| get_field_any(&["DRAWING TITLE", "TITLE", "图名"]));
+        .unwrap_or_else(|| get_field_exact(&["DRAWING TITLE", "TITLE", "图名", "图纸名称"]));
     let project = tb
         .and_then(|t| t.project.clone())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| get_field_any(&["PROJECT", "项目", "工程", "专业"]));
-    let designer = get_field_any(&["DRAWN", "DESIGNED", "DESIGNER", "设计", "制图"]);
-    let checker = get_field_any(&["CHECKED", "CHECKER", "校核"]);
-    let reviewer = get_field_any(&["APPROVED", "REVIEWED", "REVIEWER", "审查", "审核", "核定"]);
+        .unwrap_or_else(|| get_field_exact(&["PROJECT", "PROJECT NAME", "项目名称", "工程名称", "工程"]));
+    let designer = tb
+        .and_then(|t| t.author.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            get_field_exact(&[
+                "DRAWN BY",
+                "DRAWN",
+                "DESIGNED BY",
+                "DESIGNED",
+                "DESIGNER",
+                "AUTHOR",
+                "设计",
+                "设计人",
+                "制图",
+                "绘图",
+                "绘图人",
+            ])
+        });
+    let checker = get_field_exact(&["CHECKED BY", "CHECKED", "CHECKER", "校核", "校对"]);
+    let reviewer = get_field_exact(&[
+        "APPROVED BY",
+        "APPROVED",
+        "REVIEWED BY",
+        "REVIEWED",
+        "REVIEWER",
+        "审查",
+        "审核",
+        "核定",
+    ]);
     let date = tb
         .and_then(|t| t.date.clone())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| get_field_any(&["DATE", "日期"]));
+        .unwrap_or_else(|| get_field_exact(&["DATE", "DRAWING DATE", "日期", "出图日期", "制图日期"]));
     let scale = tb
         .and_then(|t| t.scale.clone())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| get_field_any(&["SCALE", "比例"]));
+        .unwrap_or_else(|| get_field_exact(&["SCALE", "比例"]));
     [drawing_no, drawing_title, project, designer, checker, reviewer, date, scale]
 }
 
@@ -1015,17 +1121,60 @@ fn is_non_numeric_scale_zh(compact_cjk: &str) -> bool {
 }
 
 fn is_zh_date_token(t: &str) -> bool {
-    if t.contains('年') {
-        let digits: String = t.chars().filter(|c| c.is_ascii_digit()).collect();
-        if digits.len() >= 4 {
-            if let Ok(y) = digits[..4].parse::<u32>() {
-                if (1900..=2100).contains(&y) {
-                    return true;
-                }
+    // Normalize fullwidth digits (`０`..`９`) to ASCII and strip whitespace (#4.12),
+    // then require strict `^\d{4}年(\d{1,2}月(\d{1,2}[日号]?)?)?$` syntax.
+    let norm: String = t
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '\u{3000}')
+        .map(|c| {
+            if ('\u{FF10}'..='\u{FF19}').contains(&c) {
+                char::from(b'0' + ((c as u32 - 0xFF10) as u8))
+            } else {
+                c
             }
-        }
+        })
+        .collect();
+    let Some((y_str, rest)) = norm.split_once('年') else {
+        return false;
+    };
+    if y_str.len() != 4 || !y_str.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
     }
-    false
+    let Ok(y) = y_str.parse::<u32>() else {
+        return false;
+    };
+    if !(1900..=2100).contains(&y) {
+        return false;
+    }
+    if rest.is_empty() {
+        return true;
+    }
+    let Some((m_str, day_rest)) = rest.split_once('月') else {
+        return false;
+    };
+    if !(1..=2).contains(&m_str.len()) || !m_str.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Ok(m) = m_str.parse::<u32>() else {
+        return false;
+    };
+    if !(1..=12).contains(&m) {
+        return false;
+    }
+    if day_rest.is_empty() {
+        return true;
+    }
+    let d_str = day_rest
+        .strip_suffix('日')
+        .or_else(|| day_rest.strip_suffix('号'))
+        .unwrap_or(day_rest);
+    if !(1..=2).contains(&d_str.len()) || !d_str.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Ok(d) = d_str.parse::<u32>() else {
+        return false;
+    };
+    (1..=31).contains(&d)
 }
 
 fn classify_attrib_slot_bridge(tag: &str, prompt: &str) -> crate::cad_protocol::AttribSlot {
@@ -1050,7 +1199,7 @@ pub fn titleblock_domain_hooks() -> crate::cad_protocol::TitleBlockDomainHooks {
         classify_attrib_slot: classify_attrib_slot_bridge,
         is_label: is_titleblock_label,
         is_explicit_title_label,
-        is_boilerplate: is_titleblock_boilerplate,
+        boilerplate_reason: titleblock_boilerplate_reason,
         match_canonical_label: match_canonical_tb_label,
         match_inline_prefix: match_inline_tb_prefix,
         strip_scale_prefix: strip_scale_prefix_zh,
