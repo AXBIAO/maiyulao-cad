@@ -1202,6 +1202,12 @@ pub(crate) fn dimension_bbox_points_2d(
     pts
 }
 
+// Layer zero inherits the already-visible INSERT layer inside a block definition.
+fn child_visible(doc: &CadDocument, common: &acadrust::entities::EntityCommon) -> bool {
+    !common.invisible && (common.layer.is_empty() || common.layer == "0" ||
+        doc.layers.get(&common.layer).is_none_or(|ly| ly.is_visible() && !ly.is_frozen() && !ly.is_off()))
+}
+
 pub(crate) fn transform_insert_local_box_rotated(
     doc: &CadDocument,
     ins: &acadrust::entities::Insert,
@@ -1279,6 +1285,9 @@ pub(crate) fn transform_insert_local_box_rotated(
     if !ins.attributes.is_empty() {
         let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
         for att in &ins.attributes {
+            if att.flags.invisible || !child_visible(doc, &att.common) {
+                continue;
+            }
             if let Some(pts) = attrib_visual_corners_2d(att, &decode_ctx) {
                 for (ax, ay) in pts {
                     let (rx, ry) = apply_rot(ax, ay);
@@ -1338,7 +1347,7 @@ pub(crate) fn compute_block_bbox_rec(
             let Some(e) = doc.get_entity(*h) else {
                 continue;
             };
-            if !entity_is_visible(e, layer_states) {
+            if !child_visible(doc, e.common()) {
                 continue;
             }
             let bb_opt = match e {
@@ -1494,7 +1503,7 @@ pub(crate) fn expand_insert_boxes_rec(
         let Some(be) = doc.get_entity(*h) else {
             continue;
         };
-        if !entity_is_visible(be, layer_states) {
+        if !child_visible(doc, be.common()) {
             continue;
         }
         match be {
@@ -1636,6 +1645,37 @@ pub(crate) fn entity_bbox_rotated(
     entity_bbox_rotated_indexed(doc, e, blk_bboxes, None, cos_a, sin_a, do_rot)
 }
 
+/// Apply the annotation context in world coordinates, before UCS normalization.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn annotated_entity_bbox(
+    doc: &CadDocument,
+    e: &EntityType,
+    blk_bboxes: &HashMap<String, (f64, f64, f64, f64)>,
+    xclip_index: &crate::scene_ir::XClipIndex,
+    anno: &crate::scene_ir::SceneMat2D,
+    cos_a: f64,
+    sin_a: f64,
+    do_rot: bool,
+) -> Option<(f64, f64, f64, f64)> {
+    if anno.is_identity() {
+        return entity_bbox_rotated_indexed(doc, e, blk_bboxes, Some(xclip_index), cos_a, sin_a, do_rot);
+    }
+    let ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
+    let corners = match e {
+        EntityType::Text(t) => text_visual_corners_2d(t, &ctx),
+        EntityType::MText(m) => mtext_visual_corners_2d(m, &ctx),
+        _ => {
+            let (l, b, r, t) = entity_bbox_rotated_indexed(
+                doc, e, blk_bboxes, Some(xclip_index), 1.0, 0.0, false,
+            )?;
+            Some([(l, b), (r, b), (r, t), (l, t)])
+        }
+    };
+    let mat = [anno.a, anno.b, anno.c, anno.d, anno.tx, anno.ty];
+    visual_corners_aabb_xf(corners, Some(mat), do_rot, cos_a, sin_a)
+        .map(|[l, b, r, t]| (l, b, r, t))
+}
+
 pub(crate) fn entity_bbox_rotated_indexed(
     doc: &CadDocument,
     e: &EntityType,
@@ -1706,20 +1746,18 @@ pub(crate) fn entity_bbox_rotated_indexed(
             return box_of_pts(&[(l.start.x, l.start.y), (l.end.x, l.end.y)]);
         }
         EntityType::LwPolyline(lp) if do_rot => {
-            let pts: Vec<(f64, f64)> = lp
-                .vertices
-                .iter()
-                .map(|v| ocs_to_wcs_xy(lp.normal, v.location.x, v.location.y, lp.elevation))
-                .collect();
-            return box_of_pts(&pts);
+            return bulge_poly_bounds(
+                lp.vertices.iter().map(|v| ([v.location.x, v.location.y], v.bulge)),
+                lp.is_closed, lp.normal, lp.elevation,
+                &crate::transform::Mat4::rotation_z(sin_a.atan2(cos_a)),
+            );
         }
         EntityType::Polyline2D(p) if do_rot => {
-            let pts: Vec<(f64, f64)> = p
-                .vertices
-                .iter()
-                .map(|v| ocs_to_wcs_xy(p.normal, v.location.x, v.location.y, p.elevation))
-                .collect();
-            return box_of_pts(&pts);
+            return bulge_poly_bounds(
+                p.vertices.iter().map(|v| ([v.location.x, v.location.y], v.bulge)),
+                p.flags.is_closed(), p.normal, p.elevation,
+                &crate::transform::Mat4::rotation_z(sin_a.atan2(cos_a)),
+            );
         }
         EntityType::Polyline3D(p) if do_rot => {
             let pts: Vec<(f64, f64)> = p.vertices.iter().map(|v| (v.position.x, v.position.y)).collect();
@@ -1917,7 +1955,7 @@ pub(crate) fn compute_smart_bbox_with_stats(
             count: usize,
             bb: (f64, f64, f64, f64),
         }
-        let mut comps: HashMap<usize, CompBox> = HashMap::new();
+        let mut comps = std::collections::BTreeMap::<usize, CompBox>::new();
         for (i, s) in seeds.iter().enumerate() {
             let root = labels[i];
             let ent = comps.entry(root).or_insert(CompBox {
@@ -2189,7 +2227,7 @@ pub(crate) fn exact_insert_bbox_mat4(
                 let Some(e) = doc.get_entity(*h) else {
                     continue;
                 };
-                if e.common().invisible {
+                if !child_visible(doc, e.common()) {
                     continue;
                 }
                 match e {
@@ -2330,7 +2368,7 @@ pub(crate) fn exact_insert_bbox_mat4(
     if !ins.attributes.is_empty() {
         let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
         for att in &ins.attributes {
-            if att.flags.invisible {
+            if att.flags.invisible || !child_visible(doc, &att.common) {
                 continue;
             }
             if let Some(pts) = attrib_visual_corners_2d(att, &decode_ctx) {

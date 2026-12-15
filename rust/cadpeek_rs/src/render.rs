@@ -800,6 +800,23 @@ pub(crate) struct Viewport {
     sin_a: f64,
 }
 
+pub(crate) fn overview_frame((x0,y0,x1,y1): (f64,f64,f64,f64)) -> (f64,f64,f64,f64) {
+    let w = (x1-x0).abs();
+    let h = (y1-y0).abs();
+    let min_pad = w.max(h).max(1e-9) * 0.005;
+    let px = (w * 0.025).max(min_pad);
+    let py = (h * 0.025).max(min_pad);
+    (x0-px, y0-py, x1+px, y1+py)
+}
+
+/// Invert the default overview in the already UCS-normalized drawing frame.
+pub fn overview_window(bbox: (f64,f64,f64,f64), [u0,v0,u1,v1]: [f64;4]) -> (f64,f64,f64,f64) {
+    let vp = Viewport::new(overview_frame(bbox), 1200, 0.);
+    let x = |u: f64| vp.xmin + (u * f64::from(vp.width) - vp.ox) / vp.scale;
+    let y = |v: f64| vp.ymax - (v * f64::from(vp.height) - vp.oy) / vp.scale;
+    (x(u0.min(u1)), y(v0.max(v1)), x(u0.max(u1)), y(v0.min(v1)))
+}
+
 impl Viewport {
     pub(crate) fn new(bbox: (f64, f64, f64, f64), max_px: u32, ucs_deg: f64) -> Self {
         let bw = (bbox.2 - bbox.0).max(1e-6);
@@ -831,16 +848,15 @@ impl Viewport {
         let bh = (bbox[3] - bbox[1]).abs().max(1e-6);
         let max_px = w.max(h).clamp(8, 4096);
         let margin = if max_px >= 64 {
-            // Long, narrow sheets still need at least half the short axis for ink.
-            ((max_px as f64) * 0.025).clamp(4.0, 28.0).min(f64::from(w.min(h)) / 4.0)
+            0.025
         } else {
             0.0
         };
-        let avail_w = ((w as f64) - 2.0 * margin).max(1.0);
-        let avail_h = ((h as f64) - 2.0 * margin).max(1.0);
+        let avail_w = (f64::from(w) * (1. - 2. * margin)).max(1.0);
+        let avail_h = (f64::from(h) * (1. - 2. * margin)).max(1.0);
         let scale = (avail_w / bw).min(avail_h / bh);
-        let ox = margin + 0.5 * (avail_w - bw * scale);
-        let oy = margin + 0.5 * (avail_h - bh * scale);
+        let ox = 0.5 * (f64::from(w) - bw * scale);
+        let oy = 0.5 * (f64::from(h) - bh * scale);
         let do_rot = ucs_deg.abs() > 1.0;
         let rad = -ucs_deg.to_radians();
         Self {
@@ -1836,15 +1852,16 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
         let bl_wx = spec.origin[0];
         let bl_wy = spec.origin[1];
 
-        let (tl_px, tl_py) = self.proj.to_px(tl_wx, tl_wy);
-        let (tr_px, tr_py) = self.proj.to_px(tr_wx, tr_wy);
-        let (bl_px, bl_py) = self.proj.to_px(bl_wx, bl_wy);
+        let (tl_px, tl_py) = self.proj.to_px_f64(tl_wx, tl_wy);
+        let (tr_px, tr_py) = self.proj.to_px_f64(tr_wx, tr_wy);
+        let (bl_px, bl_py) = self.proj.to_px_f64(bl_wx, bl_wy);
 
-        let a = (tr_px - tl_px) / (img_w as f32);
-        let ky = (tr_py - tl_py) / (img_w as f32);
-        let kx = (bl_px - tl_px) / (img_h as f32);
-        let d = (bl_py - tl_py) / (img_h as f32);
-        if !(a.is_finite() && ky.is_finite() && kx.is_finite() && d.is_finite()) {
+        let a = ((tr_px - tl_px) / img_w) as f32;
+        let ky = ((tr_py - tl_py) / img_w) as f32;
+        let kx = ((bl_px - tl_px) / img_h) as f32;
+        let d = ((bl_py - tl_py) / img_h) as f32;
+        let (tl_px, tl_py) = (tl_px as f32, tl_py as f32);
+        if !(tl_px.is_finite() && tl_py.is_finite() && a.is_finite() && ky.is_finite() && kx.is_finite() && d.is_finite()) {
             return;
         }
         let xform = Transform::from_row(a, ky, kx, d, tl_px, tl_py);
@@ -1858,11 +1875,16 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
             if poly.len() >= 3 {
                 let (mw, mh) = self.proj.dims();
                 let mut pb = PathBuilder::new();
-                let (x0, y0) = self.proj.to_px(poly[0][0], poly[0][1]);
-                pb.move_to(x0, y0);
-                for p in &poly[1..] {
-                    let (px, py) = self.proj.to_px(p[0], p[1]);
-                    pb.line_to(px, py);
+                let raw: Vec<_> = poly.iter().map(|p| self.proj.to_px_f64(p[0], p[1])).collect();
+                let clipped = clip_polygon_f64(&raw, self.proj.clip_rect());
+                if clipped.len() < 3 && !spec.clip_inverted {
+                    return;
+                }
+                if let Some((&(x,y), rest)) = clipped.split_first() {
+                    pb.move_to(x as f32, y as f32);
+                    for &(x,y) in rest {
+                        pb.line_to(x as f32, y as f32);
+                    }
                 }
                 pb.close();
                 if let Some(clip_path) = pb.finish() {

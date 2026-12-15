@@ -1153,7 +1153,7 @@ fn inspect_with_rows(
         *layers_counts.entry(ly.clone()).or_insert(0) += 1;
         *aci_counts.entry(aci).or_insert(0) += 1;
 
-        if let Some(eb) = entity_bbox_rotated_indexed(doc, e, &blk_bboxes, Some(&xclip_index), cos_a, sin_a, do_rot) {
+        if let Some(eb) = annotated_entity_bbox(doc, e, &blk_bboxes, &xclip_index, &anno_mat, cos_a, sin_a, do_rot) {
             boxes.push(eb);
             entity_rows_total += 1;
             if retain_rows {
@@ -1354,7 +1354,8 @@ fn inspect_with_rows(
             other if cad_kernel::is_insert(other) => {
                 let ins = cad_kernel::as_insert(other).unwrap();
                 for att in &ins.attributes {
-                    if att.flags.invisible {
+                    let att_ly = eff_entity_layer(&att.common.layer, &ins.common.layer, 1);
+                    if att.flags.invisible || att.common.invisible || !eff_entity_visible(other, att_ly, &layer_states) {
                         continue;
                     }
                     referenced_styles.insert(att.text_style.to_ascii_lowercase());
@@ -1385,7 +1386,7 @@ fn inspect_with_rows(
                             cy: ry,
                             text: txt,
                             etype: "ATTRIB".to_string(),
-                            layer: att.common.layer.clone(),
+                            layer: att_ly.to_owned(),
                             aci,
                             height: r2(att.height),
                             handle: Some(att_h),
@@ -2191,7 +2192,8 @@ fn inspect_with_rows(
                     other if cad_kernel::is_insert(other) => {
                         let ins = cad_kernel::as_insert(other).unwrap();
                         for att in &ins.attributes {
-                            if att.flags.invisible {
+                            let att_ly = eff_entity_layer(&att.common.layer, &ins.common.layer, 1);
+                            if att.flags.invisible || att.common.invisible || !eff_entity_visible(other, att_ly, &layer_states) {
                                 continue;
                             }
                             referenced_styles.insert(att.text_style.to_ascii_lowercase());
@@ -2216,7 +2218,7 @@ fn inspect_with_rows(
                                     cy: oy,
                                     text: txt,
                                     etype: "ATTRIB".to_string(),
-                                    layer: att.common.layer.clone(),
+                                    layer: att_ly.to_owned(),
                                     aci: paci,
                                     height: r2(att.height),
                                     handle: Some(ph_hex.clone()),
@@ -2533,6 +2535,9 @@ fn inspect_with_rows(
     }
 
     let mut degraded_reasons: Vec<String> = Vec::new();
+    if grid_tables_skipped_reason.as_deref() == Some("segment_budget_exhausted") {
+        degraded_reasons.push("grid_tables_segment_budget_exhausted".into());
+    }
     if solid_3d_count >= 5
         && (solid_3d_count * 2 >= denom_3d || (solid_3d_count >= 20 && dedup_texts.len() < 15))
     {

@@ -704,7 +704,12 @@ pub fn match_inline_tb_prefix(cell_txt: &str) -> Option<(&'static str, bool, Str
         ("날짜", "DATE", true),
     ];
     for &(prefix, canon, is_dt) in INLINE_ZH {
-        if let Some(rest) = ck.strip_prefix(prefix) {
+        if ck.starts_with(prefix) {
+            let (i, last) = cell_txt.char_indices()
+                .filter(|(_, c)| !c.is_whitespace() && !matches!(c, ':' | '：' | ';' | '；' | '.' | '·' | '-'))
+                .nth(prefix.chars().count() - 1)?;
+            let rest = cell_txt[i + last.len_utf8()..].trim_start_matches(|c: char|
+                c.is_whitespace() || matches!(c, ':' | '：' | ';' | '；')).trim_end();
             let starts_code = rest
                 .chars()
                 .next()
@@ -747,15 +752,14 @@ pub fn match_inline_tb_prefix(cell_txt: &str) -> Option<(&'static str, bool, Str
     for &(prefix, canon, is_dt) in INLINE_EN_DE {
         if let Some(rest) = en.strip_prefix(prefix) {
             if rest.starts_with(|ch: char| ch.is_whitespace() || matches!(ch, ':' | ';')) {
-                let rest_trim = rest.trim_start_matches(|ch: char| {
-                    ch.is_whitespace() || matches!(ch, ':' | ';' | '.')
-                });
-                if !rest_trim.is_empty() {
-                    let orig_val = cell_txt
-                        .get(cell_txt.len().saturating_sub(rest_trim.len())..)
-                        .unwrap_or(rest_trim)
-                        .trim();
-                    return Some((canon, is_dt, orig_val.to_string()));
+                // Locate the end of the normalized label on original character boundaries.
+                let end = cell_txt.char_indices().map(|(i,c)| i + c.len_utf8())
+                    .find(|&i| norm_unicode_upper(&cell_txt[..i]).replace('.', "") == prefix)?;
+                let value = cell_txt[end..].trim_start_matches('.')
+                    .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ':' | ';' | '：' | '；'))
+                    .trim_end();
+                if !value.is_empty() {
+                    return Some((canon, is_dt, value.to_string()));
                 }
             }
         }
@@ -811,7 +815,12 @@ pub fn cjk_linetype_fallback(base_lower: &str) -> Option<Option<Vec<f32>>> {
 
 /// Domain hook for Chinese border/frame block & layer naming hints (`batch_frames`).
 pub fn is_cjk_border_name_hint(name_lower: &str) -> bool {
-    let hit = name_lower.contains("图框") || name_lower.contains("标准框");
+    if lexicon_ablation_enabled() {
+        return false;
+    }
+    let hit = name_lower.contains("图框") || name_lower.contains("标准框")
+        || name_lower.split(|c: char| !c.is_alphanumeric())
+            .any(|s| matches!(s, "border" | "frame" | "sheet" | "title" | "tk"));
     if hit {
         crate::rule_telemetry::record_hit("titleblock.cjk_border_name_hint");
     }

@@ -945,6 +945,9 @@ fn conic_geometry(arc: crate::transform::ProjectedArc) -> Option<SceneEntity> {
 }
 
 pub(crate) fn length_in_rect(ent: &SceneEntity, nb: [f64; 4]) -> f64 {
+    if ent.length == 0.0 {
+        return 0.0;
+    }
     if bbox_contained_in(ent.bbox, nb, 0.0) || ent.points.len() < 2 {
         return ent.length;
     }
@@ -1922,6 +1925,8 @@ pub struct PaperSpaceMeasureBreakdown {
     pub paper_rows: Vec<ClosedLoopRow>,
     #[serde(skip_serializing)]
     pub(crate) paper_layer_lengths: HashMap<String, f64>,
+    #[serde(skip)]
+    pub(crate) paper_clip_handles: HashSet<u64>,
     #[serde(skip_serializing)]
     pub paper_loops_incomplete: bool,
     #[serde(skip_serializing)]
@@ -4121,82 +4126,13 @@ impl<'a> BuildCtx<'a> {
             }
             EntityType::Unknown(_) | EntityType::Extended(_) => {
                 if let Some(dec) = crate::protocol::decode_single_tarch_dxf_entity(e) {
-                    use crate::protocol::TarchEntityKind;
-                    let mut pts: Vec<[f64; 2]> = Vec::new();
-                    let mut closed = false;
-                    let mut len = 0.0;
-                    let mut area = 0.0;
-                    match dec.kind {
-                        TarchEntityKind::Wall => {
-                            if let (Some(a), Some(b)) = (dec.start, dec.end) {
-                                let dx = b[0] - a[0];
-                                let dy = b[1] - a[1];
-                                let dlen = dx.hypot(dy);
-                                if dlen > 1e-6 {
-                                    let half_t = dec.thickness.unwrap_or(200.0).max(1.0) * 0.5;
-                                    let nx = -dy / dlen * half_t;
-                                    let ny = dx / dlen * half_t;
-                                    for [px, py] in [
-                                        [a[0] + nx, a[1] + ny],
-                                        [b[0] + nx, b[1] + ny],
-                                        [b[0] - nx, b[1] - ny],
-                                        [a[0] - nx, a[1] - ny],
-                                    ] {
-                                        let (wx, wy) = mat.apply(px, py);
-                                        pts.push([wx, wy]);
-                                    }
-                                    closed = true;
-                                    len = polyline_perimeter(&pts, true);
-                                    area = contour_signed_area(&pts).abs();
-                                }
-                            }
-                        }
-                        TarchEntityKind::Axis => {
-                            if let (Some(a), Some(b)) = (dec.start, dec.end) {
-                                let (ax, ay) = mat.apply(a[0], a[1]);
-                                let (bx, by) = mat.apply(b[0], b[1]);
-                                pts = vec![[ax, ay], [bx, by]];
-                                len = (bx - ax).hypot(by - ay);
-                            }
-                        }
-                        TarchEntityKind::Column => {
-                            if let Some(c) = dec.center {
-                                let hw = dec.width.unwrap_or(400.0).max(1.0) * 0.5;
-                                let hh = dec.thickness.unwrap_or(hw * 2.0).max(1.0) * 0.5;
-                                let ang = dec.rotation_deg.unwrap_or(0.0).to_radians();
-                                let (cr, sr) = (ang.cos(), ang.sin());
-                                for (lx, ly) in [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)] {
-                                    let (wx, wy) = mat.apply(c[0] + lx * cr - ly * sr, c[1] + lx * sr + ly * cr);
-                                    pts.push([wx, wy]);
-                                }
-                                closed = true;
-                                len = polyline_perimeter(&pts, true);
-                                area = contour_signed_area(&pts).abs();
-                            }
-                        }
-                        TarchEntityKind::Opening => {
-                            if let Some(c) = dec.center {
-                                let hw = dec.width.unwrap_or(900.0).max(1.0) * 0.5;
-                                let hh = dec.thickness.unwrap_or(100.0).max(1.0) * 0.5;
-                                let ang = dec.rotation_deg.unwrap_or(0.0).to_radians();
-                                let (cr, sr) = (ang.cos(), ang.sin());
-                                for (lx, ly) in [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)] {
-                                    let (wx, wy) = mat.apply(c[0] + lx * cr - ly * sr, c[1] + lx * sr + ly * cr);
-                                    pts.push([wx, wy]);
-                                }
-                                closed = true;
-                                len = polyline_perimeter(&pts, true);
-                                area = contour_signed_area(&pts).abs();
-                            }
-                        }
-                        TarchEntityKind::Elevation | TarchEntityKind::Other => {
-                            if let Some(c) = dec.center {
-                                let (wx, wy) = mat.apply(c[0], c[1]);
-                                pts.push([wx, wy]);
-                            }
-                        }
-                    }
-                    if let Some(bbox) = bbox_from_points(&pts) {
+                    if let Some(shape) = dec.outline() {
+                        let pts: Vec<[f64;2]> = shape.points.into_iter()
+                            .map(|[x,y]| mat.apply(x,y).into()).collect();
+                        let closed = shape.closed;
+                        let len = polyline_perimeter(&pts, closed);
+                        let area = if closed { contour_signed_area(&pts).abs() } else { 0. };
+                        let bbox = bbox_from_points(&pts)?;
                         self.push_entity(
                             SceneEntity {
                                 representation: Representation::DecodedProxy,
@@ -11794,8 +11730,7 @@ fn compute_closed_loops_with_all_opts_budgeted(
             let mut text_hits: Vec<usize> = scene
                 .text_rtree
                 .locate_in_envelope_intersecting(env)
-                // Native paper rows have always omitted text from the viewport-expanded index.
-                .take(if native_paper { 0 } else { usize::MAX })
+                .filter(|hit| !native_paper || scene.entities[hit.data].space.eq_ignore_ascii_case(&scene.active_layout))
                 .filter_map(|cand| {
                     let p = *cand.geom();
                     if point_in_polygon(p[0], p[1], &world_pts) {
@@ -12416,6 +12351,8 @@ fn prepare_model_region_contours(
     layers_filter: &[String],
     frozen_layers: &HashSet<String>,
     include_nonplot_layers: bool,
+    gap_tol: Option<f64>,
+    include_occluded: bool,
 ) -> PreparedModelRegionContours {
     let input_degraded = collect_scene_input_degradations(model_scene);
     if !input_degraded.is_empty() {
@@ -12436,7 +12373,7 @@ fn prepare_model_region_contours(
             frozen_layers: Some(frozen_layers),
             norm_bbox: None,
             include_nonplot_layers,
-            include_occluded: false,
+            include_occluded,
         },
     );
 
@@ -12469,7 +12406,7 @@ fn prepare_model_region_contours(
                 &bucket.open_segments,
                 scale,
                 med_text_h_world,
-                None,
+                gap_tol,
                 false,
             );
             for r in stitched.reasons {
@@ -13223,7 +13160,7 @@ pub(crate) fn paperspace_measure_with_visibility(
             if !prepared_cache.contains_key(frozen_key) {
                 let guard = crate::memory_budget::reserve("viewport contours", workspace)?;
                 let region = prepare_model_region_contours(
-                    &model_scene, layers_filter, vp_frozen, include_nonplot_layers,
+                    &model_scene, layers_filter, vp_frozen, include_nonplot_layers, gap_tol, include_occluded,
                 );
                 prepared_cache.insert(frozen_key, (region, guard));
                 preparations += 1;
@@ -13439,6 +13376,7 @@ pub(crate) fn paperspace_measure_with_visibility(
             area_certainty: union_certainty,
         },
         paper_rows: std::mem::take(&mut paper_summary.rows),
+        paper_clip_handles: vp_clip_handles,
         paper_layer_lengths,
         paper_loops_incomplete: combined_loops_incomplete,
         paper_degraded: combined_degraded,
@@ -14389,7 +14327,7 @@ mod tests {
             doc.add_entity(EntityType::LwPolyline(poly)).unwrap();
             let scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
             let sum = compute_closed_loops_with_all_opts(&scene, &[], None, None, false, false);
-            let region = prepare_model_region_contours(&scene, &[], &HashSet::new(), false);
+            let region = prepare_model_region_contours(&scene, &[], &HashSet::new(), false, None, false);
             assert!(region.degraded_reasons.is_empty());
             assert_eq!(region.contours.len(), count);
             assert!(!sum.degraded && !sum.loops_incomplete);

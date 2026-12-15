@@ -136,11 +136,11 @@ impl<'a> PreparedLayout<'a> {
         let mut visible_entities = 0usize;
         let mut visible_texts = 0usize;
         let mut boxes = Vec::new();
-        let mut xref_boxes_all = Vec::new();
         let mut ps_viewports: Vec<&'a acadrust::entities::Viewport> = Vec::new();
         let mut has_image = false;
         let mut has_underlay = false;
 
+        let anno_scale = cad_enablers::document_annotation_scale(doc).name;
         for &e in &ordered_ents {
             // In AutoCAD, turning OFF a PaperSpace VIEWPORT's layer hides only the viewport border
             // frame — the ModelSpace contents projected through the viewport MUST still render!
@@ -152,6 +152,9 @@ impl<'a> PreparedLayout<'a> {
             if !entity_is_visible(e, &layer_states) {
                 continue;
             }
+            let Some(anno) = crate::scene_ir::evaluate_entity_annotative_mat2d(doc, e, &anno_scale) else {
+                continue;
+            };
             visible_entities += 1;
             match e {
                 EntityType::Text(_) | EntityType::MText(_) => visible_texts += 1,
@@ -160,14 +163,8 @@ impl<'a> PreparedLayout<'a> {
                 _ => {}
             }
             if need_bbox {
-                let eb_opt = entity_bbox_rotated_indexed(
-                    doc,
-                    e,
-                    &blk_bboxes,
-                    Some(&xclip_index),
-                    cos_a,
-                    sin_a,
-                    do_rot,
+                let eb_opt = crate::geometry_core::annotated_entity_bbox(
+                    doc, e, &blk_bboxes, &xclip_index, &anno, cos_a, sin_a, do_rot,
                 );
                 let mut pushed_xref = false;
                 if let Some(ins) = cad_kernel::as_insert(e) {
@@ -188,8 +185,7 @@ impl<'a> PreparedLayout<'a> {
                             &mut xboxes,
                         );
                         if !xboxes.is_empty() {
-                            boxes.extend(xboxes.iter().copied());
-                            xref_boxes_all.extend(xboxes);
+                            boxes.extend(xboxes);
                             pushed_xref = true;
                         }
                     }
@@ -214,7 +210,7 @@ impl<'a> PreparedLayout<'a> {
                     cos_a,
                     sin_a,
                     do_rot,
-                    &xref_boxes_all,
+                    &blk_bboxes,
                     &mut boxes,
                 );
             }
@@ -260,13 +256,8 @@ impl<'a> PreparedLayout<'a> {
     pub fn framed_bbox(&self, bbox_override: Option<(f64, f64, f64, f64)>) -> (f64, f64, f64, f64) {
         if let Some(b) = bbox_override {
             (b.0.min(b.2), b.1.min(b.3), b.0.max(b.2), b.1.max(b.3))
-        } else if let Some((xmin, ymin, xmax, ymax)) = self.smart_bbox {
-            let bw = (xmax - xmin).abs();
-            let bh = (ymax - ymin).abs();
-            let max_dim = bw.max(bh).max(1e-9);
-            let px = (bw * 0.025).max(max_dim * 0.005);
-            let py = (bh * 0.025).max(max_dim * 0.005);
-            (xmin - px, ymin - py, xmax + px, ymax + py)
+        } else if let Some(bbox) = self.smart_bbox {
+            crate::render::overview_frame(bbox)
         } else {
             (0.0, 0.0, 100.0, 100.0)
         }
@@ -317,16 +308,23 @@ fn expand_sparse_inserts_into_boxes(
     cos_a: f64,
     sin_a: f64,
     do_rot: bool,
-    xref_boxes_all: &[(f64, f64, f64, f64)],
+    blk_bboxes: &HashMap<String, (f64, f64, f64, f64)>,
     boxes: &mut Vec<(f64, f64, f64, f64)>,
 ) {
     let mut expanded = Vec::new();
+    let mut replaced = Vec::new();
+    let scale = cad_enablers::document_annotation_scale(doc).name;
     for &e in ents {
         if !entity_is_visible(e, layer_states) {
             continue;
         }
         if let Some(ins) = cad_kernel::as_insert(e) {
+            if !crate::scene_ir::evaluate_entity_annotative_mat2d(doc, e, &scale)
+                .is_some_and(|mat| mat.is_identity()) {
+                continue;
+            }
             if insert_xclip_box_wcs(doc, Some(xclip_index), ins).is_none() {
+                let before = expanded.len();
                 expand_insert_boxes_for_smart_bbox(
                     doc,
                     ins,
@@ -337,12 +335,22 @@ fn expand_sparse_inserts_into_boxes(
                     0,
                     &mut expanded,
                 );
+                if expanded.len() > before {
+                    replaced.extend(entity_bbox_rotated_indexed(
+                        doc, e, blk_bboxes, Some(xclip_index), cos_a, sin_a, do_rot,
+                    ));
+                }
             }
         }
     }
     if expanded.len() >= 12 {
-        *boxes = expanded;
-        boxes.extend_from_slice(xref_boxes_all);
+        // Replace only expanded inserts. Keep native entities and clipped/xref boxes.
+        for bound in replaced {
+            if let Some(pos) = boxes.iter().position(|b| *b == bound) {
+                boxes.remove(pos);
+            }
+        }
+        boxes.extend(expanded);
     }
 }
 
@@ -391,7 +399,6 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
         .collect();
     let is_ps = !raw_layout.eq_ignore_ascii_case("Model");
     let mut ps_viewports: Vec<&'a acadrust::entities::Viewport> = Vec::new();
-    let mut xref_boxes_all: Vec<(f64, f64, f64, f64)> = Vec::new();
 
     if !xref_map.is_empty() || is_ps {
         for &e in ents {
@@ -443,8 +450,7 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
                                     boxes.swap_remove(pos);
                                 }
                             }
-                            boxes.extend(xboxes.iter().copied());
-                            xref_boxes_all.extend(xboxes);
+                            boxes.extend(xboxes);
                         }
                     }
                 }
@@ -461,7 +467,7 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
             cos_a,
             sin_a,
             do_rot,
-            &xref_boxes_all,
+            blk_bboxes,
             boxes,
         );
     }
@@ -1405,105 +1411,20 @@ impl<'a> RichBuildCtx<'a> {
         style_id: StyleId,
         clip_id: Option<u32>,
     ) -> bool {
-        use crate::protocol::{decode_single_tarch_dxf_entity, TarchEntityKind};
+        use crate::protocol::decode_single_tarch_dxf_entity;
         let Some(dec) = decode_single_tarch_dxf_entity(e) else {
             return false;
         };
-        let mut emitted = false;
-        let mut push_poly = |pts: Vec<[f64; 2]>, closed: bool, width_mul: f32| {
-            let wpts: Vec<[f64; 2]> = pts
-                .into_iter()
-                .map(|p| {
-                    let (wx, wy) = mat.apply(p[0], p[1]);
-                    [wx, wy]
-                })
-                .collect();
-            self.primitives.push(RichPrimitive::StrokePolyline {
-                pts: wpts,
-                closed,
-                style: style_id,
-                width_mul,
-                constant_width_world: 0.0,
-                force_solid: false,
-                explicit_dash_px: None,
-                clip_id,
-            });
-            emitted = true;
+        let Some(shape) = dec.outline() else {
+            self.skip_entity(e, "missing_custom_geometry");
+            return false;
         };
-
-        match dec.kind {
-            TarchEntityKind::Wall => {
-                if let (Some(a), Some(b)) = (dec.start, dec.end) {
-                    let dx = b[0] - a[0];
-                    let dy = b[1] - a[1];
-                    let len = dx.hypot(dy);
-                    if len > 1e-6 {
-                        let half_t = dec.thickness.unwrap_or(200.0).max(1.0) * 0.5;
-                        let nx = -dy / len * half_t;
-                        let ny = dx / len * half_t;
-                        push_poly(
-                            vec![
-                                [a[0] + nx, a[1] + ny],
-                                [b[0] + nx, b[1] + ny],
-                                [b[0] - nx, b[1] - ny],
-                                [a[0] - nx, a[1] - ny],
-                            ],
-                            true,
-                            1.0,
-                        );
-                    }
-                }
-            }
-            TarchEntityKind::Axis => {
-                if let (Some(a), Some(b)) = (dec.start, dec.end) {
-                    push_poly(vec![a, b], false, 0.75);
-                }
-            }
-            TarchEntityKind::Column => {
-                if let Some(c) = dec.center {
-                    let hw = dec.width.unwrap_or(400.0).max(1.0) * 0.5;
-                    let hh = dec.height.unwrap_or(hw * 2.0).max(1.0) * 0.5;
-                    let rad = dec.rotation_deg.unwrap_or(0.0).to_radians();
-                    let (cr, sr) = (rad.cos(), rad.sin());
-                    let corners = [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)]
-                        .into_iter()
-                        .map(|(lx, ly)| [c[0] + lx * cr - ly * sr, c[1] + lx * sr + ly * cr])
-                        .collect();
-                    push_poly(corners, true, 1.0);
-                }
-            }
-            TarchEntityKind::Opening => {
-                if let Some(c) = dec.center {
-                    let hw = dec.width.unwrap_or(900.0).max(1.0) * 0.5;
-                    let rad = dec.rotation_deg.unwrap_or(0.0).to_radians();
-                    let (cr, sr) = (rad.cos(), rad.sin());
-                    push_poly(
-                        vec![
-                            [c[0] - hw * cr, c[1] - hw * sr],
-                            [c[0] + hw * cr, c[1] + hw * sr],
-                        ],
-                        false,
-                        1.0,
-                    );
-                }
-            }
-            TarchEntityKind::Elevation => {
-                if let Some(c) = dec.center {
-                    let sz = dec.height.unwrap_or(300.0).max(1.0);
-                    push_poly(
-                        vec![
-                            c,
-                            [c[0] - sz * 0.6, c[1] + sz],
-                            [c[0] + sz * 0.6, c[1] + sz],
-                        ],
-                        true,
-                        0.9,
-                    );
-                }
-            }
-            TarchEntityKind::Other => {}
-        }
-        emitted
+        self.primitives.push(RichPrimitive::StrokePolyline {
+            pts: shape.points.into_iter().map(|[x,y]| mat.apply(x,y).into()).collect(),
+            closed: shape.closed, style: style_id, width_mul: shape.width_mul,
+            constant_width_world: 0., force_solid: false, explicit_dash_px: None, clip_id,
+        });
+        true
     }
 
     fn emit_proxy_fallback(
@@ -1688,6 +1609,20 @@ impl<'a> RichBuildCtx<'a> {
                 let child_sort = SortOrderIndex::build(&xref.doc);
 
                 let old_doc = self.doc;
+                let old_path = std::mem::replace(&mut self.parent_path, &xref.resolved_path);
+                let prefix = format!("{}|", xref.block_name.to_ascii_lowercase());
+                let old_frozen = std::mem::take(&mut self.vp_frozen_layers);
+                self.vp_frozen_layers = old_frozen.iter().filter_map(|s|
+                    s.strip_prefix(&prefix).map(str::to_owned)).collect();
+                let old_overrides = std::mem::take(&mut self.vp_layer_overrides);
+                if !old_overrides.is_empty() {
+                    self.vp_layer_overrides = xref.layer_states.clone();
+                    for (key, value) in &old_overrides {
+                        if let Some(child) = key.strip_prefix(&prefix) {
+                            self.vp_layer_overrides.insert(child.to_owned(), value.clone());
+                        }
+                    }
+                }
                 let old_decode_ctx =
                     std::mem::replace(&mut self.decode_ctx, Arc::clone(&xref.decode_ctx));
                 let old_ls = self.layer_states;
@@ -1739,6 +1674,9 @@ impl<'a> RichBuildCtx<'a> {
                 }
 
                 self.doc = old_doc;
+                self.parent_path = old_path;
+                self.vp_frozen_layers = old_frozen;
+                self.vp_layer_overrides = old_overrides;
                 self.decode_ctx = old_decode_ctx;
                 self.layer_states = old_ls;
                 self.sort_index = old_sort;

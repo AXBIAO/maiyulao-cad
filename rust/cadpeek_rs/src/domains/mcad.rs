@@ -162,16 +162,16 @@ fn shaft_fundamental_dev_um(letter_lower: &str, nominal_mm: f64, grade: u8) -> O
     if nominal_mm <= 0.0 || nominal_mm > 500.0 {
         return None;
     }
-    // 13-step main index for a,b,c,d,e,f,g,h,k,m,n,p
+    // 13-step main index for d,e,f,g,h,k,m,n,p
     let m_idx = MAIN_UPPER_MM
         .iter()
         .position(|&hi| nominal_mm <= hi)
         .unwrap_or(12);
 
-    // 23-step sub-range upper bounds for r, s, t, u, v, x, z
-    const SUB_UPPER: [f64; 23] = [
+    // 25-step sub-range upper bounds for a, b, c, r, s, t, u, v, x, z
+    const SUB_UPPER: [f64; 25] = [
         3.0, 6.0, 10.0, 14.0, 18.0, 24.0, 30.0, 40.0, 50.0, 65.0, 80.0, 100.0, 120.0, 140.0,
-        160.0, 180.0, 200.0, 225.0, 250.0, 280.0, 315.0, 355.0, 400.0,
+        160.0, 180.0, 200.0, 225.0, 250.0, 280.0, 315.0, 355.0, 400.0, 450.0, 500.0,
     ];
     let s_idx = SUB_UPPER.iter().position(|&hi| nominal_mm <= hi);
 
@@ -181,16 +181,15 @@ fn shaft_fundamental_dev_um(letter_lower: &str, nominal_mm: f64, grade: u8) -> O
         "f" => Some([-6.0, -10.0, -13.0, -16.0, -20.0, -25.0, -30.0, -36.0, -43.0, -50.0, -56.0, -62.0, -68.0][m_idx]),
         "e" => Some([-14.0, -20.0, -25.0, -32.0, -40.0, -50.0, -60.0, -72.0, -85.0, -100.0, -110.0, -125.0, -135.0][m_idx]),
         "d" => Some([-20.0, -30.0, -40.0, -50.0, -65.0, -80.0, -100.0, -120.0, -145.0, -170.0, -190.0, -210.0, -230.0][m_idx]),
-        "c" => {
-            if nominal_mm <= 40.0 {
-                let c_sub = [-60.0, -70.0, -80.0, -95.0, -95.0, -110.0, -110.0, -120.0];
-                Some(c_sub[s_idx.unwrap_or(7).min(7)])
-            } else {
-                Some([-60.0, -70.0, -80.0, -95.0, -110.0, -130.0, -140.0, -170.0, -200.0, -240.0, -300.0, -360.0, -440.0][m_idx])
-            }
+        // ISO 286-2:2010, Table 2. A/B/C lower deviations mirror shaft upper deviations.
+        "a" | "b" | "c" => {
+            let deviations: [i16; 25] = match letter_lower {
+                "a" => [270,270,280,290,290,300,300,310,320,340,360,380,410,460,520,580,660,740,820,920,1050,1200,1350,1500,1650],
+                "b" => [140,140,150,150,150,160,160,170,180,190,200,220,240,260,280,310,340,380,420,480,540,600,680,760,840],
+                _ => [60,70,80,95,95,110,110,120,130,140,150,170,180,200,210,230,240,260,280,300,330,360,400,440,480],
+            };
+            Some(-f64::from(deviations[s_idx?]))
         }
-        "b" => Some([-140.0, -140.0, -150.0, -150.0, -160.0, -170.0, -190.0, -220.0, -260.0, -340.0, -480.0, -600.0, -760.0][m_idx]),
-        "a" => Some([-270.0, -270.0, -280.0, -290.0, -300.0, -310.0, -340.0, -380.0, -460.0, -660.0, -920.0, -1200.0, -1500.0][m_idx]),
         "j" => match grade {
             5 | 6 => Some([-2.0, -2.0, -2.0, -3.0, -4.0, -5.0, -7.0, -9.0, -11.0, -13.0, -16.0, -18.0, -20.0][m_idx]),
             7 => Some([-4.0, -4.0, -5.0, -6.0, -8.0, -10.0, -12.0, -15.0, -18.0, -22.0, -25.0, -29.0, -32.0][m_idx]),
@@ -371,7 +370,7 @@ pub fn parse_all_iso286_fits(text: &str) -> Vec<Iso286FitResult> {
             Regex::new(
                 r"(?x)
                 (?:[ØΦøφ∅⌀\u{FF26}]|%%[cC])?\s*
-                (\d+(?:\.\d+)?)
+                ((?:\d+(?:[.,]\d+)?|[.,]\d+))
                 \s*
                 (JS|js|[A-HJ-NP-U]|[a-hj-np-u])(\d{1,2})
                 (?:\s*/\s*(JS|js|[A-HJ-NP-U]|[a-hj-np-u])(\d{1,2}))?
@@ -406,7 +405,7 @@ pub fn parse_all_iso286_fits(text: &str) -> Vec<Iso286FitResult> {
         if e_idx < bytes.len() && (bytes[e_idx].is_ascii_alphanumeric() || bytes[e_idx] == b'_') {
             continue;
         }
-        let Ok(nominal) = caps.get(1).unwrap().as_str().parse::<f64>() else {
+        let Ok(nominal) = caps.get(1).unwrap().as_str().replace(',', ".").parse::<f64>() else {
             continue;
         };
         let z1_str = format!("{}{}", caps.get(2).unwrap().as_str(), caps.get(3).unwrap().as_str());
@@ -826,11 +825,11 @@ fn parse_stroked_roughness_label(txt: &str) -> Option<(String, f64, bool)> {
     }
     static LAB_RE: OnceLock<Option<Regex>> = OnceLock::new();
     let re = LAB_RE
-        .get_or_init(|| Regex::new(r"(?i)^\s*(Ra|Rz|Ry)?\s*[=:]?\s*(\d+(?:\.\d+)?)\s*$").ok())
+        .get_or_init(|| Regex::new(r"(?i)^\s*(Ra|Rz|Ry)?\s*[=:]?\s*((?:\d+(?:[.,]\d+)?|[.,]\d+))\s*$").ok())
         .as_ref()?;
     let caps = re.captures(trimmed)?;
     let num_str = caps.get(2)?.as_str();
-    let val: f64 = num_str.parse().ok()?;
+    let val: f64 = num_str.replace(',', ".").parse().ok()?;
     let explicit_param = caps.get(1).map(|m| match m.as_str().to_ascii_lowercase().as_str() {
         "ra" => "Ra".to_string(),
         "rz" => "Rz".to_string(),
@@ -862,10 +861,12 @@ fn parse_stroked_roughness_label(txt: &str) -> Option<(String, f64, bool)> {
 /// Parse explicit bilateral/symmetric tolerances from a dimension text, e.g. `"50±0.05"`,
 /// `"50 +-0.1"`, `"20 +0.02/-0.01"`, `"20 +0.02 -0.01"`.
 fn parse_explicit_dim_tolerance(txt: &str) -> Option<(f64, f64)> {
+    let normalized = txt.replace(',', ".");
+    let txt = normalized.as_str();
     static SYM_RE: OnceLock<Option<Regex>> = OnceLock::new();
     static ASYM_RE: OnceLock<Option<Regex>> = OnceLock::new();
     let sym_re = SYM_RE.get_or_init(|| {
-        Regex::new(r"(?:±|\+-|%%p|%%P)\s*(\d+(?:\.\d+)?)").ok()
+        Regex::new(r"(?:±|\+-|%%p|%%P)\s*((?:\d+(?:\.\d+)?|\.\d+))").ok()
     });
     if let Some(re) = sym_re {
         if let Some(caps) = re.captures(txt) {
@@ -877,7 +878,7 @@ fn parse_explicit_dim_tolerance(txt: &str) -> Option<(f64, f64)> {
         }
     }
     let asym_re = ASYM_RE.get_or_init(|| {
-        Regex::new(r"([+-]\s*\d+(?:\.\d+)?|0)\s*[/\^]\s*([+-]\s*\d+(?:\.\d+)?|0)|([+-]\s*\d+(?:\.\d+)?)\s+([+-]\s*\d+(?:\.\d+)?)").ok()
+        Regex::new(r"([+-]\s*(?:\d+(?:\.\d+)?|\.\d+)|0)\s*[/\^]\s*([+-]\s*(?:\d+(?:\.\d+)?|\.\d+)|0)|([+-]\s*(?:\d+(?:\.\d+)?|\.\d+))\s+([+-]\s*(?:\d+(?:\.\d+)?|\.\d+))").ok()
     });
     if let Some(re) = asym_re {
         if let Some(caps) = re.captures(txt) {
@@ -925,8 +926,8 @@ fn detect_stroked_roughness(
     if strokes.len() < 2 || text_items.is_empty() {
         return Vec::new();
     }
-    let max_arm_len = (median_text_h * 25.0).max(40.0);
-    let min_arm_len = (median_text_h * 0.45).max(0.5);
+    let max_arm_len = median_text_h * 25.0;
+    let min_arm_len = median_text_h * 0.45;
 
     // Filter candidate short/medium strokes (excluding wall/grid/border layers) to keep RTree tight
     let cands: Vec<&McadStrokeSeg> = strokes
@@ -965,7 +966,7 @@ fn detect_stroked_roughness(
         .iter()
         .map(|s| {
             let l = (s.b[0] - s.a[0]).hypot(s.b[1] - s.a[1]);
-            let tol = (l * 0.15).clamp(0.15, 2.5);
+            let tol = (l * 0.15).clamp(median_text_h * 0.05, median_text_h);
             let env = AABB::from_corners(
                 [s.a[0].min(s.b[0]) - tol, s.a[1].min(s.b[1]) - tol],
                 [s.a[0].max(s.b[0]) + tol, s.a[1].max(s.b[1]) + tol],
@@ -1014,7 +1015,7 @@ fn detect_stroked_roughness(
     for i in 0..cands.len() {
         let sa = cands[i];
         let la = (sa.b[0] - sa.a[0]).hypot(sa.b[1] - sa.a[1]);
-        let snap = (la * 0.12).clamp(0.15, 2.5);
+        let snap = (la * 0.12).clamp(median_text_h * 0.05, median_text_h);
         let env = AABB::from_corners(
             [sa.a[0].min(sa.b[0]) - snap, sa.a[1].min(sa.b[1]) - snap],
             [sa.a[0].max(sa.b[0]) + snap, sa.a[1].max(sa.b[1]) + snap],
@@ -1309,7 +1310,7 @@ pub fn extract_pmi_from_doc(
         };
         let xform = |x: f64, y: f64| -> [f64; 2] {
             let [rx, ry] = xform_raw(x, y);
-            [r2(rx), r2(ry)]
+            [rx, ry]
         };
         let scale_mag = 0.5 * (mat[0].hypot(mat[2]) + mat[1].hypot(mat[3])).max(1e-9);
 
@@ -1845,7 +1846,7 @@ pub fn extract_pmi_from_doc(
         Regex::new(r"^\s*(?:\d+\s*[x×]\s*)?C\d+(?:\.\d+)?(?:\s*[x×]\s*45\s*[°度]?)?(?:\s*[/,]\s*(?:\d+\s*[x×]\s*)?C\d+(?:\.\d+)?(?:\s*[x×]\s*45\s*[°度]?)?)*\s*$").ok()
     });
     let rough_re = ROUGH_RE.get_or_init(|| {
-        Regex::new(r"(?i)(Ra|Rz|Ry)\s*[=:]?\s*(\d+(?:\.\d+)?)").ok()
+        Regex::new(r"(?i)(Ra|Rz|Ry)\s*[=:]?\s*((?:\d+(?:[.,]\d+)?|[.,]\d+))").ok()
     });
 
     let ascii_ident_bounds = |s: &str, start: usize, end: usize| -> bool {
@@ -1963,7 +1964,7 @@ pub fn extract_pmi_from_doc(
                     continue;
                 }
                 if let (Some(p), Some(v)) = (caps.get(1), caps.get(2)) {
-                    if let Ok(val) = v.as_str().parse::<f64>() {
+                    if let Ok(val) = v.as_str().replace(',', ".").parse::<f64>() {
                         if val > 0.0 && val <= 1000.0 {
                             let param = match p.as_str().to_ascii_lowercase().as_str() {
                                 "ra" => "Ra",
@@ -2021,7 +2022,7 @@ pub fn extract_pmi_from_doc(
                     if dot < 0.998 {
                         continue;
                     }
-                    let tol = (0.02 * sl).clamp(0.01, 0.25);
+                    let tol = (0.02 * sl).clamp(scale_ctx.median_text_h * 0.004, scale_ctx.median_text_h * 0.1);
                     if crate::dist_pt_seg(pa, s.a, s.b) <= tol
                         && crate::dist_pt_seg(pb, s.a, s.b) <= tol
                     {
@@ -2034,8 +2035,8 @@ pub fn extract_pmi_from_doc(
                 let mut best_seg_len = 0.0_f64;
                 for s in &stroke_segs {
                     let sl = (s.b[0] - s.a[0]).hypot(s.b[1] - s.a[1]);
-                    if (s.a[0] - pa[0]).hypot(s.a[1] - pa[1]) <= 0.05
-                        || (s.b[0] - pa[0]).hypot(s.b[1] - pa[1]) <= 0.05
+                    if (s.a[0] - pa[0]).hypot(s.a[1] - pa[1]) <= scale_ctx.median_text_h * 0.02
+                        || (s.b[0] - pa[0]).hypot(s.b[1] - pa[1]) <= scale_ctx.median_text_h * 0.02
                     {
                         if best_seg_len <= 0.0 || sl < best_seg_len {
                             best_seg_len = sl;
@@ -2102,7 +2103,7 @@ pub fn extract_pmi_from_doc(
     }
 
     // Build deterministic AS9102 / PPAP inspection balloons
-    let pad = (scale_ctx.median_text_h * 2.5).max(3.0);
+    let pad = scale_ctx.median_text_h * 2.5;
     let make_bbox = |xy: [f64; 2]| [r2(xy[0] - pad), r2(xy[1] - pad), r2(xy[0] + pad), r2(xy[1] + pad)];
     let mut balloons: Vec<InspectionBalloon> = Vec::new();
 
@@ -2271,7 +2272,7 @@ pub fn extract_pmi_from_doc(
     }
 
     // Deterministic reading-order sorting (top-to-bottom bands, left-to-right, category, raw_callout)
-    let row_band = (scale_ctx.median_text_h * 3.0).max(5.0);
+    let row_band = scale_ctx.median_text_h * 3.0;
     balloons.sort_by(|a, b| {
         let ba = (a.xy[1] / row_band).round() as i64;
         let bb = (b.xy[1] / row_band).round() as i64;
@@ -2384,6 +2385,19 @@ mod tests {
     use super::*;
     use acadrust::entities::{Circle, Leader, Text, Tolerance};
     use acadrust::{CadDocument, EntityType, Vector3};
+
+    #[test]
+    fn review_iso_subranges_and_decimal_comma() {
+        for (d, zone, expected) in [(40., "a", -310.), (45., "a", -320.), (45., "b", -180.),
+            (70., "c", -150.), (110., "c", -180.), (500., "b", -840.)] {
+            assert_eq!(shaft_fundamental_dev_um(zone, d, 11), Some(expected));
+            let hole = solve_iso286_zone(d, &format!("{}11", zone.to_uppercase())).unwrap();
+            assert!((hole.lower_dev_mm + expected / 1000.).abs() < 1e-10);
+        }
+        assert_eq!(parse_iso286_fit("Ø25,5H7").unwrap().nominal_mm, 25.5);
+        assert_eq!(parse_stroked_roughness_label("Ra 1,6").unwrap().1, 1.6);
+        assert_eq!(parse_explicit_dim_tolerance("50±0,05"), Some((0.05,-0.05)));
+    }
 
     #[test]
     fn test_iso286_handbook_exact_values() {

@@ -294,8 +294,12 @@ pub fn detect_declared_unit_vote_from_texts<'a>(
     if global_votes.iter().any(|(u, _)| u.0 != first.0) {
         return DeclaredUnitVote::Conflicting("conflicting_unit_notes");
     }
-    if !has_bbox_filter && local_votes.iter().any(|u| u.0 != first.0) {
-        return DeclaredUnitVote::Conflicting("mixed_local_and_global_units");
+    if local_votes.iter().any(|u| u.0 != first.0) {
+        return DeclaredUnitVote::Conflicting(if has_bbox_filter {
+            "mixed_local_and_global_units_in_bbox"
+        } else {
+            "mixed_local_and_global_units"
+        });
     }
     DeclaredUnitVote::Verified {
         code: first.0,

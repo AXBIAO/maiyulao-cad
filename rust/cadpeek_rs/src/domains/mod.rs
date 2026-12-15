@@ -270,21 +270,22 @@ pub fn enrich_audit_json_with_domain_filtered(
                     tr.decoded_count = tr.entities.len();
                 }
             }
-            let mut vrooms_rep =
-                aec_rooms::extract_virtual_rooms_rs(file, layout, auto_rotate, Some(&grid)).ok();
+            let mut vrooms_rep = load_cached_doc(Path::new(file)).ok().and_then(|(doc, _, _)| {
+                aec_rooms::extract_rooms_on_layers(
+                    &doc, file, layout, auto_rotate, Some(&grid), &layer_set,
+                ).ok()
+            });
             if let Some(ref mut vr) = vrooms_rep {
                 if !layer_set.is_empty() || norm_bbox.is_some() {
                     vr.virtual_rooms.retain(|r| {
                         if let Some(nb) = norm_bbox {
-                            r.centroid[0] >= nb[0]
-                                && r.centroid[0] <= nb[2]
-                                && r.centroid[1] >= nb[1]
-                                && r.centroid[1] <= nb[3]
+                            r.bbox[0] >= nb[0] && r.bbox[2] <= nb[2]
+                                && r.bbox[1] >= nb[1] && r.bbox[3] <= nb[3]
                         } else {
                             true
                         }
                     });
-                    vr.virtual_rooms_total_area_m2 = if vr.virtual_rooms.is_empty() {
+                    vr.virtual_rooms_total_area_m2 = if vr.unit_inferred || vr.virtual_rooms.is_empty() {
                         None
                     } else {
                         Some(
@@ -330,6 +331,7 @@ pub fn enrich_audit_json_with_domain_filtered(
                     "virtual_rooms_meta": vrooms_rep.as_ref().map(|r| json!({
                         "unit_to_mm": r.unit_to_mm,
                         "unit_inferred": r.unit_inferred,
+                        "area_m2_unavailable_reason": r.area_m2_unavailable_reason,
                         "wall_pairs_detected": r.wall_pairs_detected,
                         "virtual_bridges_inserted": r.virtual_bridges_inserted,
                     })),

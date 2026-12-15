@@ -636,6 +636,7 @@ fn resolve_xrefs_inner(
     }
 
     let mut resolved_list = Vec::new();
+    let host_layers = std::cell::LazyCell::new(|| build_layer_states(doc));
     for br in doc.block_records.iter() {
         if crate::mcp_stdio::request_cancelled() {
             break;
@@ -728,6 +729,14 @@ fn resolve_xrefs_inner(
             }
         }
 
+        // Apply host overrides per attachment, leaving the cached source reusable.
+        let mut layer_states = cached.layer_states;
+        let prefix = format!("{}|", br.name.to_ascii_lowercase());
+        for (name, state) in host_layers.iter() {
+            if let Some(child) = name.strip_prefix(&prefix) {
+                layer_states.insert(child.to_string(), state.clone());
+            }
+        }
         resolved_list.push(ResolvedXref {
             block_name: br.name.clone(),
             raw_xref_path: br.xref_path.clone(),
@@ -735,7 +744,7 @@ fn resolve_xrefs_inner(
             is_overlay: br.flags.is_xref_overlay,
             doc: cached.doc,
             decode_ctx: cached.decode_ctx,
-            layer_states: cached.layer_states,
+            layer_states,
             text_styles: cached.text_styles,
             children,
         });

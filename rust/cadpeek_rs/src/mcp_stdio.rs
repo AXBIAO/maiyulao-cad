@@ -789,20 +789,7 @@ fn resolve_bbox_or_norm_cached_opts(
         let cached = load_cad_doc_cached(file)?;
         let (xmin, ymin, xmax, ymax) =
             compute_robust_bbox_for_doc(&cached.doc, Path::new(file), layout, auto_rotate)?;
-        let w = (xmax - xmin).abs();
-        let h = (ymax - ymin).abs();
-        const OVERVIEW_PAD_RATIO: f64 = 0.025 / 0.95;
-        let px = w * OVERVIEW_PAD_RATIO;
-        let py = h * OVERVIEW_PAD_RATIO;
-        let (cxmin, cymin, cxmax, cymax) = (xmin - px, ymin - py, xmax + px, ymax + py);
-        let cw = cxmax - cxmin;
-        let ch = cymax - cymin;
-        return Ok(Some((
-            cxmin + cw * u0.min(u1),
-            cymax - ch * v0.max(v1),
-            cxmin + cw * u0.max(u1),
-            cymax - ch * v0.min(v1),
-        )));
+        return Ok(Some(crate::render::overview_window((xmin,ymin,xmax,ymax), [u0,v0,u1,v1])));
     }
     Ok(None)
 }

@@ -60,6 +60,7 @@ pub struct DoorOpeningItem {
 pub struct VirtualRoomsReport {
     pub unit_to_mm: f64,
     pub unit_inferred: bool,
+    pub area_m2_unavailable_reason: Option<&'static str>,
     pub wall_pairs_detected: usize,
     pub virtual_bridges_inserted: usize,
     pub virtual_rooms: Vec<VirtualRoom>,
@@ -84,6 +85,8 @@ struct RawSeg {
     layer: String,
     is_wall_layer: bool,
     from_line: bool,
+    // Short tessellation chords cannot individually meet straight-wall overlap thresholds.
+    curved_wall: bool,
 }
 
 #[derive(Clone)]
@@ -361,8 +364,22 @@ fn point_in_poly(pt: [f64; 2], poly: &[[f64; 2]]) -> bool {
 // Use the centroid when it belongs to the net room. A shaft or a concave
 // wall can exclude it, even when it lies inside the exterior ring.
 fn room_sample(poly: &geo::Polygon<f64>) -> Option<geo::Point<f64>> {
-    use geo::{Centroid, Contains, InteriorPoint};
+    use geo::{BoundingRect, Centroid, Contains, InteriorPoint, MapCoords};
     poly.centroid().filter(|p| poly.contains(p))
+        .or_else(|| {
+            // Equal scanline spans can swap order after a UCS round trip.
+            // Stabilize only the fallback probe, then check the original net polygon.
+            let bb = poly.bounding_rect()?;
+            let step = bb.width().max(bb.height()) * 1e-10;
+            if !(step > 0.0) { return None; }
+            let snapped = poly.map_coords(|c| geo::Coord {
+                x: ((c.x - bb.min().x) / step).round(),
+                y: ((c.y - bb.min().y) / step).round(),
+            });
+            let p = snapped.interior_point()?;
+            let probe = geo::Point::new(p.x() * step + bb.min().x, p.y() * step + bb.min().y);
+            poly.contains(&probe).then_some(probe)
+        })
         .or_else(|| poly.interior_point().filter(|p| poly.contains(p)))
 }
 
@@ -520,6 +537,17 @@ pub fn extract_virtual_rooms_from_doc(
     auto_rotate: bool,
     axis_grid: Option<&AxisGrid>,
 ) -> Result<VirtualRoomsReport, String> {
+    extract_rooms_on_layers(doc, file_str, layout_arg, auto_rotate, axis_grid, &std::collections::HashSet::new())
+}
+
+pub(super) fn extract_rooms_on_layers(
+    doc: &CadDocument,
+    file_str: &str,
+    layout_arg: &str,
+    auto_rotate: bool,
+    axis_grid: Option<&AxisGrid>,
+    selected: &std::collections::HashSet<String>,
+) -> Result<VirtualRoomsReport, String> {
     let layer_states = build_layer_states(doc);
     let (raw_layout, _br_h, ents, _) = resolve_active_layout(doc, layout_arg, &layer_states)?;
     let ucs_deg = if auto_rotate {
@@ -595,6 +623,7 @@ pub fn extract_virtual_rooms_from_doc(
         decode_ctx: &crate::decode_ctx::DocDecodeCtx,
         e: &EntityType,
         layer_states: &HashMap<String, crate::LayerState>,
+        selected: &std::collections::HashSet<String>,
         parent_layer: &str,
         mat: [f64; 6],
         do_rot: bool,
@@ -623,6 +652,10 @@ pub fn extract_virtual_rooms_from_doc(
         } else {
             raw_ly.to_string()
         };
+        let on_layer = selected.is_empty() || selected.contains(&layer.to_ascii_lowercase());
+        if !on_layer && !cad_kernel::is_insert(e) {
+            return;
+        }
         let xform = |x: f64, y: f64| -> [f64; 2] {
             let wx = mat[0] * x + mat[1] * y + mat[4];
             let wy = mat[2] * x + mat[3] * y + mat[5];
@@ -656,6 +689,12 @@ pub fn extract_virtual_rooms_from_doc(
         let is_wall_ly = is_explicit_wall_layer(&layer) || sem_is_wall;
         let non_wall_ly = !sem_is_wall && is_non_wall_layer(&layer);
 
+        // Keep angular sampling finer than display tessellation. Bound segment count
+        // by wall scale so short chords survive topology snapping.
+        let steps = |angle: f64, radius: f64| {
+            let max_steps = (radius * angle * scale_mag / w_min).floor().max(1.) as usize;
+            ((angle / 0.02).ceil() as usize).clamp(1, 320).min(max_steps)
+        };
         match e {
             EntityType::Line(ln) => {
                 let is_col = is_column_or_shaft_layer(&layer);
@@ -673,25 +712,22 @@ pub fn extract_virtual_rooms_from_doc(
                             layer,
                             is_wall_layer: is_wall_ly,
                             from_line: true,
+                            curved_wall: false,
                         });
                     }
                 }
             }
             EntityType::LwPolyline(lp) => {
-                let pts: Vec<[f64; 2]> = lp
-                    .vertices
-                    .iter()
-                    .map(|v| {
-                        let (wx, wy) =
-                            ocs_to_wcs_xy(lp.normal, v.location.x, v.location.y, lp.elevation);
-                        xform(wx, wy)
-                    })
-                    .collect();
+                let curved_wall = is_wall_ly && lp.vertices.iter().any(|v| v.bulge.abs() >= 1e-6);
+                let pts = crate::curves::project_bulge_poly(
+                    lp.vertices.iter().map(|v| ([v.location.x, v.location.y], v.bulge)),
+                    lp.is_closed, lp.elevation, lp.normal, steps, |p| Some(xform(p.x, p.y)),
+                );
                 if pts.len() >= 2 {
                     let is_col = is_column_or_shaft_layer(&layer);
                     if lp.is_closed && pts.len() >= 3 {
                         let area = poly_signed_area(&pts).abs();
-                        if area >= min_island_area && area <= max_island_area && (!non_wall_ly || is_col) {
+                        if area >= min_island_area && area <= max_island_area && (is_wall_ly || is_col) {
                             island_polys.push((pts.clone(), is_col));
                         }
                     } else if is_col {
@@ -714,6 +750,7 @@ pub fn extract_virtual_rooms_from_doc(
                                     layer: layer.clone(),
                                     is_wall_layer: is_wall_ly,
                                     from_line: false,
+                                    curved_wall,
                                 });
                             }
                         }
@@ -721,21 +758,17 @@ pub fn extract_virtual_rooms_from_doc(
                 }
             }
             EntityType::Polyline2D(p2) => {
-                let pts: Vec<[f64; 2]> = p2
-                    .vertices
-                    .iter()
-                    .map(|v| {
-                        let (wx, wy) =
-                            ocs_to_wcs_xy(p2.normal, v.location.x, v.location.y, p2.elevation);
-                        xform(wx, wy)
-                    })
-                    .collect();
+                let curved_wall = is_wall_ly && p2.vertices.iter().any(|v| v.bulge.abs() >= 1e-6);
                 let closed = p2.flags.is_closed();
+                let pts = crate::curves::project_bulge_poly(
+                    p2.vertices.iter().map(|v| ([v.location.x, v.location.y], v.bulge)),
+                    closed, p2.elevation, p2.normal, steps, |p| Some(xform(p.x, p.y)),
+                );
                 if pts.len() >= 2 {
                     let is_col = is_column_or_shaft_layer(&layer);
                     if closed && pts.len() >= 3 {
                         let area = poly_signed_area(&pts).abs();
-                        if area >= min_island_area && area <= max_island_area && (!non_wall_ly || is_col) {
+                        if area >= min_island_area && area <= max_island_area && (is_wall_ly || is_col) {
                             island_polys.push((pts.clone(), is_col));
                         }
                     } else if is_col {
@@ -758,6 +791,7 @@ pub fn extract_virtual_rooms_from_doc(
                                     layer: layer.clone(),
                                     is_wall_layer: is_wall_ly,
                                     from_line: false,
+                                    curved_wall,
                                 });
                             }
                         }
@@ -768,6 +802,19 @@ pub fn extract_virtual_rooms_from_doc(
                 let r = arc.radius.abs() * scale_mag;
                 let sweep = (arc.end_angle - arc.start_angle).rem_euclid(TAU);
                 let sweep_deg = sweep.to_degrees();
+                if is_wall_ly && sweep > 0. {
+                    let end = |angle: f64| [arc.center.x + arc.radius * angle.cos(),
+                                             arc.center.y + arc.radius * angle.sin()];
+                    let vertices = [(end(arc.start_angle), (sweep * 0.25).tan()), (end(arc.end_angle), 0.)];
+                    let points = crate::curves::project_bulge_poly(
+                        vertices.into_iter(), false, arc.center.z, arc.normal, steps, |p| Some([p.x,p.y]));
+                    all_segs.extend(points.windows(2).map(|pair| RawSeg {
+                        a: xform(pair[0][0], pair[0][1]),
+                        b: xform(pair[1][0], pair[1][1]),
+                        layer: layer.clone(), is_wall_layer: true, from_line: false, curved_wall: true,
+                    }));
+                    return;
+                }
                 if r >= g_min * 0.4 && r <= g_max * 1.25 && (25.0..=190.0).contains(&sweep_deg) {
                     let (cx, cy) =
                         ocs_to_wcs_xy(arc.normal, arc.center.x, arc.center.y, arc.center.z);
@@ -805,7 +852,12 @@ pub fn extract_virtual_rooms_from_doc(
             other if cad_kernel::is_insert(other) => {
                 let ins = cad_kernel::as_insert(other).unwrap();
                 for att in &ins.attributes {
-                    if !att.flags.invisible {
+                    let att_layer = match att.common.layer.as_str() {
+                        "" | "0" => layer.as_str(),
+                        other => other,
+                    };
+                    if !att.flags.invisible && !att.common.invisible
+                        && (selected.is_empty() || selected.contains(&att_layer.to_ascii_lowercase())) {
                         let txt = decode_ctx.extract_attrib_text(doc, att, "").trim().to_string();
                         if !txt.is_empty() {
                             let use_ap = (att.horizontal_alignment
@@ -827,7 +879,7 @@ pub fn extract_virtual_rooms_from_doc(
                     }
                 }
                 let is_open_blk = is_opening_name(&ins.block_name) || is_opening_name(&layer);
-                if is_open_blk {
+                if is_open_blk && on_layer {
                     let p = xform(ins.insert_point.x, ins.insert_point.y);
                     let pad = g_min * 0.5;
                     opening_hints.push(OpeningHint {
@@ -857,6 +909,7 @@ pub fn extract_virtual_rooms_from_doc(
                                     decode_ctx,
                                     be,
                                     layer_states,
+                                    selected,
                                     child_parent_layer,
                                     cur,
                                     do_rot,
@@ -894,6 +947,7 @@ pub fn extract_virtual_rooms_from_doc(
             &decode_ctx,
             e,
             &layer_states,
+            selected,
             "",
             id_mat,
             do_rot,
@@ -926,12 +980,15 @@ pub fn extract_virtual_rooms_from_doc(
         }
     };
     for te in &tarch.entities {
+        if !selected.is_empty() && !selected.contains(&te.layer.to_ascii_lowercase()) {
+            continue;
+        }
         match te.kind {
             TarchEntityKind::Wall => {
                 if let (Some(st), Some(en)) = (te.start, te.end) {
                     let a = xf_pt(st);
                     let b = xf_pt(en);
-                    let thick = te.thickness.unwrap_or(200.0 * mm_to_unit).clamp(w_min, w_max);
+                    let Some(thick) = te.thickness.filter(|v| v.is_finite() && *v > 0.) else { continue };
                     if let Some((_, n, _)) = canonical_dir(a, b) {
                         let hw = 0.5 * thick;
                         all_segs.push(RawSeg {
@@ -940,6 +997,7 @@ pub fn extract_virtual_rooms_from_doc(
                             layer: te.layer.clone(),
                             is_wall_layer: true,
                             from_line: false,
+                            curved_wall: false,
                         });
                         all_segs.push(RawSeg {
                             a: [a[0] - n[0] * hw, a[1] - n[1] * hw],
@@ -947,6 +1005,7 @@ pub fn extract_virtual_rooms_from_doc(
                             layer: te.layer.clone(),
                             is_wall_layer: true,
                             from_line: false,
+                            curved_wall: false,
                         });
                     }
                 }
@@ -954,7 +1013,8 @@ pub fn extract_virtual_rooms_from_doc(
             TarchEntityKind::Opening => {
                 if let Some(c) = te.center {
                     let p = xf_pt(c);
-                    let hw = 0.5 * te.width.unwrap_or(900.0 * mm_to_unit);
+                    let Some(width) = te.width.filter(|v| v.is_finite() && *v > 0.) else { continue };
+                    let hw = 0.5 * width;
                     opening_hints.push(OpeningHint {
                         bbox: [p[0] - hw, p[1] - hw, p[0] + hw, p[1] + hw],
                     });
@@ -984,6 +1044,7 @@ pub fn extract_virtual_rooms_from_doc(
         return Ok(VirtualRoomsReport {
             unit_to_mm,
             unit_inferred,
+            area_m2_unavailable_reason: unit_inferred.then_some("unit_inferred"),
             wall_pairs_detected: 0,
             virtual_bridges_inserted: 0,
             virtual_rooms: Vec::new(),
@@ -1162,6 +1223,7 @@ pub fn extract_virtual_rooms_from_doc(
         return Ok(VirtualRoomsReport {
             unit_to_mm,
             unit_inferred,
+            area_m2_unavailable_reason: unit_inferred.then_some("unit_inferred"),
             wall_pairs_detected: 0,
             virtual_bridges_inserted: 0,
             virtual_rooms: Vec::new(),
@@ -1599,7 +1661,7 @@ pub fn extract_virtual_rooms_from_doc(
     let unconf_line_graph: Vec<([f64; 2], [f64; 2], bool)> = cand_segs
         .iter()
         .enumerate()
-        .filter(|&(i, s)| s.from_line && !confirmed_wall[i] && !is_jamb_cap[i])
+        .filter(|&(i, s)| s.from_line && s.is_wall_layer && !confirmed_wall[i] && !is_jamb_cap[i])
         .map(|(_, s)| (s.a, s.b, false))
         .collect();
     if unconf_line_graph.len() >= 3 {
@@ -1632,7 +1694,7 @@ pub fn extract_virtual_rooms_from_doc(
     // ========================================================================
     let mut graph_segs: Vec<([f64; 2], [f64; 2], bool)> = Vec::new();
     for (i, s) in cand_segs.iter().enumerate() {
-        if confirmed_wall[i] || is_jamb_cap[i] {
+        if confirmed_wall[i] || is_jamb_cap[i] || s.curved_wall {
             graph_segs.push((s.a, s.b, false));
         }
     }
@@ -1986,7 +2048,7 @@ pub fn extract_virtual_rooms_from_doc(
 
         let axis_location =
             axis_grid.and_then(|g| format_room_axis_location(g, centroid, bb, mm_to_unit));
-        let area_m2 = Some(r3(kr.net_area * area_to_m2));
+        let area_m2 = (!unit_inferred).then(|| r3(kr.net_area * area_to_m2));
 
         virtual_rooms.push(VirtualRoom {
             id: virtual_rooms.len() + 1,
@@ -2004,7 +2066,7 @@ pub fn extract_virtual_rooms_from_doc(
         });
     }
 
-    let total_m2 = if virtual_rooms.is_empty() {
+    let total_m2 = if unit_inferred || virtual_rooms.is_empty() {
         None
     } else {
         Some(r3(virtual_rooms
@@ -2047,6 +2109,7 @@ pub fn extract_virtual_rooms_from_doc(
     Ok(VirtualRoomsReport {
         unit_to_mm,
         unit_inferred,
+        area_m2_unavailable_reason: unit_inferred.then_some("unit_inferred"),
         wall_pairs_detected,
         virtual_bridges_inserted: virtual_bridges.len(),
         virtual_rooms,

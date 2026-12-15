@@ -189,16 +189,18 @@ jobs:
           path: maiyulao-cad-*.tar.gz
 
   build-macos-wheels:
-    name: Build Python Wheels (macos-15 / ${{ matrix.maturin_target }}, macOS 11+)
+    name: Build Python Wheels (${{ matrix.os }} / ${{ matrix.maturin_target }}, macOS 11+)
     strategy:
       fail-fast: false
       matrix:
         include:
           - rust_target: aarch64-apple-darwin
             maturin_target: aarch64
+            os: macos-15
           - rust_target: x86_64-apple-darwin
             maturin_target: x86_64
-    runs-on: macos-15
+            os: macos-15-intel
+    runs-on: ${{ matrix.os }}
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:

@@ -248,6 +248,8 @@ pub struct AuditOutcome {
     pub top_loops: Vec<TopologyLoop>,
     pub area_checks: Vec<AreaCheckItem>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub area_m2_unavailable_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub area_checks_unavailable_reason: Option<&'static str>,
     #[serde(default)]
     pub leaders_total: usize,
@@ -1093,7 +1095,7 @@ pub(crate) fn audit_doc_filtered_with_source(
     );
     let header_to_m = unit_to_m2.map(|u| u.sqrt());
     let local_dim_samples = scene.dim_samples_view(bbox_filter);
-    let (resolved_to_m, _cal_scale, _scale_source, _m2_reason, emit_unit_warn) =
+    let (resolved_to_m, _cal_scale, _scale_source, m2_reason, emit_unit_warn) =
         crate::resolve_m_per_cad_with_vote(
             None,
             None,
@@ -1105,10 +1107,11 @@ pub(crate) fn audit_doc_filtered_with_source(
             None,
         );
     let effective_unit_to_m2 = resolved_to_m.map(|m| m * m);
+    // A single explicit global declaration can check an annotation without
+    // certifying the model scale. Never fall back on a conflicted vote.
     let check_unit_to_m2 = effective_unit_to_m2.or_else(|| {
-        raw_unit_mismatch
-            .as_ref()
-            .map(|w| w.declared_scale_to_m * w.declared_scale_to_m)
+        (m2_reason.as_deref() == Some("no_calibrating_dimensions"))
+            .then(|| declared_unit_vote.verified_len_to_m().map(|m| m * m)).flatten()
     });
     let unit_mismatch_warning = if emit_unit_warn {
         raw_unit_mismatch
@@ -1138,7 +1141,7 @@ pub(crate) fn audit_doc_filtered_with_source(
         let area_m2 = if is_paper_layout {
             None
         } else {
-            effective_unit_to_m2.map(|f| r3(row.area * f)).or_else(|| row.area_m2.map(r3))
+            effective_unit_to_m2.map(|f| r3(row.area * f))
         };
         let src: &'static str = match row.source.as_str() {
             "lwpolyline" => "lwpolyline",
@@ -1233,29 +1236,13 @@ pub(crate) fn audit_doc_filtered_with_source(
                     .collect()
             };
 
-            let best = candidate_faces
-                .into_iter()
-                .flat_map(|f| {
-                    let mut opts = Vec::with_capacity(2);
-                    if let Some(factor) = check_unit_to_m2 {
-                        let m2 = f.area * factor;
-                        if m2 > 1e-4 {
-                            opts.push(m2);
-                        }
-                    } else {
-                        let mm_m2 = f.area * 1e-6;
-                        if mm_m2 > 1e-4 {
-                            opts.push(mm_m2);
-                        }
-                        if f.area > 1e-4 {
-                            opts.push(f.area);
-                        }
-                    }
-                    opts
-                })
-                .min_by(|a, b| (a - claimed).abs().total_cmp(&(b - claimed).abs()));
+            let best = candidate_faces.into_iter()
+                .min_by(|a,b| a.area.total_cmp(&b.area))
+                .and_then(|f| check_unit_to_m2.map(|factor| f.area * factor));
 
-            let (matched, diff_pct, status) = if let Some(m) = best {
+            let (matched, diff_pct, status) = if check_unit_to_m2.is_none() {
+                (None, None, "unit_unknown")
+            } else if let Some(m) = best {
                 let pct = ((m - claimed).abs() / claimed) * 100.0;
                 let st = if pct <= 5.0 {
                     "match"
@@ -1316,6 +1303,9 @@ pub(crate) fn audit_doc_filtered_with_source(
         excluded_nonplot_layers,
         top_loops,
         area_checks,
+        area_m2_unavailable_reason: if is_paper_layout {
+            Some("paperspace_sheet_units_not_building_m2".into())
+        } else { m2_reason },
         area_checks_unavailable_reason: is_paper_layout
             .then_some("paperspace_sheet_units_not_building_m2"),
         leaders_total,

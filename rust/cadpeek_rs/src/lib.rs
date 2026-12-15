@@ -57,6 +57,7 @@ pub(crate) fn ensure_domain_hooks_registered() {
         crate::protocol::register_custom_class_classifier(
             crate::domains::tarch::classify_tarch_class,
         );
+        crate::protocol::register_custom_outline(crate::domains::tarch::outline);
         crate::render::register_linetype_name_fallback(
             crate::domains::titleblock::cjk_linetype_fallback,
         );

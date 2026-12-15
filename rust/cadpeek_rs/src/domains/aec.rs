@@ -1042,8 +1042,12 @@ impl AxisGrid {
         let grid_span = self
             .span_bbox
             .map(|b| (b[2] - b[0]).abs().max((b[3] - b[1]).abs()))
-            .unwrap_or(1000.0);
-        let snap_tol = (grid_span * 0.002).clamp(0.05, 50.0);
+            .unwrap_or_else(|| {
+                let span = |axes: &[AxisLine]| axes.first().zip(axes.last())
+                    .map_or(0., |(a,b)| (b.coord - a.coord).abs());
+                span(&self.x_axes).max(span(&self.y_axes))
+            });
+        let snap_tol = grid_span * 0.002;
 
         let x_loc = Self::locate_1d(&self.x_axes, x, snap_tol);
         let y_loc = Self::locate_1d(&self.y_axes, y, snap_tol);
@@ -1434,7 +1438,7 @@ pub fn cross_check_schedule_rs(
 
     let in_any_table = |x: f64, y: f64| -> bool {
         schedule_bboxes.iter().any(|b| {
-            let pad = ((b[2] - b[0]).abs().max((b[3] - b[1]).abs()) * 0.02).max(2.0);
+            let pad = (b[2] - b[0]).abs().max((b[3] - b[1]).abs()) * 0.02;
             x >= b[0] - pad && x <= b[2] + pad && y >= b[1] - pad && y <= b[3] + pad
         })
     };
@@ -1442,8 +1446,8 @@ pub fn cross_check_schedule_rs(
     let dedup_tol = inspect
         .bbox
         .as_ref()
-        .map(|b| (b.width.max(b.height) * 0.004).clamp(1.0, 250.0))
-        .unwrap_or(10.0);
+        .map(|b| b.width.max(b.height) * 0.004)
+        .unwrap_or(0.);
 
     let mut items = Vec::with_capacity(code_order.len());
     let (mut matched, mut plan_missing, mut plan_extra) = (0usize, 0usize, 0usize);
@@ -1868,7 +1872,8 @@ impl cad_plugin_api::DomainAnalyzer for AecDomainAnalyzer {
         if scene
             .gap_histogram
             .iter()
-            .any(|b| b.gap_min >= 600.0 && b.count >= 2)
+            .any(|b| b.count >= 2 && scene.median_text_height
+                .is_some_and(|h| h > 0. && b.gap_min >= 3. * h))
         {
             score += 0.15;
         }

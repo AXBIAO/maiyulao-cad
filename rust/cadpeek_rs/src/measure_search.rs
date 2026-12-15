@@ -241,6 +241,20 @@ pub fn stats_impl_with_all_opts(
             continue;
         }
         let elen = if is_paperspace {
+            if let Some(ps) = &ps_breakdown {
+                if ent.etype == "VIEWPORT" || ps.paper_clip_handles.contains(&ent.handle) {
+                    continue;
+                }
+                if !ent.space.eq_ignore_ascii_case(&effective_layout) {
+                    // Keep a zero-valued row for viewport-only layouts for API compatibility.
+                    if ps.paper_layer_lengths.is_empty() && ps.paper_rows.is_empty() {
+                        ly_map.entry(ent.layer.clone()).or_insert_with(|| LyAcc {
+                            entity_count: 0, total_length: 0., closed_area: 0., types: BTreeMap::new(),
+                        });
+                    }
+                    continue;
+                }
+            }
             // Only native paper lengths from the breakdown may enter the layer totals.
             if !include_occluded && ent.occluded_by_wipeout {
                 continue;
@@ -281,6 +295,9 @@ pub fn stats_impl_with_all_opts(
     }
 
     for bi in &scene.block_instances {
+        if is_paperspace && !bi.space.eq_ignore_ascii_case(&effective_layout) {
+            continue;
+        }
         if !layer_set.is_empty() && !layer_set.contains(&bi.layer.to_ascii_lowercase()) {
             continue;
         }

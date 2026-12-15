@@ -3181,7 +3181,11 @@ mod tests {
     fn test_fix_mojibake_cjk_latin1_decodes_gb18030_only_when_valid() {
         let (encoded, _, _) = encoding_rs::GB18030.encode("\u{8bbe}\u{8ba1}\u{53c2}\u{6570}\u{8868}");
         let latin1_mojibake: String = encoded.iter().map(|&b| b as char).collect();
-        assert_eq!(fix_mojibake_cjk_latin1(&latin1_mojibake), "\u{8bbe}\u{8ba1}\u{53c2}\u{6570}\u{8868}");
+        assert_eq!(fix_mojibake_cjk_latin1(&latin1_mojibake), latin1_mojibake);
+        assert_eq!(fix_mojibake_cjk_latin1("café©"), "café©");
+        let mut ctx = crate::decode_ctx::DocDecodeCtx::default_western();
+        std::sync::Arc::get_mut(&mut ctx).unwrap().code_page_name = "ANSI_936".to_owned();
+        assert_eq!(ctx.decode_latin1_mojibake(&latin1_mojibake), "\u{8bbe}\u{8ba1}\u{53c2}\u{6570}\u{8868}");
         assert_eq!(fix_mojibake_cjk_latin1("Plain ASCII 123"), "Plain ASCII 123");
     }
 

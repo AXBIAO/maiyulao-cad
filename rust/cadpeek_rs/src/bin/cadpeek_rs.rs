@@ -1435,22 +1435,7 @@ fn resolve_bbox_or_norm_opts(
         let cached = load_cad_doc_cached(file)?;
         let (xmin, ymin, xmax, ymax) =
             compute_robust_bbox_for_doc(&cached.doc, Path::new(file), layout, auto_rotate)?;
-        let w = (xmax - xmin).abs();
-        let h = (ymax - ymin).abs();
-        // Match `render::Viewport`'s 2.5% overview canvas margin (`margin / (1 - 2*margin) = 0.025/0.95`)
-        // so `--norm` coordinates read off a rendered overview image align pixel-exact with world space
-        // and `--norm 0,0,0.99,0.99` never clips border geometry touching `xmax`/`ymin` (`V6-07`).
-        const OVERVIEW_PAD_RATIO: f64 = 0.025 / 0.95;
-        let px = w * OVERVIEW_PAD_RATIO;
-        let py = h * OVERVIEW_PAD_RATIO;
-        let (cxmin, cymin, cxmax, cymax) = (xmin - px, ymin - py, xmax + px, ymax + py);
-        let cw = cxmax - cxmin;
-        let ch = cymax - cymin;
-        let x0 = cxmin + cw * u0.min(u1);
-        let y0 = cymax - ch * v0.max(v1);
-        let x1 = cxmin + cw * u0.max(u1);
-        let y1 = cymax - ch * v0.min(v1);
-        Ok(Some((x0, y0, x1, y1)))
+        Ok(Some(_rust_core::render::overview_window((xmin,ymin,xmax,ymax), [u0,v0,u1,v1])))
     } else {
         Ok(None)
     }

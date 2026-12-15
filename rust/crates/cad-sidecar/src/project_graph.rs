@@ -241,9 +241,11 @@ impl ProjectGraph {
             message: e.to_string(),
         })?;
 
-        let dst_root = dst_path
-            .parent()
-            .and_then(|p| p.canonicalize().ok());
+        let parent = dst_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let dst_root = Some(parent.canonicalize().map_err(|e| ProjectGraphError::DstParse {
+            path: dst_path.to_path_buf(),
+            message: e.to_string(),
+        })?);
         let mut dst_meta = BTreeMap::new();
         let mut dst_sheets = Vec::new();
         let mut cad_files = Vec::new();
@@ -506,7 +508,7 @@ fn extract_sheet(
                             texts.push(TextItem {
                                 text: trimmed.to_string(),
                                 x: mt.insertion_point.x,
-                                y: mt.insertion_point.y - (idx as f64) * mt.height.max(1.0) * 1.4,
+                                y: mt.insertion_point.y - (idx as f64) * mt.height.abs() * 1.4,
                                 height: mt.height.abs(),
                                 layer: mt.common.layer.clone(),
                             });
@@ -1050,6 +1052,22 @@ fn extract_global_params(sh: &ExtractedSheet, out: &mut Vec<GlobalDesignParam>) 
     }
 }
 
+#[test]
+fn schedule_rows_follow_text_height() {
+    for scale in [1.0, 0.001, 1.0 / 25.4] {
+        let cells = [(0., 8.), (20., 8.), (0., 7.), (20., 7.)].map(|(x, y)| TextItem {
+            text: String::new(),
+            x: x * scale,
+            y: y * scale,
+            height: scale,
+            layer: String::new(),
+        });
+        let rows = group_texts_into_rows(&cells);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.len() == 2));
+    }
+}
+
 fn group_texts_into_rows(texts: &[TextItem]) -> Vec<Vec<&TextItem>> {
     let mut heights: Vec<f64> = texts
         .iter()
@@ -1060,13 +1078,13 @@ fn group_texts_into_rows(texts: &[TextItem]) -> Vec<Vec<&TextItem>> {
     let median_height = if heights.is_empty() {
         2.0
     } else {
-        heights[heights.len() / 2].max(1e-3)
+        heights[heights.len() / 2]
     };
     let max_x_gap = 25.0 * median_height;
 
     let mut rows: Vec<Vec<&TextItem>> = Vec::new();
     for item in texts {
-        let tol = item.height.max(2.0) * 0.75;
+        let tol = item.height.abs().max(median_height * 0.5) * 0.75;
         if let Some(row) = rows
             .iter_mut()
             .find(|r| (r[0].y - item.y).abs() <= tol)

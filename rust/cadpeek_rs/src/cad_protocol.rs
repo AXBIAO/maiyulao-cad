@@ -951,7 +951,9 @@ pub fn extract_protocol_title_block(
 
         // 1. Relational join: INSERT.attributes JOIN BlockRecord.ATTDEF
         for att in &ins.attributes {
-            if att.flags.invisible {
+            let layer = cad_kernel::effective_child_layer(&att.common.layer, &ins.common.layer, 1);
+            if att.flags.invisible || att.common.invisible
+                || layer_states.get(&layer.to_ascii_lowercase()).is_some_and(|s| !s.visible) {
                 continue;
             }
             let font = text_style_fonts
@@ -1055,6 +1057,15 @@ pub fn extract_protocol_title_block(
             }
         }
 
+        // Attribute positions already include OCS and the layout's UCS rotation.
+        if let Some(sheet) = sheet_bbox {
+            let n = joined.len() as f64;
+            let x = joined.iter().map(|a| a.xy.0).sum::<f64>() / n;
+            let y = joined.iter().map(|a| a.xy.1).sum::<f64>() / n;
+            if !(sheet.xmin <= x && x <= sheet.xmax && sheet.ymin <= y && y <= sheet.ymax) {
+                continue;
+            }
+        }
         // Count distinct canonical title-block slots populated in this INSERT
         let ablated = tb_ablated();
         let mut distinct_slots: HashSet<u8> = HashSet::new();
@@ -1649,7 +1660,6 @@ pub fn extract_pslg_title_block(
     };
     let text_tree = RTree::bulk_load(perim_text_pts);
     let sheet_max = bb.width.max(bb.height);
-    let text_pad = (med_th * 12.0).max(sheet_max * 0.06);
     let border_eps = (sheet_max * 0.015).max(med_th * 0.5);
 
     let mut grid_segs: Vec<((f64, f64), (f64, f64))> = Vec::new();
@@ -1694,15 +1704,9 @@ pub fn extract_pslg_title_block(
             }
             return;
         }
-        // Keep only orthogonal segments near at least one perimeter text.
+        // Filter by text after clustering so wide cells keep their outer edges.
         if grid_segs.len() < 12_000 {
-            let env = AABB::from_corners(
-                [s_x0 - text_pad, s_y0 - text_pad],
-                [s_x1 + text_pad, s_y1 + text_pad],
-            );
-            if text_tree.locate_in_envelope_intersecting(env).next().is_some() {
-                grid_segs.push((p0, p1));
-            }
+            grid_segs.push((p0, p1));
         }
     };
 
@@ -1765,7 +1769,7 @@ pub fn extract_pslg_title_block(
         return None;
     }
 
-    let snap_tol = (sheet_max * 5e-4).clamp(1e-4, 1.0);
+    let snap_tol = (sheet_max * 5e-4).min(med_th * 0.4).max(sheet_max * 1e-10);
     let join_tol = (snap_tol * 4.0).max(med_th * 0.4);
 
     // Partition `grid_segs` into spatial connected components via R*-tree + Union-Find so dense
@@ -1817,7 +1821,7 @@ pub fn extract_pslg_title_block(
             }
         }
     }
-    let mut comp_map: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut comp_map = BTreeMap::<usize, Vec<usize>>::new();
     for i in 0..ng {
         let r = sets.find_mut(i);
         if comp_size[r] > MAX_CLUSTER_SEGS {
@@ -2380,17 +2384,14 @@ pub fn extract_pslg_title_block(
             let line = f.lines[0].trim();
             if let Some((kl, is_dt)) = exact_tb_label(line) {
                 used_as_kv_face.insert(fi);
-                let mut paired = false;
                 if let Some(rj) = find_right_neighbor(fi) {
                     let v = faces[rj].lines.join(" ").trim().to_string();
                     if !v.is_empty() && !is_label_or_kv(&v) && (!is_dt || is_valid_date_bnf(&v)) {
                         fields.entry(kl.to_string()).or_insert_with(|| v.clone());
                         raw_cells.push((kl.to_string(), v));
                         used_as_kv_face.insert(rj);
-                        paired = true;
                     }
-                }
-                if !paired {
+                } else {
                     if let Some(bj) = find_bottom_neighbor(fi) {
                         let v = faces[bj].lines.join(" ").trim().to_string();
                         if !v.is_empty()
@@ -2458,17 +2459,14 @@ pub fn extract_pslg_title_block(
                 };
             if let Some((kl, is_dt)) = vert_joined.as_deref().and_then(exact_tb_label) {
                 used_as_kv_face.insert(fi);
-                let mut paired = false;
                 if let Some(rj) = find_right_neighbor(fi) {
                     let v = faces[rj].lines.join(" ").trim().to_string();
                     if !v.is_empty() && !is_label_or_kv(&v) && (!is_dt || is_valid_date_bnf(&v)) {
                         fields.entry(kl.to_string()).or_insert_with(|| v.clone());
                         raw_cells.push((kl.to_string(), v));
                         used_as_kv_face.insert(rj);
-                        paired = true;
                     }
-                }
-                if !paired {
+                } else {
                     if let Some(bj) = find_bottom_neighbor(fi) {
                         let v = faces[bj].lines.join(" ").trim().to_string();
                         if !v.is_empty()

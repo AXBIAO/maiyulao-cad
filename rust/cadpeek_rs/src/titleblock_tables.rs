@@ -98,7 +98,7 @@ pub(crate) fn extract_grid_tables_rs(
         out: &mut Vec<((f64, f64), (f64, f64), bool)>,
         out_oblique: &mut Vec<((f64, f64), (f64, f64))>,
     ) {
-        if depth > MAX_BLOCK_DEPTH || out.len() >= 120_000 {
+        if depth > MAX_BLOCK_DEPTH || out.len() > SEGMENT_LIMIT || out_oblique.len() > SEGMENT_LIMIT {
             return;
         }
         let raw_ly = &e.common().layer;
@@ -126,6 +126,7 @@ pub(crate) fn extract_grid_tables_rs(
             }
         };
         let mut push_seg = |p0: (f64, f64), p1: (f64, f64)| {
+            if out.len() > SEGMENT_LIMIT || out_oblique.len() > SEGMENT_LIMIT { return; }
             let dx = (p1.0 - p0.0).abs();
             let dy = (p1.1 - p0.1).abs();
             let len = dx.hypot(dy);
@@ -144,9 +145,7 @@ pub(crate) fn extract_grid_tables_rs(
                 }
             }
             if !is_h && !is_v {
-                if out_oblique.len() < 120_000 {
-                    out_oblique.push((p0, p1));
-                }
+                out_oblique.push((p0, p1));
                 return;
             }
             if is_h {
@@ -235,6 +234,8 @@ pub(crate) fn extract_grid_tables_rs(
         }
     }
 
+    // One extra qualifying segment distinguishes overflow from a full, complete table.
+    const SEGMENT_LIMIT: usize = 120_000;
     let tf_ref = text_tree_opt.as_ref().map(|(t, p, ml)| (t, *p, *ml));
     let mut ortho_stack: Vec<String> = Vec::new();
     for &e in ents {
@@ -254,6 +255,9 @@ pub(crate) fn extract_grid_tables_rs(
             &mut ortho_segs,
             &mut oblique_segs,
         );
+        if ortho_segs.len() > SEGMENT_LIMIT || oblique_segs.len() > SEGMENT_LIMIT {
+            return (Vec::new(), 0, true, Some("segment_budget_exhausted".into()));
+        }
     }
     if ortho_segs.len() < 3 && oblique_segs.len() < 6 {
         return (Vec::new(), 0, false, None);
@@ -396,6 +400,8 @@ pub(crate) fn extract_grid_tables_rs(
             raw_cells.push((cx0, cy0, cx1, cy1, area));
         }
     }
+    raw_cells.sort_by(|a, b| b.3.total_cmp(&a.3).then_with(|| a.0.total_cmp(&b.0))
+        .then_with(|| a.4.total_cmp(&b.4)).then_with(|| a.2.total_cmp(&b.2)));
     if raw_cells.len() < 4 {
         return Vec::new();
     }
@@ -728,7 +734,11 @@ pub(crate) fn extract_grid_tables_rs(
             let pt_env = AABB::from_corners([t.cx, t.cy], [t.cx, t.cy]);
             for nb in comp_cell_tree.locate_in_envelope_intersecting(pt_env) {
                 let li = nb.data;
-                if chosen.is_none_or(|prev| li < prev) {
+                let area = |i: usize| {
+                    let (x0, y0, x1, y1) = cell_boxes[comp[i]];
+                    (x1 - x0) * (y1 - y0)
+                };
+                if chosen.is_none_or(|prev| area(li).total_cmp(&area(prev)).then(li.cmp(&prev)).is_lt()) {
                     chosen = Some(li);
                 }
             }
@@ -1903,10 +1913,10 @@ pub(crate) fn extract_title_block_rs(
                 }
                 if let Some(kl) = matched_key {
                     let mut filled_left = false;
-                    for nc in (c + 1)..row.len() {
+                    for nc in (c + 1)..row.len().min(c + 2) {
                         let v = row[nc].trim();
                         if v.is_empty() {
-                            continue;
+                            break;
                         }
                         if is_any_key_label(v) {
                             break;
@@ -1920,7 +1930,8 @@ pub(crate) fn extract_title_block_rs(
                         break;
                     }
                     // Also check vertical top-label neighbor (r_idx, c) -> (r_idx + 1, c)
-                    if !filled_left && r_idx + 1 < gt.grid.len() && c < gt.grid[r_idx + 1].len() {
+                    if !filled_left && row.iter().all(|v| v.trim().is_empty() || is_any_key_label(v.trim()))
+                        && r_idx + 1 < gt.grid.len() && c < gt.grid[r_idx + 1].len() {
                         let below = gt.grid[r_idx + 1][c].trim();
                         if !below.is_empty()
                             && !is_any_key_label(below)
@@ -2019,47 +2030,7 @@ pub(crate) fn extract_title_block_rs(
                 }
             }
         }
-        // Vertical top-down label->value pairing for ungridded North-American/ISO title blocks
-        // (e.g., small "drawing no." label positioned directly above larger "A-05" value in same column).
-        let cluster_w = (bx1 - bx0).abs().max(1e-4);
-        let cluster_h = (by1 - by0).abs().max(1e-4);
-        for (li, lbl) in br_owned.iter().enumerate() {
-            let Some((kl, is_dt)) = exact_key_label(&lbl.text) else {
-                continue;
-            };
-            if fields.contains_key(kl) {
-                continue;
-            }
-            let lh = lbl.height.abs().max(1e-4);
-            let mut best_below: Option<(f64, &TextItem)> = None;
-            for (vi, cand) in br_owned.iter().enumerate() {
-                if vi == li {
-                    continue;
-                }
-                let dy = lbl.y - cand.y;
-                let max_h = lh.max(cand.height.abs());
-                if dy <= max_h * 0.4 || dy > (max_h * 10.0).min(cluster_h * 0.38) {
-                    continue;
-                }
-                let dx = (cand.x - lbl.x).abs().min((cand.cx - lbl.cx).abs());
-                let x_tol = (max_h * 8.0).max(cluster_w * 0.28);
-                if dx > x_tol {
-                    continue;
-                }
-                let ct = cand.text.trim();
-                if ct.is_empty() || is_any_key_label(ct) || (is_dt && !is_valid_date_field(ct)) {
-                    continue;
-                }
-                if best_below.is_none_or(|(best_dy, _)| dy < best_dy) {
-                    best_below = Some((dy, cand));
-                }
-            }
-            if let Some((_, val_item)) = best_below {
-                let v = val_item.text.trim();
-                fields.entry(kl.to_string()).or_insert_with(|| v.to_string());
-                raw_cells.push((kl.to_string(), v.to_string()));
-            }
-        }
+        // Ungridded text below a label has no explicit cell association.
     }
 
     if tb_grid.is_empty() {

@@ -429,27 +429,6 @@ fn block_looks_like_border(
     if depth > crate::MAX_BLOCK_DEPTH {
         return false;
     }
-    let bname_l = bname.to_ascii_lowercase();
-    let is_tk = bname_l == "tk"
-        || bname_l.starts_with("tk_")
-        || bname_l.starts_with("tk-")
-        || bname_l.ends_with("_tk")
-        || bname_l.ends_with("-tk")
-        || bname_l.contains("_tk_")
-        || bname_l.contains("-tk-");
-    if is_tk
-        || bname_l.contains("frame")
-        || bname_l.contains("border")
-        || bname_l.contains("title")
-        || bname_l.contains("a0")
-        || bname_l.contains("a1")
-        || bname_l.contains("a2")
-        || bname_l.contains("a3")
-        || bname_l.contains("a4")
-        || is_localized_border_name(&bname_l)
-    {
-        return true;
-    }
     let Some(br) = doc.block_records.get(bname) else {
         return false;
     };
@@ -768,7 +747,7 @@ fn extract_sub_views_in_frame(
         bbox: [f64; 4],
         count: usize,
     }
-    let mut comps: HashMap<usize, CompAcc> = HashMap::new();
+    let mut comps = std::collections::BTreeMap::<usize, CompAcc>::new();
     for (i, b) in geom_boxes.iter().enumerate() {
         let root = sets.find_mut(i);
         let entry = comps.entry(root).or_insert_with(|| CompAcc {
@@ -1646,11 +1625,7 @@ pub fn detect_frames_from_loaded(
             let fh = (fy1 - fy0).abs();
             let is_border_or_paper = {
                 let ly = f.layer.to_ascii_lowercase();
-                let layer_border = ly.contains("border")
-                    || ly.contains("frame")
-                    || ly.contains("sheet")
-                    || ly.contains("title")
-                    || is_localized_border_name(&ly);
+                let layer_border = is_localized_border_name(&ly);
                 let src_border = f.source.starts_with("insert:");
                 let asp = fw.max(fh) / fw.min(fh).max(1e-9);
                 let paper_asp = (asp - std::f64::consts::SQRT_2).abs() <= 0.04
@@ -3973,9 +3948,13 @@ mod tests {
         assert!(!block_looks_like_border(&doc, "tank_300", (0.0, 0.0, 100.0, 100.0), &ls, 0));
         assert!(!block_looks_like_border(&doc, "stack_unit", (0.0, 0.0, 100.0, 100.0), &ls, 0));
         assert!(!block_looks_like_border(&doc, "sketch_box", (0.0, 0.0, 100.0, 100.0), &ls, 0));
-        assert!(block_looks_like_border(&doc, "TK", (0.0, 0.0, 100.0, 100.0), &ls, 0));
-        assert!(block_looks_like_border(&doc, "tk_A1", (0.0, 0.0, 100.0, 100.0), &ls, 0));
-        assert!(block_looks_like_border(&doc, "std_tk", (0.0, 0.0, 100.0, 100.0), &ls, 0));
+        for name in ["TK", "tk_A1", "std_tk"] {
+            assert!(is_localized_border_name(&name.to_ascii_lowercase()));
+            assert!(!block_looks_like_border(&doc, name, (0., 0., 100., 100.), &ls, 0));
+        }
+        for name in ["doorframe", "untitled", "A1234"] {
+            assert!(!is_localized_border_name(&name.to_ascii_lowercase()));
+        }
     }
 
     #[test]

@@ -45,64 +45,34 @@ pub struct TarchDecodedEntity {
 }
 
 impl TarchDecodedEntity {
-    /// Compute a conservative 2D world bounding box using a drawing unit scale (`1.0` for mm).
-    pub fn bbox_2d_scaled(&self, unit_scale: f64) -> Option<(f64, f64, f64, f64)> {
-        let s = if unit_scale.is_finite() && unit_scale > 1e-9 {
-            unit_scale
-        } else {
-            1.0
-        };
-        let min_pad = (1.0 * s).max(1e-6);
-        match self.kind {
-            TarchEntityKind::Wall => {
-                let (a, b) = (self.start?, self.end?);
-                let pad = self.thickness.unwrap_or(200.0 * s).abs().max(min_pad) * 0.5;
-                Some((
-                    a[0].min(b[0]) - pad,
-                    a[1].min(b[1]) - pad,
-                    a[0].max(b[0]) + pad,
-                    a[1].max(b[1]) + pad,
-                ))
-            }
-            TarchEntityKind::Axis => {
-                let (a, b) = (self.start?, self.end?);
-                Some((a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])))
-            }
-            TarchEntityKind::Column => {
-                let c = self.center?;
-                let hw = self.width.unwrap_or(400.0 * s).abs().max(min_pad) * 0.5;
-                let hh = self.height.unwrap_or(hw * 2.0).abs().max(min_pad) * 0.5;
-                let r = hw.hypot(hh);
-                Some((c[0] - r, c[1] - r, c[0] + r, c[1] + r))
-            }
-            TarchEntityKind::Opening => {
-                let c = self.center?;
-                let hw = self.width.unwrap_or(900.0 * s).abs().max(min_pad) * 0.5;
-                let hh = self.thickness.unwrap_or(200.0 * s).abs().max(min_pad) * 0.5;
-                let r = hw.hypot(hh);
-                Some((c[0] - r, c[1] - r, c[0] + r, c[1] + r))
-            }
-            TarchEntityKind::Elevation => {
-                let c = self.center?;
-                let sz = self.height.unwrap_or(300.0 * s).abs().max(50.0 * s);
-                Some((c[0] - sz, c[1] - sz, c[0] + sz, c[1] + sz))
-            }
-            TarchEntityKind::Other => {
-                if let (Some(a), Some(b)) = (self.start, self.end) {
-                    Some((a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])))
-                } else {
-                    let c = self.center?;
-                    let half = 100.0 * s;
-                    Some((c[0] - half, c[1] - half, c[0] + half, c[1] + half))
-                }
-            }
-        }
+    pub(crate) fn outline(&self) -> Option<CustomOutline> {
+        crate::ensure_domain_hooks_registered();
+        CUSTOM_OUTLINE.get()?(self)
+    }
+
+    /// Parameters and anchors decoded from DXF are already in drawing units.
+    pub fn bbox_2d_scaled(&self, _unit_scale: f64) -> Option<(f64, f64, f64, f64)> {
+        let outline = self.outline()?;
+        let [x,y] = *outline.points.first()?;
+        Some(outline.points.iter().fold((x,y,x,y), |(x0,y0,x1,y1), &[px,py]|
+            (x0.min(px),y0.min(py),x1.max(px),y1.max(py))))
     }
 
     /// Compute a conservative 2D world bounding box for this decoded custom entity.
     pub fn bbox_2d(&self) -> Option<(f64, f64, f64, f64)> {
         self.bbox_2d_scaled(1.0)
     }
+}
+
+pub(crate) struct CustomOutline {
+    pub points: Vec<[f64; 2]>,
+    pub closed: bool,
+    pub width_mul: f32,
+}
+type OutlineFn = fn(&TarchDecodedEntity) -> Option<CustomOutline>;
+static CUSTOM_OUTLINE: std::sync::OnceLock<OutlineFn> = std::sync::OnceLock::new();
+pub(crate) fn register_custom_outline(f: OutlineFn) {
+    let _ = CUSTOM_OUTLINE.set(f);
 }
 
 /// Optional domain-registered hook classifying proprietary custom entity class names into
@@ -150,7 +120,7 @@ pub fn decode_from_dxf_codes(
     layer: String,
     has_proxy_graphics: bool,
     codes: &[(i32, String)],
-    unit_scale: f64,
+    _unit_scale: f64,
 ) -> Option<TarchDecodedEntity> {
     let p0 = match (parse_f64_code(codes, 10), parse_f64_code(codes, 20)) {
         (Some(x), Some(y)) => Some([x, y]),
@@ -163,14 +133,7 @@ pub fn decode_from_dxf_codes(
     let w = parse_f64_code(codes, 40).or_else(|| parse_f64_code(codes, 41));
     let h = parse_f64_code(codes, 41).or_else(|| parse_f64_code(codes, 42));
     let thickness = parse_f64_code(codes, 43)
-        .or_else(|| parse_f64_code(codes, 40))
-        .or_else(|| {
-            if kind == TarchEntityKind::Wall {
-                Some(200.0 * unit_scale)
-            } else {
-                None
-            }
-        });
+        .or_else(|| parse_f64_code(codes, 40));
     let rotation_deg = parse_f64_code(codes, 50);
     let label = parse_str_code(codes, &[1, 300, 301, 302, 2]);
 

@@ -248,6 +248,13 @@ fn test_project_graph_cross_sheet_equipment_and_door_count_contradictions() {
 
 #[test]
 fn test_project_graph_from_directory_and_dst_sheet_set() {
+    // Exercise a bare filename without changing the parallel test harness's cwd.
+    if std::env::var_os("CAD_TEST_BARE_DST").is_some() {
+        let graph = ProjectGraph::from_dst(std::path::Path::new("project.dst")).unwrap();
+        assert_eq!(graph.sheets.len(), 2);
+        assert!(graph.detail_callout_links[0].resolved);
+        return;
+    }
     let dir = make_temp_dir("cad_sidecar_proj");
     let dxf1 = dir.join("plan_1f.dxf");
     let dxf2 = dir.join("detail_j05.dxf");
@@ -290,6 +297,14 @@ fn test_project_graph_from_directory_and_dst_sheet_set() {
     );
     db.write(dst_path.to_str().expect("utf8"))
         .expect("write dst");
+
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "test_project_graph_from_directory_and_dst_sheet_set"])
+        .env("CAD_TEST_BARE_DST", "1")
+        .current_dir(&dir)
+        .status()
+        .unwrap();
+    assert!(child.success());
 
     let graph = ProjectGraph::from_dst(&dst_path).expect("from_dst");
     assert_eq!(graph.sheets.len(), 2);

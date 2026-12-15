@@ -801,10 +801,8 @@ struct SvgEmitter<'a> {
     defs_buf: String,
     clip_seq: usize,
     clip_ids: Vec<Option<String>>,
-    layer_order: Vec<String>,
-    layer_bufs: HashMap<String, String>,
-    /// Painter's-order-preserving open stroke batch per layer: `(style_attrs, path_d)`.
-    open_strokes: HashMap<String, (String, String)>,
+    layers: Vec<(String, String)>,
+    open_stroke: Option<(String, String)>,
     elements_written: usize,
     text_elements: usize,
 }
@@ -878,64 +876,45 @@ impl<'a> SvgEmitter<'a> {
             defs_buf,
             clip_seq: 0,
             clip_ids,
-            layer_order: Vec::new(),
-            layer_bufs: HashMap::new(),
-            open_strokes: HashMap::new(),
+            layers: Vec::new(),
+            open_stroke: None,
             elements_written: 0,
             text_elements: 0,
         }
     }
 
-    fn ensure_layer_key(&mut self, layer: &str) -> String {
+    fn begin_layer(&mut self, layer: &str) {
         let key = if layer.is_empty() { "0" } else { layer };
-        if !self.layer_bufs.contains_key(key) {
-            self.layer_order.push(key.to_string());
-            self.layer_bufs.insert(key.to_string(), String::with_capacity(256));
+        if self.layers.last().is_none_or(|(name, _)| name != key) {
+            self.flush_open_stroke();
+            self.layers.push((key.to_owned(), String::new()));
         }
-        key.to_string()
     }
 
-    fn flush_open_stroke(&mut self, key: &str) {
-        if let Some((attrs, d)) = self.open_strokes.remove(key) {
-            if !d.is_empty() {
-                if let Some(buf) = self.layer_bufs.get_mut(key) {
-                    let _ = writeln!(buf, "  <path d=\"{d}\"{attrs}/>");
-                }
+    fn flush_open_stroke(&mut self) {
+        if let Some((attrs, d)) = self.open_stroke.take() {
+            let buf = &mut self.layers.last_mut().unwrap().1;
+            let _ = writeln!(buf, "  <path d=\"{d}\"{attrs}/>");
+        }
+    }
+
+    fn push_stroked_subpath(&mut self, layer: &str, attrs: String, d: &str) {
+        if d.is_empty() { return; }
+        self.begin_layer(layer);
+        if let Some((style, buf)) = self.open_stroke.as_mut() {
+            if *style == attrs && buf.len() < 32_768 {
+                buf.push_str(d);
+                return;
             }
         }
-    }
-
-    fn flush_all_open_strokes(&mut self) {
-        let keys: Vec<String> = self.open_strokes.keys().cloned().collect();
-        for k in keys {
-            self.flush_open_stroke(&k);
-        }
-    }
-
-    fn push_stroked_subpath(&mut self, layer: &str, style_attrs: String, subpath_d: &str) {
-        if subpath_d.is_empty() {
-            return;
-        }
-        let key = self.ensure_layer_key(layer);
-        let can_append = self
-            .open_strokes
-            .get(&key)
-            .is_some_and(|(cur_attrs, cur_d)| cur_attrs == &style_attrs && cur_d.len() < 32_768);
-        if can_append {
-            if let Some((_, cur_d)) = self.open_strokes.get_mut(&key) {
-                cur_d.push_str(subpath_d);
-            }
-        } else {
-            self.flush_open_stroke(&key);
-            self.open_strokes
-                .insert(key, (style_attrs, subpath_d.to_string()));
-        }
+        self.flush_open_stroke();
+        self.open_stroke = Some((attrs, d.to_owned()));
     }
 
     fn layer_buf_mut(&mut self, layer: &str) -> &mut String {
-        let key = self.ensure_layer_key(layer);
-        self.flush_open_stroke(&key);
-        self.layer_bufs.entry(key).or_default()
+        self.begin_layer(layer);
+        self.flush_open_stroke();
+        &mut self.layers.last_mut().unwrap().1
     }
 
     fn fmt_dash_attr(dash: Option<&[f32]>) -> String {
@@ -1644,7 +1623,7 @@ pub fn export_svg_with_font(
         prepared.visible_entities > 250_000,
     );
     emitter.emit_all();
-    emitter.flush_all_open_strokes();
+    emitter.flush_open_stroke();
 
     let bg_hex = if theme_mode == ThemeMode::Dark {
         "#000000"
@@ -1687,19 +1666,17 @@ pub fn export_svg_with_font(
             vp.width, vp.height
         );
         write_chunk(&bg_rect)?;
-        for layer_name in &emitter.layer_order {
-            if let Some(body) = emitter.layer_bufs.get(layer_name) {
-                if body.is_empty() {
-                    continue;
-                }
-                let open_g = format!(
-                    "<g data-layer=\"{}\" fill=\"none\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\n",
-                    escape_xml(layer_name)
-                );
-                write_chunk(&open_g)?;
-                write_chunk(body)?;
-                write_chunk("</g>\n")?;
+        for (layer_name, body) in &emitter.layers {
+            if body.is_empty() {
+                continue;
             }
+            let open_g = format!(
+                "<g data-layer=\"{}\" fill=\"none\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\n",
+                escape_xml(layer_name)
+            );
+            write_chunk(&open_g)?;
+            write_chunk(body)?;
+            write_chunk("</g>\n")?;
         }
         write_chunk("</svg>\n")?;
         w.flush()

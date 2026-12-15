@@ -112,9 +112,7 @@ impl DocDecodeCtx {
         })
     }
 
-    /// Decode Latin-1 mojibake bytes (e.g. OLE/BIFF8 cell strings) using this document's explicit
-    /// `$DWGCODEPAGE` encoding first (`P1-G`), falling back to GB18030 only when the decoded result
-    /// contains valid CJK characters without decode errors.
+    /// Only reinterpret Latin-1 bytes when the drawing declares a matching CJK code page.
     pub fn decode_latin1_mojibake(&self, s: &str) -> String {
         if s.is_empty()
             || !s.chars().all(|c| (c as u32) <= 0xFF)
@@ -148,12 +146,7 @@ impl DocDecodeCtx {
                 return decoded.into_owned();
             }
         }
-        let (decoded, _, had_errors) = encoding_rs::GB18030.decode(&bytes);
-        if !had_errors && has_cjk(&decoded) {
-            decoded.into_owned()
-        } else {
-            s.to_string()
-        }
+        s.to_string()
     }
 
     /// Process-wide stateless fallback context (Western ANSI_1252 + global SHX snapshot) for

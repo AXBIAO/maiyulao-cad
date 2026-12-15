@@ -357,18 +357,50 @@ pub fn decode_tarch_entities(doc: &CadDocument) -> TarchDecodeReport {
     }
 }
 
+/// Reuse native CAD dimensions across scene extraction, framing and rendering.
+pub(crate) fn outline(e: &TarchDecodedEntity) -> Option<crate::protocol::CustomOutline> {
+    use crate::protocol::CustomOutline;
+    let positive = |v: &f64| v.is_finite() && *v > 0.;
+    let (points, closed, width_mul) = match e.kind {
+        TarchEntityKind::Wall => {
+            let (a,b) = (e.start?, e.end?);
+            let (dx,dy) = (b[0]-a[0], b[1]-a[1]);
+            let length = dx.hypot(dy);
+            if !positive(&length) { return None; }
+            let factor = e.thickness.filter(positive)? / (2. * length);
+            let (nx,ny) = (-dy * factor, dx * factor);
+            (vec![[a[0]+nx,a[1]+ny], [b[0]+nx,b[1]+ny],
+                  [b[0]-nx,b[1]-ny], [a[0]-nx,a[1]-ny]], true, 1.)
+        }
+        TarchEntityKind::Axis => (vec![e.start?,e.end?], false, 0.75),
+        TarchEntityKind::Column | TarchEntityKind::Opening => {
+            let [cx,cy] = e.center?;
+            let hw = e.width.filter(positive)? * 0.5;
+            let (s,c) = e.rotation_deg.unwrap_or(0.).to_radians().sin_cos();
+            let place = |x:f64,y:f64| [cx+x*c-y*s,cy+x*s+y*c];
+            if e.kind == TarchEntityKind::Opening {
+                (vec![place(-hw,0.),place(hw,0.)],false,1.)
+            } else {
+                let hh = e.height.filter(positive)? * 0.5;
+                (vec![place(-hw,-hh),place(hw,-hh),place(hw,hh),place(-hw,hh)],true,1.)
+            }
+        }
+        TarchEntityKind::Elevation => {
+            let [x,y] = e.center?;
+            let h = e.height.filter(positive)?;
+            (vec![[x,y],[x-h*0.6,y+h],[x+h*0.6,y+h]], true, 0.9)
+        }
+        TarchEntityKind::Other => return None,
+    };
+    points.iter().flatten().all(|p| p.is_finite()).then_some(CustomOutline {points,closed,width_mul})
+}
+
 /// Synthesize fallback `RichPrimitive` vector geometry for decoded TianZheng entities
 /// that have `PROXYGRAPHICS=0` (double-line walls, columns, axis lines, openings, elevation markers).
 pub fn synthesize_tarch_primitives(
     report: &TarchDecodeReport,
     styles: &mut StyleTable,
 ) -> Vec<RichPrimitive> {
-    let s = if report.unit_scale.is_finite() && report.unit_scale > 1e-9 {
-        report.unit_scale
-    } else {
-        1.0
-    };
-    let min_dim = (1.0 * s).max(1e-6);
     let mut out = Vec::new();
     for ent in &report.entities {
         if ent.has_proxy_graphics {
@@ -394,110 +426,11 @@ pub fn synthesize_tarch_primitives(
             },
             linetype_scale_x1000: 1000,
         });
-        match ent.kind {
-            TarchEntityKind::Wall => {
-                if let (Some(a), Some(b)) = (ent.start, ent.end) {
-                    let dx = b[0] - a[0];
-                    let dy = b[1] - a[1];
-                    let len = dx.hypot(dy);
-                    if len > 1e-6 {
-                        let half_t = ent.thickness.unwrap_or(200.0 * s).max(min_dim) * 0.5;
-                        let nx = -dy / len * half_t;
-                        let ny = dx / len * half_t;
-                        out.push(RichPrimitive::StrokePolyline {
-                            pts: vec![
-                                [a[0] + nx, a[1] + ny],
-                                [b[0] + nx, b[1] + ny],
-                                [b[0] - nx, b[1] - ny],
-                                [a[0] - nx, a[1] - ny],
-                            ],
-                            closed: true,
-                            style: sid,
-                            width_mul: 1.0,
-                            constant_width_world: 0.0,
-                            force_solid: false,
-                            explicit_dash_px: None,
-                            clip_id: None,
-                        });
-                    }
-                }
-            }
-            TarchEntityKind::Axis => {
-                if let (Some(a), Some(b)) = (ent.start, ent.end) {
-                    out.push(RichPrimitive::StrokePolyline {
-                        pts: vec![a, b],
-                        closed: false,
-                        style: sid,
-                        width_mul: 0.75,
-                        constant_width_world: 0.0,
-                        force_solid: false,
-                        explicit_dash_px: None,
-                        clip_id: None,
-                    });
-                }
-            }
-            TarchEntityKind::Column => {
-                if let Some(c) = ent.center {
-                    let hw = ent.width.unwrap_or(400.0 * s).max(min_dim) * 0.5;
-                    let hh = ent.height.unwrap_or(hw * 2.0).max(min_dim) * 0.5;
-                    let rad = ent.rotation_deg.unwrap_or(0.0).to_radians();
-                    let (cr, sr) = (rad.cos(), rad.sin());
-                    let corners = [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)]
-                        .into_iter()
-                        .map(|(lx, ly)| [c[0] + lx * cr - ly * sr, c[1] + lx * sr + ly * cr])
-                        .collect();
-                    out.push(RichPrimitive::StrokePolyline {
-                        pts: corners,
-                        closed: true,
-                        style: sid,
-                        width_mul: 1.0,
-                        constant_width_world: 0.0,
-                        force_solid: false,
-                        explicit_dash_px: None,
-                        clip_id: None,
-                    });
-                }
-            }
-            TarchEntityKind::Opening => {
-                if let Some(c) = ent.center {
-                    let hw = ent.width.unwrap_or(900.0 * s).max(min_dim) * 0.5;
-                    let rad = ent.rotation_deg.unwrap_or(0.0).to_radians();
-                    let (cr, sr) = (rad.cos(), rad.sin());
-                    out.push(RichPrimitive::StrokePolyline {
-                        pts: vec![
-                            [c[0] - hw * cr, c[1] - hw * sr],
-                            [c[0] + hw * cr, c[1] + hw * sr],
-                        ],
-                        closed: false,
-                        style: sid,
-                        width_mul: 1.0,
-                        constant_width_world: 0.0,
-                        force_solid: false,
-                        explicit_dash_px: None,
-                        clip_id: None,
-                    });
-                }
-            }
-            TarchEntityKind::Elevation => {
-                if let Some(c) = ent.center {
-                    let sz = ent.height.unwrap_or(300.0 * s).max(min_dim);
-                    out.push(RichPrimitive::StrokePolyline {
-                        pts: vec![
-                            c,
-                            [c[0] - sz * 0.6, c[1] + sz],
-                            [c[0] + sz * 0.6, c[1] + sz],
-                        ],
-                        closed: true,
-                        style: sid,
-                        width_mul: 1.0,
-                        constant_width_world: 0.0,
-                        force_solid: false,
-                        explicit_dash_px: None,
-                        clip_id: None,
-                    });
-                }
-            }
-            TarchEntityKind::Other => {}
+        if let Some(shape) = outline(ent) {
+            out.push(RichPrimitive::StrokePolyline {
+                pts: shape.points, closed: shape.closed, style: sid, width_mul: shape.width_mul,
+                constant_width_world: 0., force_solid: false, explicit_dash_px: None, clip_id: None,
+            });
         }
     }
     out
@@ -584,7 +517,9 @@ mod tests {
 
         let mut styles = StyleTable::default();
         let prims = synthesize_tarch_primitives(&report, &mut styles);
-        assert_eq!(prims.len(), 5);
+        assert_eq!(prims.len(), 4);
+        let elevation = report.entities.iter().find(|e| e.kind == TarchEntityKind::Elevation).unwrap();
+        assert!(elevation.bbox_2d().is_none());
     }
 
     #[test]

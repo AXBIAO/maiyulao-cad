@@ -58,6 +58,8 @@ pub struct SymbolMatchOutcome {
     pub total_matches: usize,
     pub returned: usize,
     pub truncated: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub degraded_reasons: Vec<&'static str>,
     pub matches: Vec<SymbolMatchItem>,
 }
 
@@ -496,12 +498,9 @@ pub fn match_symbol_in_ir(
     // Propose candidate similarity transforms using highest-discriminability anchor primitive
     let mut hypotheses: Vec<Sim2D> = Vec::new();
     let mut seen_grid: HashSet<(i64, i64, i16, i16, bool)> = HashSet::new();
-    let mut push_hyp = |sim: Sim2D| {
-        if hypotheses.len() >= MAX_CANDIDATE_HYPOTHESES {
-            return;
-        }
+    let mut push_hyp = |sim: Sim2D| -> bool {
         if !sim.scale.is_finite() || sim.scale < scale_min || sim.scale > scale_max {
-            return;
+            return true;
         }
         let cell = (tpl_diag * sim.scale * 0.15).max(1e-3);
         let c_w = sim.apply([0.0, 0.0]);
@@ -513,8 +512,12 @@ pub fn match_symbol_in_ir(
             sim.mirror_y,
         );
         if seen_grid.insert(key) {
+            if hypotheses.len() == MAX_CANDIDATE_HYPOTHESES {
+                return false;
+            }
             hypotheses.push(sim);
         }
+        true
     };
 
     // Always seed the exact identity hypothesis at the original sample center
@@ -528,6 +531,7 @@ pub fn match_symbol_in_ir(
         rot_rad: 0.0,
     });
 
+    let capped = 'propose: {
     if let Some(&anchor_c) = local_circs.first() {
         // Circle-anchored proposal (fastest & highest discriminability for valves/sprinklers/lights!)
         let anchor_seg_opt = local_segs.first().copied();
@@ -556,7 +560,7 @@ pub fn match_symbol_in_ir(
                             if (mapped_c[0] - dc.c[0]).hypot(mapped_c[1] - dc.c[1])
                                 <= tpl_diag * sim.scale * 0.12
                             {
-                                push_hyp(sim);
+                                if !push_hyp(sim) { break 'propose true; }
                             }
                         }
                         if let Some(sim) = Sim2D::from_segment_pair(aseg.a, aseg.b, ds.b, ds.a, mir)
@@ -565,7 +569,7 @@ pub fn match_symbol_in_ir(
                             if (mapped_c[0] - dc.c[0]).hypot(mapped_c[1] - dc.c[1])
                                 <= tpl_diag * sim.scale * 0.12
                             {
-                                push_hyp(sim);
+                                if !push_hyp(sim) { break 'propose true; }
                             }
                         }
                     }
@@ -589,13 +593,13 @@ pub fn match_symbol_in_ir(
                             if let Some(sim) =
                                 Sim2D::from_segment_pair(anchor_c.c, c1.c, dc.c, dc1.c, mir)
                             {
-                                push_hyp(sim);
+                                if !push_hyp(sim) { break 'propose true; }
                             }
                         }
                     }
                 } else {
                     // Concentric circles: rotation-invariant
-                    push_hyp(Sim2D {
+                    if !push_hyp(Sim2D {
                         scale: s,
                         cos_t: 1.0,
                         sin_t: 0.0,
@@ -603,11 +607,11 @@ pub fn match_symbol_in_ir(
                         tx: dc.c[0] - s * anchor_c.c[0],
                         ty: dc.c[1] - s * anchor_c.c[1],
                         rot_rad: 0.0,
-                    });
+                    }) { break 'propose true; }
                 }
             } else {
                 // Single circle template: rotation-invariant
-                push_hyp(Sim2D {
+                if !push_hyp(Sim2D {
                     scale: s,
                     cos_t: 1.0,
                     sin_t: 0.0,
@@ -615,7 +619,7 @@ pub fn match_symbol_in_ir(
                     tx: dc.c[0] - s * anchor_c.c[0],
                     ty: dc.c[1] - s * anchor_c.c[1],
                     rot_rad: 0.0,
-                });
+                }) { break 'propose true; }
             }
         }
     } else if let Some(&anchor_s) = local_segs.first() {
@@ -648,13 +652,15 @@ pub fn match_symbol_in_ir(
                         }
                     }
                     if hit_all {
-                        push_hyp(sim);
+                        if !push_hyp(sim) { break 'propose true; }
                     }
                 }
             }
         }
     }
 
+    false
+    };
     // Score every hypothesis via symmetric nearest-neighbor verification
     let mut raw_matches: Vec<SymbolMatchItem> = Vec::new();
     for sim in hypotheses {
@@ -855,7 +861,7 @@ pub fn match_symbol_in_ir(
     } else {
         limit.min(MAX_RETURNED_MATCHES)
     };
-    let truncated = total_matches > eff_limit;
+    let truncated = capped || total_matches > eff_limit;
     kept.truncate(eff_limit);
     for (idx, item) in kept.iter_mut().enumerate() {
         item.index = idx + 1;
@@ -879,6 +885,7 @@ pub fn match_symbol_in_ir(
         total_matches,
         returned: kept.len(),
         truncated,
+        degraded_reasons: if capped { vec!["hypothesis_cap_reached"] } else { Vec::new() },
         matches: kept,
     })
 }

@@ -341,6 +341,8 @@ def test_v10_real_title_block_35deg_attrib_audit_schematic_and_mline(tmp_path: P
     tmsp = tdoc.modelspace()
     tmsp.add_lwpolyline([(0, 0), (2, 0), (2, 2), (0, 2)], close=True)
     tmsp.add_text("建筑面积: 4.0m2", dxfattribs={"insert": (0.2, 1.0), "height": 0.3})
+    # Neither overridden dimension calibrates the drawing. Supply independent units.
+    tmsp.add_text("本图尺寸单位为米", dxfattribs={"insert": (0, 8), "height": 0.3})
     td1 = tmsp.add_linear_dim(base=(0, 3), p1=(0, 2), p2=(40.7, 2), text="支护滞后10～15m")
     td1.render()
     td2 = tmsp.add_linear_dim(base=(0, 6), p1=(0, 4), p2=(845, 4), text="950")

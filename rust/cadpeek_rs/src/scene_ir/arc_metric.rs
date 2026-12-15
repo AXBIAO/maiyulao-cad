@@ -23,7 +23,8 @@ impl ArcMetric {
         let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
         let (uu, vv, uv) = (dot(u, u), dot(v, v), dot(u, v));
         let tol = 16. * f64::EPSILON * uu.max(vv);
-        let circle = ((uu - vv).abs() <= tol && uv.abs() <= tol).then(|| uu.sqrt() * scale);
+        let circle = (uu > 0. && vv > 0. && (uu - vv).abs() <= tol && uv.abs() <= tol)
+            .then(|| uu.sqrt() * scale);
         let minimum = if circle.is_some() {
             0.
         } else {

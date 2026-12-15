@@ -959,7 +959,7 @@ pub fn extract_arrow_attributions_from_doc(
         let seg_tree = RTree::bulk_load(seg_nodes);
 
         // Precompute endpoint degree to distinguish open hand-drawn leaders from closed box corners.
-        let endpoint_snap_base = (scale_ctx.median_text_h * 0.2).clamp(1e-3, 5.0);
+        let endpoint_snap_base = scale_ctx.median_text_h * 0.2;
         let mut solid_handles: HashSet<&str> = HashSet::new();
         for sh in &solid_heads {
             solid_handles.insert(sh.handle.as_str());
@@ -1286,7 +1286,7 @@ pub fn extract_arrow_attributions_from_doc(
                         let tip_tol = if has_explicit_arrowhead {
                             (h * 3.0).max(geom_search_r * 0.25)
                         } else {
-                            (h * 1.8).max(scale_ctx.default_gap_tol() * 5.0).max(1.5)
+                            (h * 1.8).max(scale_ctx.default_gap_tol() * 5.0)
                         };
                         let Some((target_dist, target_prim)) =
                             find_nearest_target(tip, Some(te.xy), tip_tol, &ex)
@@ -1363,8 +1363,8 @@ pub fn extract_arrow_attributions_from_doc(
         let key = (
             item.text.clone(),
             item.points_to_handle.clone(),
-            (item.arrow_tip_xy[0] * 10.0).round() as i64,
-            (item.arrow_tip_xy[1] * 10.0).round() as i64,
+            (item.arrow_tip_xy[0] / (scale_ctx.median_text_h * 0.04)).round() as i64,
+            (item.arrow_tip_xy[1] / (scale_ctx.median_text_h * 0.04)).round() as i64,
         );
         if seen.insert(key) {
             deduped.push(item);

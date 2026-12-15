@@ -781,15 +781,16 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         let bl_wx = spec.origin[0];
         let bl_wy = spec.origin[1];
 
-        let (tl_px, tl_py) = self.vp.world_to_pt(tl_wx, tl_wy);
-        let (tr_px, tr_py) = self.vp.world_to_pt(tr_wx, tr_wy);
-        let (bl_px, bl_py) = self.vp.world_to_pt(bl_wx, bl_wy);
+        let (tl_px, tl_py) = self.vp.world_to_pt_f64(tl_wx, tl_wy);
+        let (tr_px, tr_py) = self.vp.world_to_pt_f64(tr_wx, tr_wy);
+        let (bl_px, bl_py) = self.vp.world_to_pt_f64(bl_wx, bl_wy);
 
-        let a = (tr_px - tl_px) / (img_w as f32);
-        let ky = (tr_py - tl_py) / (img_w as f32);
-        let kx = (bl_px - tl_px) / (img_h as f32);
-        let d = (bl_py - tl_py) / (img_h as f32);
-        if !(a.is_finite() && ky.is_finite() && kx.is_finite() && d.is_finite()) {
+        let a = ((tr_px - tl_px) / img_w) as f32;
+        let ky = ((tr_py - tl_py) / img_w) as f32;
+        let kx = ((bl_px - tl_px) / img_h) as f32;
+        let d = ((bl_py - tl_py) / img_h) as f32;
+        let (tl_px, tl_py) = (tl_px as f32, tl_py as f32);
+        if !(tl_px.is_finite() && tl_py.is_finite() && a.is_finite() && ky.is_finite() && kx.is_finite() && d.is_finite()) {
             return;
         }
         let Some(size) = Size::from_wh(img_w as f32, img_h as f32) else {
@@ -828,17 +829,12 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
 
         let mut pushed_local_clip = false;
         if let Some(ref poly) = spec.clip_polygon {
-            if !spec.clip_inverted && poly.len() >= 3 {
-                let mut pb = PathBuilder::new();
-                let (x0, y0) = self.vp.world_to_pt(poly[0][0], poly[0][1]);
-                pb.move_to(x0, y0);
-                for pt in &poly[1..] {
-                    let (px, py) = self.vp.world_to_pt(pt[0], pt[1]);
-                    pb.line_to(px, py);
-                }
-                pb.close();
-                if let Some(cpath) = pb.finish() {
-                    self.surface.push_clip_path(&cpath, &FillRule::NonZero);
+            if poly.len() >= 3 {
+                let region = ClipRegion {
+                    polygon_world: poly.to_vec(), inverted: spec.clip_inverted, parent_clip: None,
+                };
+                if let Some((cpath, rule)) = self.vp.build_clip_path(&region) {
+                    self.surface.push_clip_path(&cpath, &rule);
                     pushed_local_clip = true;
                 }
             }

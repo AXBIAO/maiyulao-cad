@@ -397,13 +397,25 @@ def _paper_reference(native):
     return lengths, np.asarray(samples)
 
 
-@pytest.mark.skipif(not os.environ.get("CAD_REVIEW_PAPER_FILE"), reason="optional paper drawing")
 def test_native_paper_cluster_corpus(source_call, tmp_path):
     """Follow every affected paper ring back to its native source, once per reference."""
     from collections import defaultdict
     from functools import partial
-    path = Path(os.environ["CAD_REVIEW_PAPER_FILE"]).resolve(strict=True)
-    layout = os.environ["CAD_REVIEW_PAPER_LAYOUT"]
+    if os.environ.get("CAD_REVIEW_PAPER_FILE"):
+        path = Path(os.environ["CAD_REVIEW_PAPER_FILE"]).resolve(strict=True)
+        layout = os.environ["CAD_REVIEW_PAPER_LAYOUT"]
+    else:
+        import ezdxf
+        doc = ezdxf.new("R2010", units=4)
+        layout = "Layout1"
+        paper = doc.layouts.get(layout)
+        for x in (30, 90):
+            paper.add_arc((x - 15, 20), 5, 90, 270)
+            paper.add_arc((x + 15, 20), 5, 270, 90)
+            paper.add_line((x - 15, 25), (x + 15, 25))
+            paper.add_line((x - 15 + 1.5e-5, 15), (x + 15, 15))
+        path = tmp_path / "paper-clusters.dxf"
+        doc.saveas(path)
     assert layout.lower() not in ("auto", "all", "model")
     call = partial(source_call, drawing=path, layout=layout)
     result = call("measure", None, loops=True, limit=0, no_vertices=True)
