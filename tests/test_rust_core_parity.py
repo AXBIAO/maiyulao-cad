@@ -172,7 +172,9 @@ def test_rust_renderer_dashed_center_phantom_bylayer_linetypes(tmp_path: Path):
         W, H = rgb.size
         counts = {}
         for name, y in [("cont", 20.0), ("dash", 50.0), ("center", 80.0), ("bylayer", 110.0)]:
-            py = int(round((130.0 - y) / 130.0 * (H - 40) + 20))
+            # The explicit viewport fits 95% of each axis and centers the image.
+            scale = 0.95 * min(W / 200.0, H / 130.0)
+            py = round(H / 2 + (65.0 - y) * scale)
             trans, prev = 0, False
             for px in range(int(W * 0.15), int(W * 0.85)):
                 # White background is (255,255,255); any colored/dark ink drops at least one RGB channel < 210
@@ -181,7 +183,7 @@ def test_rust_renderer_dashed_center_phantom_bylayer_linetypes(tmp_path: Path):
                     trans += 1
                     prev = ink
             counts[name] = trans
-    assert counts["cont"] <= 4
+    assert 1 <= counts["cont"] <= 4
     assert counts["dash"] >= 16
     assert counts["center"] >= 20
     assert counts["bylayer"] >= 16
