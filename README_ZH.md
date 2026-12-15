@@ -151,7 +151,7 @@ flowchart LR
 | **`render`** | **全能高清输出器** | 按后缀自动出高清裁图 JPG/PNG、中文可搜索矢量 PDF、分层 SVG、`--split-frames` 拆图、`--tiles` 卫星地图瓦片 |
 | **`audit`** | **客观审图质检员** | 抓手改假尺寸（文本 vs 几何）、引线指向绑定、`--domain aec`（建筑轴网/表图核对/天正）、`--domain mcad`（机械公差） |
 | **`diff`** | **版本对比找茬王** | 平移不变容差 + `--auto-align` 自动配准比对增删改，直出 CAD 修订云线红线 PDF / JPG |
-| **`annotate`** | **创建图纸和写入批注** | 用 `--create` 从 JSON 新建二维图纸，也可以把审图意见与假尺寸告警画成修订云线写进新 `.dwg` / `.dxf` 的专属图层，绝不破坏原图 |
+| **`annotate`** | **绘图、移块和批注** | 用 `--create` 从 JSON 新建二维图纸，或用 `--edit` 平移模型空间的普通图块实例。审图批注可写入新 `.dwg` / `.dxf` 的专属图层 |
 
 ---
 
@@ -267,6 +267,8 @@ maiyulao-cad annotate drawing.dwg -o reviewed.dwg --note "1200,850,核对梁高�
 ```
 
 [平面图示例](examples/apartment.json) 的外轮廓是 10 米 × 7.2 米，包含墙体，面积为 72 平方米。[绘图指南](examples/drawing.md) 包含 JSON 字段、MCP 调用和 Python 示例。
+
+要单独移动其中一扇门，先用 `query apartment.dwg --instances --layout Model --no-rotate --json` 获取版本、句柄和原始块名，再按指南生成 `moves.json`，执行 `annotate apartment.dwg --edit moves.json -o moved.dwg --json`。输出须为同格式新文件。仅图块移动，墙洞和尺寸保持原位，需渲染复核。
 
 ### Python SDK（超薄 PyO3 原生绑定）
 ```python

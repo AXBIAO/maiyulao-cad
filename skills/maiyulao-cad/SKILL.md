@@ -67,7 +67,7 @@ maiyulao-cad doctor --json
 | 4 | `maiyulao-cad render <file> -o <out>` | **Produce visuals / splits** | Auto-routes by `-o` extension or mode: `.jpg/.png` (VLM-budget crop + `--grid` + `--labels-json`), `.pdf` (searchable vector PDF with **OCG toggleable CAD layers** + `--layout all`), `.svg` (layer-grouped vector SVG), `--split-frames` / `--export-cad-dir ./sheets --cad-format dwg\|dxf`, or `--tiles [--gcp "x,y,lon,lat"...] [--format png\|jpg\|geojson]`. Honors `--allow-external-xrefs`. |
 | 5 | `maiyulao-cad audit <file>` | **Inspect quality & semantics** | Core QA audit + embedded `0-100` `health` score/grade + dimension tamper checks + leader binding + area checks. Pass `--standards <std.dws\|std.dwt\|rules.toml>` to validate directly against enterprise AutoCAD `.dws`/`.dwt` standards or TOML rule packs; `--domain aec` for AxisGrid + Door/Window schedule cross-check + TianZheng decode; `--domain mcad` for GD&T + GB/T 1800 / ISO 286 fits + threads/chamfers/roughness; `--with-axes` for grid coordinates. |
 | 6 | `maiyulao-cad diff <old> <new>` | **Compare revisions** | 3-tier geometric/semantic diff with `--auto-align` (RANSAC + Umeyama 2D similarity alignment for shifted/rotated/scaled revisions), `--with-axes`, and `-o redline.jpg\|redline.pdf`. |
-| 7 | `maiyulao-cad annotate <file> -o <out>` | **Draw or annotate** | Use `--create plan.json -o new.dwg` to create new drawings. Review mode non-destructively writes revision clouds & review notes to a new `.dxf` or native binary `.dwg` (`--note "x,y,msg"`, `--notes-json`, `--include-audit`, `--layer`). |
+| 7 | `maiyulao-cad annotate <file> -o <out>` | **Draw, edit or annotate** | Use `--create plan.json -o new.dwg` to create new drawings. Review mode non-destructively writes revision clouds & review notes to a new `.dxf` or native binary `.dwg` (`--note "x,y,msg"`, `--notes-json`, `--include-audit`, `--layer`). |
 
 > **System & Domain Shortcuts**: `doctor --json` (environment self-check), `schema [cmd]` (typed JSON schema), `mcp [--profile core|aec|mcad|full]` (native pure-Rust JSON-RPC 2.0 stdio MCP server). Legacy & domain shortcuts (`crop`, `pdf`, `svg`, `tile`, `search`, `loops`, `stats`, `frames`, `health`, `batch`, `catalog-search`, `match-symbol`, `axes`, `cross-check`, `overlay-check`, `pmi`) remain 100% supported as hidden aliases.
 
@@ -93,6 +93,10 @@ Check `maiyulao-cad schema annotate` for `drawing_schema`. Use `annotate --creat
 ```
 
 Use explicit units and confirmed measurements. Ask for missing design dimensions before claiming site accuracy. Keep area outlines on a dedicated layer. Verify `readback_verified`, render a preview and run `measure --loops --layer AREA` if the outline is on AREA. Never infer real-world accuracy from dimensions generated from the same coordinates. Choose a fresh output path for each revision.
+
+### Move an existing block reference
+
+Query `--instances --layout Model --no-rotate --json` first. Match a unique placement by position, space and raw block name. Use the returned `snapshot_version` and an `operations` array of `{"op":"move_insert","handle_hex":"<handle_hex>","block":"<raw_block_name>","delta":[300,0]}` with the requested world XY displacement in drawing units. Check `schema annotate` for `edit_schema`. Use `annotate source.dwg --edit moves.json -o moved.dwg --json` or pass only `file`, inline `edit` and a fresh same-format `out` to `cad_annotate`. Re-query on InputChanged. Only ordinary top-level Model inserts are supported. Confirm `changes` and `readback_verified`. Render the affected area. Report that wall openings and dimensions remain fixed when `associations_updated` is false.
 
 ## 4. MCP Server Profiles (Recommended Zero-Python Integration)
 - **General CAD (`core`, default — 7 tools)**: `maiyulao-cad mcp` → `cad_inspect`, `cad_query`, `cad_measure`, `cad_render`, `cad_audit`, `cad_diff`, `cad_annotate`.

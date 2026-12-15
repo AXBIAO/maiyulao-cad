@@ -42,6 +42,42 @@ spec = json.loads(Path("examples/apartment.json").read_text(encoding="utf-8"))
 print(create_drawing(spec, "apartment.dxf"))
 ```
 
+## Move a single block reference
+
+Query the source again for each revision. The snapshot identifies the document contents. The handle identifies one placement, even if several placements share a block definition. This example picks the door by its original position in the sample, then moves just that symbol by 300 mm.
+
+```python
+import json
+from pathlib import Path
+from cadpeek import block_instances, edit_drawing
+
+source = Path("apartment.dwg")
+query = block_instances(source, layout="Model", auto_rotate=False)
+door, = [i for i in query["instances"] if i["raw_block_name"] == "Door900"
+         and (i["x"], i["y"]) == (3900, 180)]
+spec = {
+    "snapshot_version": query["snapshot_version"],
+    "operations": [{"op": "move_insert", "handle_hex": door["handle_hex"],
+                    "block": door["raw_block_name"], "delta": [300, 0]}],
+}
+Path("moves.json").write_text(json.dumps(spec), encoding="utf-8")
+print(edit_drawing(source, spec, "moved.dwg"))
+```
+
+The CLI accepts the same specification as a file or via `--edit -` on stdin.
+
+```sh
+maiyulao-cad query apartment.dwg --instances --layout Model --no-rotate --json
+maiyulao-cad annotate apartment.dwg --edit moves.json -o moved-cli.dwg --json
+maiyulao-cad render moved-cli.dwg --bbox 3310,-250,5710,1310 -o door.jpg --max-px 800
+```
+
+For MCP, call `cad_query` with `file`, `instances: true` and `layout: "Model"`. Pass the specification as the inline `edit` argument of `cad_annotate` with `file` and a fresh `out` of the same format. See `schema annotate` for `edit_schema`.
+
+Use 1–1,024 distinct top-level Model INSERT handles per request. Supply a nonzero world XY displacement in drawing units. Disable automatic UCS rotation when deriving a displacement from query coordinates. Nested, dynamic, array, attributed, linked, tilted and locked targets are unsupported, as are drawings with external references. A stale snapshot or a failed operation stops the batch before publication. Re-query after an input change.
+
+Check `changes` and `readback_verified`, then inspect the rendered result. The writer checks selected native properties after reopening the file. This check cannot certify every third-party CAD property or design constraint. The example deliberately leaves the wall opening in place. With `associations_updated: false`, the moved door no longer fits that opening. Review the surrounding geometry before using the result.
+
 ## Geometry
 
 Set `units` to `mm`, `cm`, `m`, `in` or `ft`. Points use Model XY coordinates in those units. Angles run counterclockwise from positive X in degrees. The optional `layer` defaults to `0`. Declare other layers with a unique name and an AutoCAD color index from 1 to 255.
