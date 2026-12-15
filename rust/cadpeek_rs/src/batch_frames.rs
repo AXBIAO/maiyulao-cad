@@ -3051,7 +3051,7 @@ fn catalog_impl(
     }
     check_cancelled()?;
     for (tmp, path) in outputs {
-        tmp.persist(path)
+        crate::cache_version::persist_temp_path_with_umask(tmp, path)
             .map_err(|e| format!("Failed finalizing {}: {}", path.display(), e.error))?;
     }
     Ok(BatchCatalogOutcome {

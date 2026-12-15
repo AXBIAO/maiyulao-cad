@@ -2413,7 +2413,7 @@ fn inspect_with_rows(
         })
         .collect();
 
-    let geodata = tiles::extract_geodata_rs(doc, Some(path));
+    let geodata = tiles::extract_geodata_rs(doc, probe.dxf_has_geodata_marker.then_some(path));
     let diagonal_headers: Vec<advanced_tables::DiagonalHeaderInfo> =
         advanced_tables::detect_all_diagonal_headers_rs(
             doc,
@@ -2532,6 +2532,9 @@ fn inspect_with_rows(
                 probe.invalid_entity_samples.clone(),
             );
         }
+    }
+    if probe.minsert_clamped_count > 0 {
+        warning_counts.insert("minsert_grid_clamped".to_string(), probe.minsert_clamped_count);
     }
 
     let mut degraded_reasons: Vec<String> = Vec::new();

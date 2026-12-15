@@ -80,8 +80,13 @@ pub fn attach_axis_locations_to_json(
     auto_rotate: bool,
 ) -> Result<(), String> {
     let grid = aec::extract_axis_grid_rs(file, layout, auto_rotate)?;
+    attach_axis_locations_with_grid(val, &grid);
+    Ok(())
+}
+
+pub fn attach_axis_locations_with_grid(val: &mut Value, grid: &aec::AxisGrid) {
     let Some(obj) = val.as_object_mut() else {
-        return Ok(());
+        return;
     };
     obj.insert(
         "axis_grid_summary".into(),
@@ -92,7 +97,7 @@ pub fn attach_axis_locations_to_json(
         }),
     );
     if !grid.has_grid() {
-        return Ok(());
+        return;
     }
     for key in [
         "entities",
@@ -116,7 +121,6 @@ pub fn attach_axis_locations_to_json(
             }
         }
     }
-    Ok(())
 }
 
 /// Enrich a core `audit` JSON object in-place when `--domain aec` or `--domain mcad` is selected.
@@ -144,6 +148,24 @@ pub fn enrich_audit_json_with_domain_filtered(
     bbox_filter: Option<[f64; 4]>,
     layers: &[String],
 ) -> Result<(), String> {
+    let _ = enrich_audit_json_with_domain_filtered_returning_grid(
+        audit_obj, file, layout, auto_rotate, domain, bbox_filter, layers,
+    )?;
+    Ok(())
+}
+
+/// Same as [`enrich_audit_json_with_domain_filtered`], additionally returning the unfiltered
+/// [`aec::AxisGrid`] when `domain == "aec"` so callers with `--with-axes` reuse it instead of
+/// rebuilding `RichSceneIR` and re-decoding TArch entities.
+pub fn enrich_audit_json_with_domain_filtered_returning_grid(
+    audit_obj: &mut serde_json::Map<String, Value>,
+    file: &str,
+    layout: &str,
+    auto_rotate: bool,
+    domain: &str,
+    bbox_filter: Option<[f64; 4]>,
+    layers: &[String],
+) -> Result<Option<aec::AxisGrid>, String> {
     let norm_bbox =
         bbox_filter.map(|[x0, y0, x1, y1]| [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]);
     let layer_set: std::collections::HashSet<String> = layers
@@ -176,7 +198,19 @@ pub fn enrich_audit_json_with_domain_filtered(
 
     match domain.trim().to_ascii_lowercase().as_str() {
         "aec" => {
-            let mut grid = aec::extract_axis_grid_rs(file, layout, auto_rotate)?;
+            let path = Path::new(file);
+            let (doc, _, _) = load_cached_doc(path)?;
+            // Build TArch report and AxisGrid once per audit call, sharing them across
+            // cross_check_schedule, virtual rooms, and optional --with-axes attachment.
+            let decoded_tarch = tarch::decode_tarch_entities(&doc);
+            let unfiltered_grid = aec::extract_axis_grid_with_doc(
+                &doc,
+                path,
+                layout,
+                auto_rotate,
+                Some(&decoded_tarch),
+            )?;
+            let mut grid = unfiltered_grid.clone();
             if !layer_set.is_empty() || norm_bbox.is_some() {
                 let keep_axis = |ax: &aec::AxisLine| -> bool {
                     if !layer_set.is_empty() && !layer_set.contains(&ax.layer.to_ascii_lowercase())
@@ -234,7 +268,14 @@ pub fn enrich_audit_json_with_domain_filtered(
                     }
                 }
             }
-            let mut cc = aec::cross_check_schedule_rs(file, layout, auto_rotate).ok();
+            let mut cc = aec::cross_check_schedule_with_context(
+                file,
+                layout,
+                auto_rotate,
+                Some(&unfiltered_grid),
+                Some(&decoded_tarch),
+            )
+            .ok();
             if let Some(ref mut rep) = cc {
                 if !layer_set.is_empty() || norm_bbox.is_some() {
                     for item in &mut rep.items {
@@ -253,9 +294,7 @@ pub fn enrich_audit_json_with_domain_filtered(
                     }
                 }
             }
-            let mut tarch = load_cached_doc(Path::new(file))
-                .ok()
-                .map(|(doc, _, _)| tarch::decode_tarch_entities(&doc));
+            let mut tarch = Some(decoded_tarch.clone());
             if let Some(ref mut tr) = tarch {
                 if !layer_set.is_empty() || norm_bbox.is_some() {
                     let us = tr.unit_scale;
@@ -270,11 +309,16 @@ pub fn enrich_audit_json_with_domain_filtered(
                     tr.decoded_count = tr.entities.len();
                 }
             }
-            let mut vrooms_rep = load_cached_doc(Path::new(file)).ok().and_then(|(doc, _, _)| {
-                aec_rooms::extract_rooms_on_layers(
-                    &doc, file, layout, auto_rotate, Some(&grid), &layer_set,
-                ).ok()
-            });
+            let mut vrooms_rep = aec_rooms::extract_rooms_on_layers_with_tarch(
+                &doc,
+                file,
+                layout,
+                auto_rotate,
+                Some(&grid),
+                &layer_set,
+                Some(&decoded_tarch),
+            )
+            .ok();
             if let Some(ref mut vr) = vrooms_rep {
                 if !layer_set.is_empty() || norm_bbox.is_some() {
                     vr.virtual_rooms.retain(|r| {
@@ -338,6 +382,7 @@ pub fn enrich_audit_json_with_domain_filtered(
                     "annotation_attributions": arrow_attrs,
                 }),
             );
+            return Ok(Some(unfiltered_grid));
         }
         "mcad" => {
             let mut pmi = mcad::extract_pmi_rs(file, layout, auto_rotate)?;
@@ -380,5 +425,5 @@ pub fn enrich_audit_json_with_domain_filtered(
         }
         _ => {}
     }
-    Ok(())
+    Ok(None)
 }

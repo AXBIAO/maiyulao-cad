@@ -1087,10 +1087,20 @@ pub fn extract_axis_grid_rs(
     layout_arg: &str,
     auto_rotate: bool,
 ) -> Result<AxisGrid, String> {
-    crate::rule_telemetry::record_hit("aec.extract_axis_grid");
     let path = Path::new(path_str);
     let (doc, _probe, _hit) = load_cached_doc(path)?;
-    let prepared = PreparedLayout::prepare(&doc, path, layout_arg, auto_rotate, true)?;
+    extract_axis_grid_with_doc(&doc, path, layout_arg, auto_rotate, None)
+}
+
+pub(crate) fn extract_axis_grid_with_doc(
+    doc: &acadrust::CadDocument,
+    path: &Path,
+    layout_arg: &str,
+    auto_rotate: bool,
+    predecoded_tarch: Option<&crate::domains::tarch::TarchDecodeReport>,
+) -> Result<AxisGrid, String> {
+    crate::rule_telemetry::record_hit("aec.extract_axis_grid");
+    let prepared = PreparedLayout::prepare(doc, path, layout_arg, auto_rotate, true)?;
     let span = prepared
         .smart_bbox
         .map(|b| (b.2 - b.0).abs().max((b.3 - b.1).abs()))
@@ -1108,10 +1118,17 @@ pub fn extract_axis_grid_rs(
         shx_dir: None,
         layer_filter: None,
     };
-    let ir = build_rich_scene_ir_prepared(&doc, path, &prepared, &opts);
+    let ir = build_rich_scene_ir_prepared(doc, path, &prepared, &opts);
     let do_rot = prepared.ucs_deg.abs() > 1.0;
     let rad = -prepared.ucs_deg.to_radians();
-    let tarch = decode_tarch_entities(&doc);
+    let owned_tarch;
+    let tarch = match predecoded_tarch {
+        Some(t) => t,
+        None => {
+            owned_tarch = decode_tarch_entities(doc);
+            &owned_tarch
+        }
+    };
     let tarch_axes: Vec<([f64; 2], [f64; 2], Option<String>, String)> = tarch
         .entities
         .iter()
@@ -1385,9 +1402,26 @@ pub fn cross_check_schedule_rs(
     layout_arg: &str,
     auto_rotate: bool,
 ) -> Result<CrossCheckReport, String> {
+    cross_check_schedule_with_context(path_str, layout_arg, auto_rotate, None, None)
+}
+
+pub(crate) fn cross_check_schedule_with_context(
+    path_str: &str,
+    layout_arg: &str,
+    auto_rotate: bool,
+    precomputed_axis_grid: Option<&AxisGrid>,
+    predecoded_tarch: Option<&crate::domains::tarch::TarchDecodeReport>,
+) -> Result<CrossCheckReport, String> {
     crate::rule_telemetry::record_hit("aec.cross_check_schedule");
     let inspect = inspect_impl(path_str, layout_arg, auto_rotate)?;
-    let axis_grid = extract_axis_grid_rs(path_str, layout_arg, auto_rotate).ok();
+    let owned_grid;
+    let axis_grid: Option<&AxisGrid> = match precomputed_axis_grid {
+        Some(g) => Some(g),
+        None => {
+            owned_grid = extract_axis_grid_rs(path_str, layout_arg, auto_rotate).ok();
+            owned_grid.as_ref()
+        }
+    };
     let instances = list_block_instances_rs_opts(
         path_str,
         layout_arg,
@@ -1398,9 +1432,16 @@ pub fn cross_check_schedule_rs(
         0,
     )
     .ok();
-    let tarch = load_cached_doc(Path::new(path_str))
-        .ok()
-        .map(|(doc, _, _)| decode_tarch_entities(&doc));
+    let owned_tarch;
+    let tarch: Option<&crate::domains::tarch::TarchDecodeReport> = match predecoded_tarch {
+        Some(t) => Some(t),
+        None => {
+            owned_tarch = load_cached_doc(Path::new(path_str))
+                .ok()
+                .map(|(doc, _, _)| decode_tarch_entities(&doc));
+            owned_tarch.as_ref()
+        }
+    };
 
     let mut schedule_bboxes: Vec<[f64; 4]> = Vec::new();
     let mut parsed_items: Vec<(String, usize, String)> = Vec::new();

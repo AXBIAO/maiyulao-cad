@@ -29,6 +29,10 @@ use crate::inspect_engine::*;
 use crate::titleblock_tables::*;
 use crate::measure_search::*;
 
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 #[derive(Serialize, Clone, Default)]
 pub struct ProbeInfo {
     pub version_code: Option<String>,
@@ -47,6 +51,12 @@ pub struct ProbeInfo {
     pub invalid_entities: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub invalid_entity_samples: Vec<String>,
+    /// Number of MINSERT arrays whose row or column count exceeded `MAX_MINSERT_DIM` and was clamped.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub minsert_clamped_count: usize,
+    /// True when preflight ASCII DXF scan saw a `0 / GEODATA` record (avoids redundant full-file scans).
+    #[serde(skip)]
+    pub(crate) dxf_has_geodata_marker: bool,
 }
 
 /// Domain-registered header & custom-class probe hooks so `doc_loader` stays pure-kernel
@@ -113,54 +123,61 @@ pub(crate) fn max_expanded_entities() -> u64 {
 
 /// Upper-bound estimate of the entities produced by fully expanding every layout's INSERT /
 /// MINSERT tree (memoized per block, cycle-safe, saturating, using the unified `check_block_expand`
-/// depth & cycle guard). Cost is O(entities + blocks), running before any geometry materialization.
-pub fn estimate_expanded_entities(doc: &CadDocument) -> u64 {
+/// depth & cycle guard and the same `MAX_MINSERT_DIM` clamping applied by every expansion pipeline).
+/// Returns `(estimated_entities, clamped_minsert_count)`.
+pub(crate) fn estimate_expanded_entities_with_clamped(doc: &CadDocument) -> (u64, usize) {
     fn entity_cost(
         doc: &CadDocument,
         e: &EntityType,
         depth: usize,
-        memo: &mut HashMap<String, u64>,
+        memo: &mut HashMap<String, (u64, usize)>,
         stack: &mut Vec<String>,
-    ) -> (u64, bool) {
+    ) -> (u64, usize, bool) {
         match e {
             other if cad_kernel::is_insert(other) => {
                 let ins = cad_kernel::as_insert(other).unwrap();
-                let reps = cad_kernel::minsert_raw_cell_count(ins);
-                let (per, hit_limit) = block_cost(doc, &ins.block_name, depth, memo, stack);
+                let (rows, cols, clamped) =
+                    cad_kernel::minsert_grid_dims(ins, cad_kernel::MAX_MINSERT_DIM);
+                let reps = (rows as u64).saturating_mul(cols as u64);
+                let (per, inner_clamped, hit_limit) =
+                    block_cost(doc, &ins.block_name, depth, memo, stack);
                 let cost = 1u64
                     .saturating_add(reps.saturating_mul(per))
                     .saturating_add(ins.attributes.len() as u64);
-                (cost, hit_limit)
+                let clamped_total = usize::from(clamped).saturating_add(inner_clamped);
+                (cost, clamped_total, hit_limit)
             }
-            _ => (1, false),
+            _ => (1, 0, false),
         }
     }
     fn block_cost(
         doc: &CadDocument,
         name: &str,
         depth: usize,
-        memo: &mut HashMap<String, u64>,
+        memo: &mut HashMap<String, (u64, usize)>,
         stack: &mut Vec<String>,
-    ) -> (u64, bool) {
+    ) -> (u64, usize, bool) {
         match check_block_expand(depth, name, stack) {
             BlockExpandGuard::Allow => {}
             BlockExpandGuard::DepthExceeded | BlockExpandGuard::CycleDetected => {
-                return (1, true);
+                return (1, 0, true);
             }
-            BlockExpandGuard::EmptyName => return (0, false),
+            BlockExpandGuard::EmptyName => return (0, 0, false),
         }
         let key = name.to_ascii_lowercase();
-        if let Some(&v) = memo.get(&key) {
-            return (v, false);
+        if let Some(&(v, c)) = memo.get(&key) {
+            return (v, c, false);
         }
         stack.push(name.to_string());
         let mut total: u64 = 0;
+        let mut clamped_total: usize = 0;
         let mut any_limit = false;
         if let Some(br) = doc.block_records.get(name) {
             for &h in &br.entity_handles {
                 if let Some(be) = doc.get_entity(h) {
-                    let (c, lim) = entity_cost(doc, be, depth + 1, memo, stack);
+                    let (c, cl, lim) = entity_cost(doc, be, depth + 1, memo, stack);
                     total = total.saturating_add(c);
+                    clamped_total = clamped_total.saturating_add(cl);
                     if lim {
                         any_limit = true;
                     }
@@ -169,13 +186,14 @@ pub fn estimate_expanded_entities(doc: &CadDocument) -> u64 {
         }
         stack.pop();
         if !any_limit {
-            memo.insert(key, total);
+            memo.insert(key, (total, clamped_total));
         }
-        (total, any_limit)
+        (total, clamped_total, any_limit)
     }
-    let mut memo: HashMap<String, u64> = HashMap::new();
+    let mut memo: HashMap<String, (u64, usize)> = HashMap::new();
     let mut stack: Vec<String> = Vec::with_capacity(MAX_BLOCK_DEPTH + 1);
     let mut total: u64 = 0;
+    let mut clamped_total: usize = 0;
     for br in doc.block_records.iter() {
         let up = br.name.to_ascii_uppercase();
         if !(up.starts_with("*MODEL_SPACE") || up.starts_with("*PAPER_SPACE")) {
@@ -183,12 +201,20 @@ pub fn estimate_expanded_entities(doc: &CadDocument) -> u64 {
         }
         for &h in &br.entity_handles {
             if let Some(e) = doc.get_entity(h) {
-                let (c, _) = entity_cost(doc, e, 0, &mut memo, &mut stack);
+                let (c, cl, _) = entity_cost(doc, e, 0, &mut memo, &mut stack);
                 total = total.saturating_add(c);
+                clamped_total = clamped_total.saturating_add(cl);
             }
         }
     }
-    total
+    (total, clamped_total)
+}
+
+/// Upper-bound estimate of the entities produced by fully expanding every layout's INSERT /
+/// MINSERT tree (memoized per block, cycle-safe, saturating, using the unified `check_block_expand`
+/// depth & cycle guard). Cost is O(entities + blocks), running before any geometry materialization.
+pub fn estimate_expanded_entities(doc: &CadDocument) -> u64 {
+    estimate_expanded_entities_with_clamped(doc).0
 }
 
 /// Fail fast (before any pipeline expands blocks) when the expansion estimate exceeds the budget.
@@ -237,15 +263,19 @@ pub fn check_ole_budget(doc: &CadDocument) -> Result<(), String> {
 /// - Negative LTYPE group 73 (#864 panic via `i16 as usize` capacity overflow)
 /// - Absurd declared counts on LTYPE / ACAD_TABLE / TABLECONTENT / ACDBASSOC* (#862 / #866)
 /// - Oversized OLE2FRAME declared lengths or hex payloads (#980 / #1047)
-pub(crate) fn check_dxf_preflight_limits(path: &Path) -> Result<(), String> {
+///
+/// Uses byte-based `read_until(b'\n')` so legacy non-UTF-8 (e.g. GBK) DXF lines never truncate
+/// the scan, and returns `Ok(saw_geodata)` so downstream callers skip full-file GEODATA scans
+/// on ordinary DXF drawings.
+pub(crate) fn check_dxf_preflight_limits(path: &Path) -> Result<bool, String> {
     use std::io::{BufRead, BufReader};
 
     let f = File::open(path).map_err(|e| format!("DxfReadError: {e}"))?;
     let mut reader = BufReader::with_capacity(64 * 1024, f);
-    let mut first_line = String::new();
-    let n = reader.read_line(&mut first_line).unwrap_or(0);
-    if n == 0 || first_line.starts_with("AutoCAD Binary DXF") {
-        return Ok(());
+    let mut code_buf = Vec::with_capacity(64);
+    let n = reader.read_until(b'\n', &mut code_buf).unwrap_or(0);
+    if n == 0 || code_buf.starts_with(b"AutoCAD Binary DXF") {
+        return Ok(false);
     }
 
     let ole_limit = max_ole_bytes();
@@ -262,24 +292,29 @@ pub(crate) fn check_dxf_preflight_limits(path: &Path) -> Result<(), String> {
 
     let mut cur_kind = String::new();
     let mut cur_ole_bytes: usize = 0;
-    let mut code_line = first_line;
-    let mut val_line = String::new();
+    let mut saw_geodata = false;
+    let mut val_buf = Vec::with_capacity(256);
 
     loop {
-        val_line.clear();
-        let vn = match reader.read_line(&mut val_line) {
+        val_buf.clear();
+        let vn = match reader.read_until(b'\n', &mut val_buf) {
             Ok(v) => v,
             Err(_) => break,
         };
         if vn == 0 {
             break;
         }
-        if let Ok(code) = code_line.trim().parse::<i32>() {
-            let val = val_line.trim();
+        let code_str = std::str::from_utf8(&code_buf).unwrap_or("").trim();
+        if let Ok(code) = code_str.parse::<i32>() {
+            let val_cow = String::from_utf8_lossy(&val_buf);
+            let val = val_cow.trim();
             if code == 0 {
                 cur_kind.clear();
                 cur_kind.push_str(&val.to_ascii_uppercase());
                 cur_ole_bytes = 0;
+                if cur_kind == "GEODATA" {
+                    saw_geodata = true;
+                }
             } else if cur_kind == "LTYPE" && code == 73 {
                 if let Ok(cnt) = val.parse::<i64>() {
                     if cnt < 0 {
@@ -332,13 +367,13 @@ pub(crate) fn check_dxf_preflight_limits(path: &Path) -> Result<(), String> {
                 }
             }
         }
-        code_line.clear();
-        match reader.read_line(&mut code_line) {
+        code_buf.clear();
+        match reader.read_until(b'\n', &mut code_buf) {
             Ok(0) | Err(_) => break,
             Ok(_) => {}
         }
     }
-    Ok(())
+    Ok(saw_geodata)
 }
 
 pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
@@ -355,9 +390,11 @@ pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
 
-    if ext == "dxf" {
-        check_dxf_preflight_limits(path)?;
-    }
+    let dxf_has_geodata_marker = if ext == "dxf" {
+        check_dxf_preflight_limits(path)?
+    } else {
+        false
+    };
 
     let _reading = crate::memory_budget::reading(size, ext == "dwg")?;
     let mut preserved_auxiliary_records = None;
@@ -494,6 +531,15 @@ pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
                     _ => {}
                 }
             }
+            let (est, minsert_clamped_count) = estimate_expanded_entities_with_clamped(&doc);
+            let budget = max_expanded_entities();
+            if budget > 0 && est > budget {
+                return Err(format!(
+                    "ExpansionBudgetExceeded: block (INSERT/MINSERT) expansion would produce ~{est} entities, \
+                     above the safety budget of {budget}; the file may be a nested-block bomb. \
+                     Set MAIYULAO_CAD_MAX_EXPANDED to raise or 0 to disable."
+                ));
+            }
             let probe = ProbeInfo {
                 version_code: ver,
                 tianzheng_suspected: tz,
@@ -507,8 +553,9 @@ pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
                 diag_count,
                 invalid_entities,
                 invalid_entity_samples,
+                minsert_clamped_count,
+                dxf_has_geodata_marker,
             };
-            check_expansion_budget(&doc)?;
             check_ole_budget(&doc)?;
             Ok((doc, probe))
         }

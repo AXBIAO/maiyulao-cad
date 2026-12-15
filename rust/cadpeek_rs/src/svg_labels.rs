@@ -1682,8 +1682,7 @@ pub fn export_svg_with_font(
         w.flush()
             .map_err(|e| format!("Failed to flush SVG {}: {e}", out_path.display()))?;
         drop(w);
-        tmp_file
-            .persist(out_path)
+        crate::cache_version::persist_named_temp_with_umask(tmp_file, out_path)
             .map_err(|e| format!("Failed to finalize SVG {}: {}", out_path.display(), e.error))?;
         total_bytes
     };

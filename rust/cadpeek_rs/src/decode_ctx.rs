@@ -71,6 +71,15 @@ fn apply_private_pua_decoder(
     (raw.to_string(), false)
 }
 
+/// Normalize `path.parent()` so bare filenames (`"d.dxf"`) resolve to `"."`
+/// instead of being dropped as empty `Some("")`.
+pub(crate) fn parent_dir_or_dot(path: &Path) -> Option<&Path> {
+    match path.parent() {
+        Some(p) if p.as_os_str().is_empty() => Some(Path::new(".")),
+        other => other,
+    }
+}
+
 impl DocDecodeCtx {
     /// Build a fresh per-document decode context from `doc` and its optional on-disk `source_path`.
     pub fn from_doc(doc: &CadDocument, source_path: Option<&Path>) -> Arc<Self> {
@@ -78,8 +87,7 @@ impl DocDecodeCtx {
         let legacy_encoding = encoding_from_code_page(&code_page_name)
             .unwrap_or_else(|| LegacyEncoding::from(encoding_rs::WINDOWS_1252));
         let doc_dir = source_path
-            .and_then(|p| p.parent())
-            .filter(|d| !d.as_os_str().is_empty())
+            .and_then(parent_dir_or_dot)
             .map(Path::to_path_buf);
         let shx_registry = ShxFontRegistry::for_doc_dir(doc_dir.as_deref());
         crate::cad_trace!(

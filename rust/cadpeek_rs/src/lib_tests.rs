@@ -325,6 +325,8 @@ fn test_search_inspect_output_returns_all_table_rows_and_handles() {
         diag_count: 0,
         invalid_entities: 0,
         invalid_entity_samples: Vec::new(),
+        minsert_clamped_count: 0,
+        dxf_has_geodata_marker: false,
     };
     let out = InspectOutput {
         ok: true,
@@ -593,6 +595,8 @@ fn test_doc_cache_byte_budget_lru_eviction() {
             diag_count: 0,
             invalid_entities: 0,
             invalid_entity_samples: Vec::new(),
+            minsert_clamped_count: 0,
+            dxf_has_geodata_marker: false,
         };
         DocCacheEntry {
             canon_path: name.to_string(),

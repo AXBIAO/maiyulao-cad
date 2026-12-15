@@ -451,7 +451,9 @@ fn collect_doc_hygiene_counts(
         }
     }
 
-    let shx_reg = crate::shx_font::ShxFontRegistry::for_doc_dir(host_path.parent());
+    let shx_reg = crate::shx_font::ShxFontRegistry::for_doc_dir(
+        crate::decode_ctx::parent_dir_or_dot(host_path),
+    );
     let missing_shx_fonts =
         crate::shx_font::find_missing_shx_fonts_with_registry(doc, &shx_reg);
     DocHygieneCounts {
@@ -1602,7 +1604,8 @@ fn publish_annotation(
         return Err("InputChanged: original drawing changed during annotation".into());
     }
     check_cancelled()?;
-    path.persist(target).map_err(|e| format!("Annotation replace failed: {}", e.error))
+    crate::cache_version::persist_temp_path_with_umask(path, target)
+        .map_err(|e| format!("Annotation replace failed: {}", e.error))
 }
 
 pub fn annotate_review_dxf_rs(

@@ -351,8 +351,9 @@ fn build_geodata_info(raw: RawGeoFields, source: &'static str) -> GeoDataInfo {
     }
 }
 
-fn scan_dxf_geodata_reader<R: BufRead>(reader: R) -> Option<RawGeoFields> {
-    let mut lines = reader.lines();
+fn scan_dxf_geodata_reader<R: BufRead>(mut reader: R) -> Option<RawGeoFields> {
+    let mut code_buf = Vec::with_capacity(64);
+    let mut val_buf = Vec::with_capacity(256);
     let mut in_geodata = false;
     let mut found = false;
     let mut version: i32 = 2;
@@ -362,12 +363,18 @@ fn scan_dxf_geodata_reader<R: BufRead>(reader: R) -> Option<RawGeoFields> {
         ..Default::default()
     };
 
-    while let Some(Ok(code_line)) = lines.next() {
-        let code = code_line.trim();
-        let Some(Ok(val_line)) = lines.next() else {
+    loop {
+        code_buf.clear();
+        if reader.read_until(b'\n', &mut code_buf).unwrap_or(0) == 0 {
             break;
-        };
-        let val = val_line.trim_end_matches(&['\r', '\n'][..]);
+        }
+        val_buf.clear();
+        if reader.read_until(b'\n', &mut val_buf).unwrap_or(0) == 0 {
+            break;
+        }
+        let code = std::str::from_utf8(&code_buf).unwrap_or("").trim();
+        let val_cow = String::from_utf8_lossy(&val_buf);
+        let val = val_cow.trim_end_matches(&['\r', '\n'][..]);
         if code == "0" {
             if in_geodata {
                 break;
@@ -423,6 +430,7 @@ fn scan_dxf_geodata_reader<R: BufRead>(reader: R) -> Option<RawGeoFields> {
 }
 
 fn scan_dxf_geodata_file(path: &Path) -> Option<RawGeoFields> {
+    use std::io::{Seek, SeekFrom};
     let mut f = File::open(path).ok()?;
     let mut head = [0u8; 6];
     let n = f.read(&mut head).ok()?;
@@ -430,14 +438,14 @@ fn scan_dxf_geodata_file(path: &Path) -> Option<RawGeoFields> {
     if n >= 4 && &head[..4] == b"AC10" {
         return None;
     }
-    drop(f);
-    let file = File::open(path).ok()?;
-    scan_dxf_geodata_reader(BufReader::new(file))
+    f.seek(SeekFrom::Start(0)).ok()?;
+    scan_dxf_geodata_reader(BufReader::with_capacity(64 * 1024, f))
 }
 
-/// Extract `AcDbGeoData` metadata natively from `CadDocument` (`ObjectType::GeoData`),
-/// falling back to a direct ASCII DXF group-code scan on `raw_path` when needed.
-pub fn extract_geodata_rs(doc: &CadDocument, raw_path: Option<&Path>) -> Option<GeoDataInfo> {
+fn extract_geodata_with_georss(
+    doc: &CadDocument,
+    raw_path: Option<&Path>,
+) -> (Option<GeoDataInfo>, Option<(f64, f64)>) {
     let mut best_obj: Option<(&acadrust::objects::GeoData, usize)> = None;
     for obj in crate::iter_objects_deterministic(doc) {
         if let ObjectType::GeoData(g) = obj {
@@ -460,7 +468,8 @@ pub fn extract_geodata_rs(doc: &CadDocument, raw_path: Option<&Path>) -> Option<
             g.coordinate_system_datum.clone()
         };
         if score > 0 || !def.is_empty() {
-            return Some(build_geodata_info(
+            let georss_pt = parse_georss_point(&g.geo_rss_tag);
+            let info = build_geodata_info(
                 RawGeoFields {
                     coordinate_type: g.coordinate_type,
                     design_point: [g.design_point.x, g.design_point.y, g.design_point.z],
@@ -471,17 +480,25 @@ pub fn extract_geodata_rs(doc: &CadDocument, raw_path: Option<&Path>) -> Option<
                     geo_rss_tag: g.geo_rss_tag.clone(),
                 },
                 "acadrust_geodata",
-            ));
+            );
+            return (Some(info), georss_pt);
         }
     }
 
     if let Some(p) = raw_path {
         if let Some(raw) = scan_dxf_geodata_file(p) {
-            return Some(build_geodata_info(raw, "dxf_raw_scan"));
+            let georss_pt = parse_georss_point(&raw.geo_rss_tag);
+            return (Some(build_geodata_info(raw, "dxf_raw_scan")), georss_pt);
         }
     }
 
-    None
+    (None, None)
+}
+
+/// Extract `AcDbGeoData` metadata natively from `CadDocument` (`ObjectType::GeoData`),
+/// falling back to a direct ASCII DXF group-code scan on `raw_path` when needed.
+pub fn extract_geodata_rs(doc: &CadDocument, raw_path: Option<&Path>) -> Option<GeoDataInfo> {
+    extract_geodata_with_georss(doc, raw_path).0
 }
 
 // ---------------------------------------------------------------------------
@@ -1613,8 +1630,25 @@ fn escape_script_json(s: &str) -> String {
         .replace('\u{2029}', "\\u2029")
 }
 
+const LEAFLET_1_9_4_CSS_SRI: &str = "sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=";
+const LEAFLET_1_9_4_JS_SRI: &str = "sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=";
+
+/// Produce a portable copy of `TilePyramidOutcome` for writing into published files
+/// (`tilemap.json`, `index.html` `TILE_META`) without leaking caller host absolute paths.
+fn portable_tile_outcome(outcome: &TilePyramidOutcome) -> TilePyramidOutcome {
+    let mut copy = outcome.clone();
+    copy.out_dir = ".".to_string();
+    copy.tilemap_path = "tilemap.json".to_string();
+    copy.index_html_path = "index.html".to_string();
+    if copy.geojson_path.is_some() {
+        copy.geojson_path = Some("features.geojson".to_string());
+    }
+    copy
+}
+
 fn build_leaflet_html(outcome: &TilePyramidOutcome) -> String {
-    let meta_json_raw = serde_json::to_string(outcome).unwrap_or_else(|_| "{}".to_string());
+    let portable = portable_tile_outcome(outcome);
+    let meta_json_raw = serde_json::to_string(&portable).unwrap_or_else(|_| "{}".to_string());
     let meta_json = escape_script_json(&meta_json_raw);
     let title = escape_html_text(&format!("CAD Tile Pyramid ({}) — maiyulao-cad", outcome.mode));
     format!(
@@ -1624,7 +1658,7 @@ fn build_leaflet_html(outcome: &TilePyramidOutcome) -> String {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>{title}</title>
-<link id="leaflet-css" rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="">
+<link id="leaflet-css" rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="{css_sri}" crossorigin="">
 <style>
   html, body, #map {{ margin: 0; padding: 0; width: 100%; height: 100%; background: #14181f; font-family: system-ui, -apple-system, sans-serif; }}
   .hud {{ position: fixed; z-index: 1000; background: rgba(20, 24, 31, 0.88); color: #eef2f7; padding: 8px 12px; border-radius: 8px; font-size: 12px; border: 1px solid rgba(255,255,255,0.12); backdrop-filter: blur(6px); }}
@@ -1815,6 +1849,7 @@ const TILE_META = {meta_json};
 
   const s = document.createElement('script');
   s.src = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js';
+  s.integrity = '{js_sri}';
   s.crossOrigin = '';
   s.onload = initLeaflet;
   s.onerror = initOfflineFallback;
@@ -1824,7 +1859,9 @@ const TILE_META = {meta_json};
 </body>
 </html>
 "#,
-        min_z = outcome.min_zoom
+        min_z = outcome.min_zoom,
+        css_sri = LEAFLET_1_9_4_CSS_SRI,
+        js_sri = LEAFLET_1_9_4_JS_SRI,
     )
 }
 
@@ -2252,7 +2289,7 @@ fn export_ir_to_geojson(
     bw.flush()
         .map_err(|e| format!("flush {} failed: {e}", out_path.display()))?;
     drop(bw);
-    tmp.persist(out_path)
+    crate::cache_version::persist_named_temp_with_umask(tmp, out_path)
         .map_err(|e| format!("finalize {} failed: {}", out_path.display(), e.error))?;
     Ok(count)
 }
@@ -2361,18 +2398,10 @@ pub fn generate_tiles_with_opts_and_layers_rs(
     let max_z = max_zoom.max(min_z).min(22);
 
     let path = Path::new(path_str);
-    let (doc, _probe, _hit) = load_cached_doc(path)?;
+    let (doc, probe, _hit) = load_cached_doc(path)?;
 
-    let geodata = extract_geodata_rs(&doc, Some(path));
-    let georss_pt = geodata
-        .as_ref()
-        .and_then(|_| {
-            crate::iter_objects_deterministic(&doc).into_iter().find_map(|o| match o {
-                ObjectType::GeoData(g) => parse_georss_point(&g.geo_rss_tag),
-                _ => None,
-            })
-        })
-        .or_else(|| scan_dxf_geodata_file(path).and_then(|r| parse_georss_point(&r.geo_rss_tag)));
+    let (geodata, georss_pt) =
+        extract_geodata_with_georss(&doc, probe.dxf_has_geodata_marker.then_some(path));
 
     // Unrotated prepared layout first so geographic-degree detection works cleanly
     let raw_prepared = PreparedLayout::prepare(&doc, path, layout_arg, false, true)?;
@@ -2488,7 +2517,8 @@ pub fn generate_tiles_with_opts_and_layers_rs(
             geojson_path: Some(gj_path.to_string_lossy().into_owned()),
             feature_count: Some(feature_count),
         };
-        let json_text = serde_json::to_string_pretty(&outcome)
+        let portable = portable_tile_outcome(&outcome);
+        let json_text = serde_json::to_string_pretty(&portable)
             .map_err(|e| format!("serialize tilemap.json failed: {e}"))?;
         crate::cache_version::check_cancelled()?;
         fs::write(&tilemap_path, json_text)
@@ -2928,7 +2958,8 @@ pub fn generate_tiles_with_opts_and_layers_rs(
         feature_count: None,
     };
 
-    let mut tilemap_val = serde_json::to_value(&outcome)
+    let portable = portable_tile_outcome(&outcome);
+    let mut tilemap_val = serde_json::to_value(&portable)
         .map_err(|e| format!("serialize tilemap.json failed: {e}"))?;
     if let Some(obj) = tilemap_val.as_object_mut() {
         obj.insert(

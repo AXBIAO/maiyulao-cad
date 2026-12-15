@@ -11,7 +11,8 @@
 
 use _rust_core::cli_schema as schema;
 use _rust_core::domains::{
-    aec, attach_axis_locations_to_json, enrich_audit_json_with_domain_filtered, mcad,
+    aec, attach_axis_locations_to_json, attach_axis_locations_with_grid,
+    enrich_audit_json_with_domain_filtered_returning_grid, mcad,
 };
 
 use _rust_core::batch_frames::{
@@ -1775,7 +1776,9 @@ fn finalize_query_json(
             obj.insert("snapshot_version".into(), json!(tok));
         }
     }
-    if let Ok(cached) = load_cad_doc_cached(file) {
+    if let Some(qe) = _rust_core::scene_ir::peek_cached_query_enrich_for_file(file) {
+        v7_bridge::enrich_query_response_from_cache(val, &qe, instances, source_file, pack);
+    } else if let Ok(cached) = load_cad_doc_cached(file) {
         v7_bridge::enrich_response(val, VerbKind::Query, &cached.doc, instances, source_file, pack);
     }
     Ok(())
@@ -4224,15 +4227,20 @@ fn run() -> Result<(), String> {
                             .map_err(|e| format!("Failed serializing health result: {e}"))?;
                         let mut val = serde_json::to_value(&res)
                             .map_err(|e| format!("Failed serializing audit result: {e}"))?;
+                        let mut aec_grid = None;
                         if let Some(obj) = val.as_object_mut() {
                             obj.insert("domain".into(), json!(eff_domain));
                             obj.insert("health".into(), health_val);
-                            enrich_audit_json_with_domain_filtered(
+                            aec_grid = enrich_audit_json_with_domain_filtered_returning_grid(
                                 obj, &file, lay, !no_rotate, &eff_domain, bbox_arr, &layers,
                             )?;
                         }
                         if with_axes {
-                            attach_axis_locations_to_json(&mut val, &file, lay, !no_rotate)?;
+                            if let Some(ref grid) = aec_grid {
+                                attach_axis_locations_with_grid(&mut val, grid);
+                            } else {
+                                attach_axis_locations_to_json(&mut val, &file, lay, !no_rotate)?;
+                            }
                         }
                         layouts_data.push(val);
                     }
@@ -4322,10 +4330,11 @@ fn run() -> Result<(), String> {
                             .map_err(|e| format!("Failed serializing health result: {e}"))?;
                         let mut val = serde_json::to_value(&res)
                             .map_err(|e| format!("Failed serializing audit result: {e}"))?;
+                        let mut aec_grid = None;
                         if let Some(obj) = val.as_object_mut() {
                             obj.insert("domain".into(), json!(eff_domain));
                             obj.insert("health".into(), health_val);
-                            enrich_audit_json_with_domain_filtered(
+                            aec_grid = enrich_audit_json_with_domain_filtered_returning_grid(
                                 obj,
                                 &file,
                                 &eff_audit_layout,
@@ -4360,12 +4369,16 @@ fn run() -> Result<(), String> {
                         }
                         if json {
                             if with_axes {
-                                attach_axis_locations_to_json(
-                                    &mut val,
-                                    &file,
-                                    &eff_audit_layout,
-                                    !no_rotate,
-                                )?;
+                                if let Some(ref grid) = aec_grid {
+                                    attach_axis_locations_with_grid(&mut val, grid);
+                                } else {
+                                    attach_axis_locations_to_json(
+                                        &mut val,
+                                        &file,
+                                        &eff_audit_layout,
+                                        !no_rotate,
+                                    )?;
+                                }
                             }
                             if line_faces {
                                 use _rust_core::scene_ir::{line_faces, load_or_build_scene_with_rotate};
@@ -5114,6 +5127,8 @@ mod tests {
                 diag_count: 0,
                 invalid_entities: 0,
                 invalid_entity_samples: Vec::new(),
+                minsert_clamped_count: 0,
+                dxf_has_geodata_marker: false,
             },
             active_layout: "Model".to_string(),
             raw_layout: "Model".to_string(),

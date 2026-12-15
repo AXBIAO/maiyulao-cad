@@ -548,6 +548,18 @@ pub(super) fn extract_rooms_on_layers(
     axis_grid: Option<&AxisGrid>,
     selected: &std::collections::HashSet<String>,
 ) -> Result<VirtualRoomsReport, String> {
+    extract_rooms_on_layers_with_tarch(doc, file_str, layout_arg, auto_rotate, axis_grid, selected, None)
+}
+
+pub(super) fn extract_rooms_on_layers_with_tarch(
+    doc: &CadDocument,
+    file_str: &str,
+    layout_arg: &str,
+    auto_rotate: bool,
+    axis_grid: Option<&AxisGrid>,
+    selected: &std::collections::HashSet<String>,
+    predecoded_tarch: Option<&crate::domains::tarch::TarchDecodeReport>,
+) -> Result<VirtualRoomsReport, String> {
     let layer_states = build_layer_states(doc);
     let (raw_layout, _br_h, ents, _) = resolve_active_layout(doc, layout_arg, &layer_states)?;
     let ucs_deg = if auto_rotate {
@@ -969,8 +981,15 @@ pub(super) fn extract_rooms_on_layers(
         );
     }
 
-    // Also incorporate native TArch walls/openings if decoded
-    let tarch = decode_tarch_entities(doc);
+    // Also incorporate native TArch walls/openings if decoded (reusing caller's predecoded report when provided)
+    let owned_tarch;
+    let tarch = match predecoded_tarch {
+        Some(t) => t,
+        None => {
+            owned_tarch = decode_tarch_entities(doc);
+            &owned_tarch
+        }
+    };
     let xf_pt = |p: [f64; 2]| -> [f64; 2] {
         if do_rot {
             let (rx, ry) = rot_xy(p[0], p[1], cos_a, sin_a);

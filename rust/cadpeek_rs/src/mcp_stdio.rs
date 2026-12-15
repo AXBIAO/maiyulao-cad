@@ -10,7 +10,8 @@ use crate::batch_frames::{
     search_dir_or_catalog_rs, split_frames_export_rs, split_frames_export_with_shx_rs,
 };
 use crate::domains::{
-    aec, attach_axis_locations_to_json, enrich_audit_json_with_domain_filtered, mcad,
+    aec, attach_axis_locations_to_json, attach_axis_locations_with_grid,
+    enrich_audit_json_with_domain_filtered_returning_grid, mcad,
 };
 use crate::health_annotate::{
     annotate_review_dxf_with_strict_opts, audit_with_health, compute_health_rs,
@@ -1135,7 +1136,16 @@ fn query_with_context(args: &Value, file: &str) -> Result<Value, String> {
         if with_axes {
             attach_axis_locations_to_json(&mut val, file, layout, !no_rotate)?;
         }
-        if let Ok(cached) = load_cad_doc_cached(file) {
+        let cached_enrich = if !layout.eq_ignore_ascii_case("all") {
+            crate::scene_ir::peek_cached_query_enrich(file, layout, !no_rotate)
+        } else {
+            None
+        };
+        if let Some(ref qe) = cached_enrich {
+            v7_bridge::enrich_query_response_from_cache(
+                &mut val, qe, has_instances, source_file.as_deref(), &pack,
+            );
+        } else if let Ok(cached) = load_cad_doc_cached(file) {
             v7_bridge::enrich_response(
                 &mut val, VerbKind::Query, &cached.doc, has_instances, source_file.as_deref(), &pack,
             );
@@ -1993,6 +2003,7 @@ fn tool_cad_audit(args: &Value) -> Result<Value, String> {
             total_anomalies += res.dim_anomalies.len();
             let mut val = serde_json::to_value(&res)
                 .map_err(|e| format!("Failed serializing audit result: {e}"))?;
+            let mut aec_grid = None;
             if let Some(obj) = val.as_object_mut() {
                 let (dim_anomalies_total, dim_anomalies_truncated) =
                     truncate_json_array(obj.get_mut("dim_anomalies"), max_anomalies);
@@ -2003,12 +2014,16 @@ fn tool_cad_audit(args: &Value) -> Result<Value, String> {
                 );
                 obj.insert("domain".into(), json!(domain));
                 obj.insert("health".into(), health_val);
-                enrich_audit_json_with_domain_filtered(
+                aec_grid = enrich_audit_json_with_domain_filtered_returning_grid(
                     obj, file, lay, !no_rotate, domain, bbox_filter, &layers,
                 )?;
             }
             if with_axes {
-                attach_axis_locations_to_json(&mut val, file, lay, !no_rotate)?;
+                if let Some(ref grid) = aec_grid {
+                    attach_axis_locations_with_grid(&mut val, grid);
+                } else {
+                    attach_axis_locations_to_json(&mut val, file, lay, !no_rotate)?;
+                }
             }
             layouts_data.push(val);
         }
@@ -2067,6 +2082,7 @@ fn tool_cad_audit(args: &Value) -> Result<Value, String> {
 
     let mut val = serde_json::to_value(&res)
         .map_err(|e| format!("Failed serializing audit result: {e}"))?;
+    let mut aec_grid = None;
     if let Some(obj) = val.as_object_mut() {
         let (dim_anomalies_total, dim_anomalies_truncated) =
             truncate_json_array(obj.get_mut("dim_anomalies"), max_anomalies);
@@ -2077,7 +2093,7 @@ fn tool_cad_audit(args: &Value) -> Result<Value, String> {
         );
         obj.insert("domain".into(), json!(domain));
         obj.insert("health".into(), health_val);
-        enrich_audit_json_with_domain_filtered(
+        aec_grid = enrich_audit_json_with_domain_filtered_returning_grid(
             obj,
             file,
             eff_audit_layout,
@@ -2109,7 +2125,11 @@ fn tool_cad_audit(args: &Value) -> Result<Value, String> {
         );
     }
     if with_axes {
-        attach_axis_locations_to_json(&mut val, file, eff_audit_layout, !no_rotate)?;
+        if let Some(ref grid) = aec_grid {
+            attach_axis_locations_with_grid(&mut val, grid);
+        } else {
+            attach_axis_locations_to_json(&mut val, file, eff_audit_layout, !no_rotate)?;
+        }
     }
     if opt_bool(args, "line_faces", false) {
         let scene = crate::scene_ir::load_or_build_scene_with_rotate(file, eff_audit_layout, !no_rotate)?;

@@ -322,49 +322,87 @@ fn eval_text_host(
     cached_text: &str,
     ctx: &dyn FieldContext,
 ) -> Option<EvaluatedFieldEntry> {
-    let has_xdict = direct_xdict.is_some() || xdict_by_owner.contains_key(&host);
-    // 1. Primary path: `acadrust::fields::resolve` over `doc.fields` (skip when neither doc.fields nor xdict matches)
-    if !doc.fields.is_empty() {
-        if let Some(evaluated) = fields::resolve(doc, host, ctx) {
-            let xdict_opt = direct_xdict.or_else(|| xdict_by_owner.get(&host).copied());
-            let (field_handle, evaluator, field_code) = find_host_field_meta(doc, host, xdict_opt);
-            let changed = evaluated != cached_text;
-            return Some(EvaluatedFieldEntry {
-                host_handle: format!("{:X}", host.value()),
-                host_entity_type: entity_type.to_string(),
-                field_handle: field_handle.map(|h| format!("{:X}", h.value())),
-                cell_location: None,
-                evaluator,
-                field_code,
-                cached_text: cached_text.to_string(),
-                evaluated_text: Some(evaluated),
-                changed_from_cache: changed,
-            });
-        }
+    let xdict_opt = direct_xdict.or_else(|| xdict_by_owner.get(&host).copied());
+    // Resolve a single deterministic container handle before evaluating so both
+    // `evaluated_text` and `(field_handle, evaluator, field_code)` always come
+    // from the exact same AcDbField regardless of `doc.fields` HashMap order.
+    if let Some(field_handle) = find_deterministic_host_field_handle(doc, host, xdict_opt) {
+        let evaluated = evaluate_single_field_handle(doc, field_handle, host, ctx);
+        let (evaluator, field_code) = field_meta(doc, field_handle);
+        let changed = evaluated
+            .as_deref()
+            .is_some_and(|ev| ev != cached_text);
+        return Some(EvaluatedFieldEntry {
+            host_handle: format!("{:X}", host.value()),
+            host_entity_type: entity_type.to_string(),
+            field_handle: Some(format!("{:X}", field_handle.value())),
+            cell_location: None,
+            evaluator,
+            field_code,
+            cached_text: cached_text.to_string(),
+            evaluated_text: evaluated,
+            changed_from_cache: changed,
+        });
     }
-    if !has_xdict {
+    None
+}
+
+fn field_owner_of(doc: &CadDocument, h: Handle) -> Option<Handle> {
+    if let Some(f) = doc.fields.get(&h) {
+        return Some(f.owner);
+    }
+    match doc.objects.get(&h)? {
+        ObjectType::Dictionary(d) => Some(d.owner),
+        ObjectType::Field(f) => Some(f.owner),
+        ObjectType::Unknown { owner, .. } => Some(*owner),
+        ObjectType::Arch(object) => Some(object.owner),
+        _ => None,
+    }
+}
+
+fn field_host_of(doc: &CadDocument, field_handle: Handle) -> Option<Handle> {
+    let mut h = field_handle;
+    for _ in 0..12 {
+        let o = field_owner_of(doc, h)?;
+        if o.is_null() {
+            return None;
+        }
+        if field_owner_of(doc, o).is_none() {
+            return Some(o);
+        }
+        h = o;
+    }
+    None
+}
+
+fn find_deterministic_host_field_handle(
+    doc: &CadDocument,
+    host: Handle,
+    xdict_opt: Option<Handle>,
+) -> Option<Handle> {
+    if let Some(fh) = xdict_opt.and_then(|xh| find_acad_field_handle_from_xdict(doc, xh)) {
+        return Some(fh);
+    }
+    if doc.fields.is_empty() {
         return None;
     }
-
-    // 2. Check if entity hosts an ACAD_FIELD dictionary pointing to a FieldDef or ObjectType::Field
-    let xdict_h = direct_xdict.or_else(|| xdict_by_owner.get(&host).copied())?;
-    let field_handle = find_acad_field_handle_from_xdict(doc, xdict_h)?;
-    let evaluated = evaluate_single_field_handle(doc, field_handle, host, ctx);
-    let (evaluator, field_code) = field_meta(doc, field_handle);
-    let changed = evaluated
-        .as_deref()
-        .is_some_and(|ev| ev != cached_text);
-    Some(EvaluatedFieldEntry {
-        host_handle: format!("{:X}", host.value()),
-        host_entity_type: entity_type.to_string(),
-        field_handle: Some(format!("{:X}", field_handle.value())),
-        cell_location: None,
-        evaluator,
-        field_code,
-        cached_text: cached_text.to_string(),
-        evaluated_text: evaluated,
-        changed_from_cache: changed,
-    })
+    // Without an extension dictionary entry, choose the lowest-handle `_text`
+    // container whose owner chain terminates at `host`; fall back to lowest-handle
+    // field owned directly by `host`.
+    let mut text_containers: Vec<Handle> = doc
+        .fields
+        .iter()
+        .filter(|(fh, fd)| fd.evaluator == "_text" && field_host_of(doc, **fh) == Some(host))
+        .map(|(fh, _)| *fh)
+        .collect();
+    if let Some(min_h) = text_containers.drain(..).min_by_key(|h| h.value()) {
+        return Some(min_h);
+    }
+    doc.fields
+        .iter()
+        .filter(|(_, fd)| fd.owner == host)
+        .map(|(fh, _)| *fh)
+        .min_by_key(|h| h.value())
 }
 
 /// Evaluate a single `AcDbField` handle (including `DIESEL`, `AcVar`, `AcExpr`, `AcObjProp`,
@@ -442,24 +480,6 @@ fn find_acad_field_handle_from_xdict(doc: &CadDocument, xdict_h: Handle) -> Opti
         ObjectType::Field(_) => Some(field_dict_h),
         _ => None,
     }
-}
-
-fn find_host_field_meta(
-    doc: &CadDocument,
-    host: Handle,
-    xdict_opt: Option<Handle>,
-) -> (Option<Handle>, Option<String>, Option<String>) {
-    if let Some(fh) = xdict_opt.and_then(|xh| find_acad_field_handle_from_xdict(doc, xh)) {
-        let (eval, code) = field_meta(doc, fh);
-        return (Some(fh), eval, code);
-    }
-    // Search `doc.fields` for a field owned by host (directly or via dictionary)
-    for (fh, fd) in &doc.fields {
-        if fd.owner == host {
-            return (Some(*fh), Some(fd.evaluator.clone()), Some(fd.code.clone()));
-        }
-    }
-    (None, None, None)
 }
 
 fn field_meta(doc: &CadDocument, fh: Handle) -> (Option<String>, Option<String>) {

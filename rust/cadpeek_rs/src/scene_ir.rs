@@ -2189,6 +2189,7 @@ pub struct NormalizedScene {
     projection_errors: Vec<String>,
     /// World-space dimension protocol samples for dimensional-homogeneity `m_per_cad` resolution.
     pub dim_samples: Vec<crate::DimScaleSample>,
+    query_enrich: Option<Arc<crate::v7_bridge::CachedQueryEnrich>>,
     cached_all_loops: OnceLock<LeasedAllLoops>,
     cached_canonical: OnceLock<LeasedCanonical>,
     unavailable_canonical: OnceLock<Box<cad_kernel::CanonicalScene>>,
@@ -2204,6 +2205,10 @@ impl NormalizedScene {
                 reasons.push(reason.clone());
             }
         }
+    }
+
+    pub(crate) fn query_enrich(&self) -> Option<&Arc<crate::v7_bridge::CachedQueryEnrich>> {
+        self.query_enrich.as_ref()
     }
 
     /// Project this [`NormalizedScene`] into the domain-agnostic [`cad_kernel::CanonicalScene`]
@@ -2723,6 +2728,7 @@ pub(crate) fn load_scene_snapshot(
             &mut scene.doc_reasons, &cached.probe, blocked,
             scene.active_layout.eq_ignore_ascii_case("Model"),
         );
+        scene.query_enrich = Some(Arc::new(crate::v7_bridge::CachedQueryEnrich::from_doc(&cached.doc)));
         drop(cached);
         crate::cache_version::check_cancelled()?;
         if !deps.is_current(&key.policy) || !version.unchanged(path) {
@@ -2758,6 +2764,45 @@ pub(crate) fn load_scene_snapshot(
 /// Load (or hit [`SCENE_CACHE`]) with `auto_rotate = true`.
 pub fn load_or_build_scene(path_str: &str, layout: &str) -> Result<Arc<NormalizedScene>, String> {
     load_or_build_scene_with_rotate(path_str, layout, true)
+}
+
+/// Non-building lookup of the cached query-enrichment payload from [`SCENE_CACHE`].
+/// Used by paginated `cad_query` and CLI `query` responses to avoid falling back to
+/// `load_cad_doc_cached` (which would re-parse large drawings excluded from the document cache).
+pub fn peek_cached_query_enrich(
+    path_str: &str,
+    layout: &str,
+    auto_rotate: bool,
+) -> Option<Arc<crate::v7_bridge::CachedQueryEnrich>> {
+    let host = scene_host_path(Path::new(path_str));
+    let path = host.as_path();
+    let key = SceneKey {
+        path: path.to_string_lossy().into_owned(),
+        layout: if layout.trim().is_empty() { "auto" } else { layout }.to_owned(),
+        auto_rotate,
+        policy: crate::fidelity_ext::current_xref_sandbox_policy(path),
+    };
+    let cache = SCENE_CACHE.get()?;
+    let lru = lock_scene_cache(cache);
+    lru.entries
+        .iter()
+        .find(|s| s.key == key)
+        .and_then(|s| s.scene.query_enrich().cloned())
+}
+
+/// Non-building lookup matching any cached scene slot for `path_str` (used by CLI query
+/// finalization when layout/rotation was resolved upstream).
+pub fn peek_cached_query_enrich_for_file(
+    path_str: &str,
+) -> Option<Arc<crate::v7_bridge::CachedQueryEnrich>> {
+    let host = scene_host_path(Path::new(path_str));
+    let target = host.to_string_lossy();
+    let cache = SCENE_CACHE.get()?;
+    let lru = lock_scene_cache(cache);
+    lru.entries
+        .iter()
+        .find(|s| s.key.path == target)
+        .and_then(|s| s.scene.query_enrich().cloned())
 }
 
 /// Compute a unified snapshot token for `path` covering the host drawing, all recursively
@@ -5699,6 +5744,7 @@ fn build_scene_with_diagnostics(
         occluded_entities_count,
         calibrated_scale,
         dim_samples,
+        query_enrich: None,
         cached_all_loops: OnceLock::new(),
         cached_canonical: OnceLock::new(),
         unavailable_canonical: OnceLock::new(),

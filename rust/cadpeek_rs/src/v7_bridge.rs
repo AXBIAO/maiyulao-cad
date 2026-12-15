@@ -1812,6 +1812,73 @@ pub(crate) fn directory_graph_summary(graph: ProjectGraph, failed: usize) -> Val
 
 /// Read the unmodified response, then append only the extra fields. Query pages
 /// can contain every entity in the drawing, so never clone them for diagnostics.
+/// Precomputed document-level query enrichment payload cached on [`crate::scene_ir::NormalizedScene`]
+/// so paginated `cad_query` requests never re-parse large drawings after a scene-cache hit.
+#[derive(Clone)]
+pub struct CachedQueryEnrich {
+    pub query_summary: SceneSummaryView,
+    pub dynamic_blocks_json: Option<Value>,
+}
+
+impl CachedQueryEnrich {
+    pub fn from_doc(doc: &CadDocument) -> Self {
+        let query_summary = scene_summary(doc, None, None, Some(VerbKind::Query));
+        let dyn_blocks = extract_all_dynamic_blocks(doc);
+        let dynamic_blocks_json = if dyn_blocks.is_empty() {
+            None
+        } else {
+            serde_json::to_value(&dyn_blocks).ok()
+        };
+        Self {
+            query_summary,
+            dynamic_blocks_json,
+        }
+    }
+}
+
+/// Enrich a `query` JSON payload directly from a scene-cached [`CachedQueryEnrich`]
+/// without reloading or re-walking `CadDocument`.
+pub fn enrich_query_response_from_cache(
+    value: &mut Value,
+    cached: &CachedQueryEnrich,
+    instances: bool,
+    source_file: Option<&Path>,
+    pack: &RulePack,
+) {
+    if !value.is_object() {
+        return;
+    }
+    let mut extra = Map::new();
+    if instances {
+        if let Some(ref dyn_val) = cached.dynamic_blocks_json {
+            extra.insert("dynamic_blocks".into(), dyn_val.clone());
+        }
+    }
+    if let Some(ctx_val) = build_context_applied_json(source_file, pack) {
+        extra.insert("context_applied".into(), ctx_val);
+    }
+    let mut summary = cached.query_summary.clone();
+    if let Some(arr) = value.get("missing_shx_fonts").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                if !s.trim().is_empty() && !summary.missing_shx_fonts.iter().any(|x| x == s) {
+                    summary.missing_shx_fonts.push(s.to_string());
+                }
+            }
+        }
+    }
+    if let Some(envelope) = diagnose_scene_ambiguities_with_pack(VerbKind::Query, &summary, pack)
+        .filter(|env| !env.questions.is_empty())
+    {
+        if let Ok(env_val) = serde_json::to_value(&envelope) {
+            extra.insert("elicitation".into(), env_val);
+        }
+    }
+    if let Some(obj) = value.as_object_mut() {
+        obj.extend(extra);
+    }
+}
+
 pub fn enrich_response(
     value: &mut Value,
     verb: VerbKind,

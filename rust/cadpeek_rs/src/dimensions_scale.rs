@@ -1599,6 +1599,7 @@ impl DegradedReasonKind {
         } else if raw.contains("scene_entity_limit_truncated")
             || raw.contains("block_depth_truncated")
             || raw.starts_with("block_cycle_refs(")
+            || raw.starts_with("minsert_grid_clamped(")
         {
             Self::SceneTruncated
         } else if raw.contains("conic_overlay_point_budget") {
@@ -1709,6 +1710,12 @@ pub(crate) fn append_doc_degraded_reasons(
             reasons.push(tag);
         }
     }
+    if probe.minsert_clamped_count > 0 {
+        let tag = format!("minsert_grid_clamped({})", probe.minsert_clamped_count);
+        if !reasons.iter().any(|r| r == &tag) {
+            reasons.push(tag);
+        }
+    }
 }
 
 /// Append document-level DWG failsafe-recovery and **active-scene** XREF sandbox-block
@@ -1736,6 +1743,12 @@ pub(crate) fn append_scene_doc_degraded_reasons(
     }
     if blocked_active > 0 {
         let tag = DegradedReasonKind::XrefBlockedBySandbox.format_with_count(blocked_active);
+        if !reasons.iter().any(|r| r == &tag) {
+            reasons.push(tag);
+        }
+    }
+    if probe.minsert_clamped_count > 0 {
+        let tag = format!("minsert_grid_clamped({})", probe.minsert_clamped_count);
         if !reasons.iter().any(|r| r == &tag) {
             reasons.push(tag);
         }
