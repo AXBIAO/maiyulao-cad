@@ -242,6 +242,8 @@ maiyulao-cad query drawing.dwg --instances --block "DOOR*" --json
 maiyulao-cad query drawing.dwg --like-bbox 100,200,150,250 --json
 
 # 3. 工程算量导出 CSV / 提取闭合房间净面积（按 1 个图纸单位修补间隙）
+maiyulao-cad measure drawing.dwg --only blocks --json
+maiyulao-cad measure drawing.dwg --layout Model --only lengths --json
 maiyulao-cad measure drawing.dwg --csv-dir ./bom_csv --json
 maiyulao-cad measure drawing.dwg --loops --min-area 1.0 --gap-tol 1.0 --json
 
@@ -271,6 +273,12 @@ maiyulao-cad annotate drawing.dwg -o reviewed.dwg --note "1200,850,核对梁高�
 [详图样例](examples/detail-sheet.json) 演示了带孔实体填充、椭圆、样条、多行文字、命名尺寸样式和布局视口。用 `annotate --create examples/detail-sheet.json -o detail.dwg --json` 建图，再用 `render detail.dwg --layout "Detail Sheet" -o detail.jpg` 查看纸空间。
 
 要单独移动其中一扇门，先用 `query apartment.dwg --instances --layout Model --no-rotate --json` 获取版本、句柄和原始块名，再按指南生成 `moves.json`，执行 `annotate apartment.dwg --edit moves.json -o moved.dwg --json`。输出须为同格式新文件。仅图块移动，墙洞和尺寸保持原位，需渲染复核。
+
+### 重复算量
+
+只统计图块用 `--only blocks`，只统计模型空间线长用 `--layout Model --only lengths`。两者都跳过闭环求解。MCP 的 `cad_measure` 接受相同的 `only` 值。同一进程内，先做一次默认的完整模型算量，后续查询可复用闭环和分层面积。更换单位或比例尺只需重新换算。图层、区域、吸附间隙和非默认可见性会独立计算。
+
+要让多次 CLI 调用共享结果，可设置 `export CADPEEK_MEASURE_CACHE_DIR="$HOME/.cache/maiyulao-cad"`。请使用私有目录，缓存文件包含原始 JSON。单布局的完整汇总和闭环 JSON 会按命令参数、构建版本、项目设置、主图和外部参照校验。最多保留 32 份，每份最多 4 MiB。降级结果、CSV 导出和保存设置会跳过缓存。取消设置即可停用，删除该目录下的 `measure-v1` 可清空缓存。
 
 ### Python SDK（超薄 PyO3 原生绑定）
 ```python

@@ -126,6 +126,242 @@ pub fn stats_impl_with_gap_tol(
     )
 }
 
+struct LyAcc {
+    entity_count: usize,
+    total_length: f64,
+    closed_area: f64,
+    types: BTreeMap<String, usize>,
+}
+
+struct Quantities<'a> {
+    by_block: Vec<BlockStatRow>,
+    layers: HashMap<String, LyAcc>,
+    vis_entities: usize,
+    total_inserts: usize,
+    total_length: f64,
+    skipped_nonfinite_len: usize,
+    xclip: Option<scene_ir::source::ModelClipTotals<'a>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_quantities<'a>(
+    scene: &'a scene_ir::NormalizedScene,
+    effective_layout: &str,
+    layer_set: &HashSet<String>,
+    norm_region: Option<[f64; 4]>,
+    include_nonplot_layers: bool,
+    include_occluded: bool,
+    ps_breakdown: Option<&scene_ir::PaperSpaceMeasureBreakdown>,
+    only: Option<&str>,
+) -> Result<Quantities<'a>, String> {
+    let is_paperspace = !effective_layout.eq_ignore_ascii_case("Model");
+    struct BlkAcc {
+        count: usize,
+        layers: HashSet<String>,
+        dynamic_count: usize,
+        sample_attribs: Vec<BTreeMap<String, String>>,
+    }
+    let mut blk_map: HashMap<String, BlkAcc> = HashMap::new();
+    let mut ly_map: HashMap<String, LyAcc> = HashMap::new();
+    let mut vis_entities = 0usize;
+    let mut total_inserts = 0usize;
+    let mut total_length = 0.0_f64;
+    let mut skipped_nonfinite_len = 0usize;
+
+    let intersects_nb = |bb: [f64; 4]| -> bool {
+        if let Some(nb) = norm_region {
+            bb[2] >= nb[0] && bb[0] <= nb[2] && bb[3] >= nb[1] && bb[1] <= nb[3]
+        } else {
+            true
+        }
+    };
+
+    let length_policy = scene_ir::length::LengthPolicy {
+        include_nonplot: include_nonplot_layers,
+        explicit_layer: !layer_set.is_empty(),
+        include_occluded,
+        bounds: norm_region,
+    };
+    let mut xclip = scene_ir::source::ModelClipTotals::new(scene, length_policy);
+    let entities = if only == Some("blocks") { &[][..] } else { &scene.entities[..] };
+    for ent in entities {
+        if !layer_set.is_empty() && !layer_set.contains(&ent.layer.to_ascii_lowercase()) {
+            continue;
+        }
+        if !intersects_nb(ent.bbox) {
+            continue;
+        }
+        let elen = if is_paperspace {
+            if let Some(ps) = ps_breakdown {
+                if ent.etype == "VIEWPORT" || ps.paper_clip_handles.contains(&ent.handle) {
+                    continue;
+                }
+                if !ent.space.eq_ignore_ascii_case(effective_layout) {
+                    // Keep a zero-valued row for viewport-only layouts for API compatibility.
+                    if ps.paper_layer_lengths.is_empty() && ps.paper_rows.is_empty() {
+                        ly_map.entry(ent.layer.clone()).or_insert_with(|| LyAcc {
+                            entity_count: 0, total_length: 0., closed_area: 0., types: BTreeMap::new(),
+                        });
+                    }
+                    continue;
+                }
+            }
+            // Only native paper lengths from the breakdown may enter the layer totals.
+            if !include_occluded && ent.occluded_by_wipeout {
+                continue;
+            }
+            0.0
+        } else {
+            let contribution = length_policy.contribution(&scene.layers, ent);
+            if let Some(totals) = &mut xclip {
+                totals.add(ent, contribution)?;
+            }
+            match contribution.reason {
+                scene_ir::length::LengthReason::Occluded => continue,
+                scene_ir::length::LengthReason::InvalidLength => skipped_nonfinite_len += 1,
+                _ => {}
+            }
+            contribution.length
+        };
+        vis_entities += 1;
+        total_length += elen;
+        let lacc = ly_map.entry(ent.layer.clone()).or_insert_with(|| LyAcc {
+            entity_count: 0,
+            total_length: 0.0,
+            closed_area: 0.0,
+            types: BTreeMap::new(),
+        });
+        lacc.entity_count += 1;
+        lacc.total_length += elen;
+        *lacc.types.entry(ent.etype.clone()).or_insert(0) += 1;
+    }
+
+    if let Some(bd) = ps_breakdown {
+        for (ly_name, acc) in &mut ly_map {
+            acc.total_length = bd.paper_layer_lengths.get(ly_name).copied().unwrap_or_default();
+        }
+    }
+
+    let instances = if only == Some("lengths") { &[][..] } else { &scene.block_instances[..] };
+    for bi in instances {
+        if is_paperspace && !bi.space.eq_ignore_ascii_case(effective_layout) {
+            continue;
+        }
+        if !layer_set.is_empty() && !layer_set.contains(&bi.layer.to_ascii_lowercase()) {
+            continue;
+        }
+        if !intersects_nb(bi.bbox) {
+            continue;
+        }
+        total_inserts += 1;
+        let is_dyn = bi.is_dynamic_block
+            || bi.block_name.starts_with("*U")
+            || bi.raw_block_name.starts_with("*U");
+        let bacc = blk_map.entry(bi.block_name.clone()).or_insert_with(|| BlkAcc {
+            count: 0,
+            layers: HashSet::new(),
+            dynamic_count: 0,
+            sample_attribs: Vec::new(),
+        });
+        bacc.count += 1;
+        bacc.layers.insert(bi.layer.clone());
+        if is_dyn {
+            bacc.dynamic_count += 1;
+        }
+        if !bi.attribs.is_empty() && bacc.sample_attribs.len() < 5 {
+            bacc.sample_attribs.push(bi.attribs.as_ref().clone());
+        }
+    }
+
+    let mut by_block: Vec<BlockStatRow> = blk_map
+        .into_iter()
+        .map(|(block, acc)| {
+            let mut layers: Vec<String> = acc.layers.into_iter().collect();
+            layers.sort();
+            let canonical_block = if acc.dynamic_count > 0 && !block.starts_with("*U") {
+                Some(block.clone())
+            } else {
+                None
+            };
+            BlockStatRow {
+                block,
+                canonical_block,
+                count: acc.count,
+                layers,
+                dynamic_count: acc.dynamic_count,
+                sample_attribs: acc.sample_attribs,
+            }
+        })
+        .collect();
+    by_block.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.block.cmp(&b.block)));
+
+    Ok(Quantities {
+        by_block, layers: ly_map, vis_entities, total_inserts, total_length,
+        skipped_nonfinite_len, xclip,
+    })
+}
+
+/// Narrow projections never emit zero-valued placeholders for unrequested areas.
+#[allow(clippy::too_many_arguments)]
+pub fn measure_only(
+    path: &str, layout: &str, rotate: bool, layers: &[String],
+    bbox: Option<(f64, f64, f64, f64)>, unit: Option<&str>, scale: Option<f64>,
+    nonplot: bool, occluded: bool, only: &str,
+) -> Result<serde_json::Value, String> {
+    use serde_json::json;
+    if !matches!(only, "blocks" | "lengths") {
+        return Err("InvalidArgs: only must be blocks or lengths".into());
+    }
+    parse_explicit_unit_to_meters(unit)?;
+    let factor = scale.unwrap_or(1.);
+    if !factor.is_finite() || factor <= 0. {
+        return Err("InvalidScale: --scale must be finite and > 0".into());
+    }
+    let bounds = bbox.map(crate::error_classify::validate_region_bbox).transpose()?;
+    let (doc, _, version) = crate::doc_loader::load_versioned_doc(path, None)?;
+    let (active, reason, _) = resolve_measure_layout_with_reason(
+        &doc.doc, layout, &build_layer_states(&doc.doc),
+    )?;
+    if only == "lengths" && !active.eq_ignore_ascii_case("Model") {
+        return Err("InvalidArgs: lengths requires Model. Use full measure for paper and viewport lengths".into());
+    }
+    let scene = scene_ir::load_scene_snapshot(path, &active, rotate, Some((&doc, version)))?;
+    let filter = layers.iter().flat_map(|s| s.split(',')).map(str::trim)
+        .filter(|s| !s.is_empty()).map(str::to_ascii_lowercase).collect();
+    let q = collect_quantities(&scene, &active, &filter, bounds, nonplot, occluded, None, Some(only))?;
+    let reasons = scene.quantity_degradations();
+    let mut out = json!({
+        "ok":true, "only":only, "active_layout":scene.active_layout,
+        "layout_selection_reason":reason, "units":scene.units, "units_source":scene.units.units_source,
+        "degraded":!reasons.is_empty(), "degraded_reasons":reasons,
+        "depth_truncated_count":scene.depth_truncated_count, "cycle_refs_count":scene.cycle_refs_count,
+        "invalid_entities_skipped":scene.invalid_entities_skipped + q.skipped_nonfinite_len,
+    });
+    if only == "blocks" {
+        out["total_inserts"] = json!(q.total_inserts);
+        out["by_block"] = json!(q.by_block);
+    } else {
+        let mut rows: Vec<_> = q.layers.into_iter().collect();
+        rows.sort_by(|(a,x),(b,y)| y.entity_count.cmp(&x.entity_count).then_with(|| a.cmp(b)));
+        out["total_visible_entities"] = json!(q.vis_entities);
+        out["total_linear_length"] = json!(round_sig12(q.total_length * factor));
+        out["by_layer"] = serde_json::Value::Array(rows.into_iter().map(|(layer,row)| json!({
+            "layer":layer, "entity_count":row.entity_count,
+            "total_length":round_sig12(row.total_length * factor), "types":row.types,
+        })).collect());
+        if let Some(totals) = q.xclip {
+            let mut clip = totals.finish(None, factor, None, crate::has_doc_completeness_degradation(&reasons))?;
+            if let Some(obj) = clip.as_object_mut() {
+                obj.retain(|k, _| !k.contains("area"));
+            }
+            out["xclip"] = clip;
+        }
+        if scale.is_some() { out["measure_scale"] = json!(factor); }
+        if let Some(u) = unit { out["measure_unit"] = json!(u.trim()); }
+    }
+    Ok(out)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn stats_impl_with_all_opts(
     path_str: &str,
@@ -188,7 +424,7 @@ pub fn stats_impl_with_all_opts(
             &cached.doc, &effective_layout, &scene, &layers_vec, norm_region,
             include_nonplot_layers, include_occluded, unit_arg, scale_arg, gap_tol,
         )?;
-        (Some(bd), native)
+        (Some(bd), std::borrow::Cow::Owned(native))
     } else {
         (None, crate::scene_ir::compute_closed_loops_with_all_opts(
             &scene, &layers_vec, norm_region, gap_tol, include_nonplot_layers, include_occluded,
@@ -196,131 +432,19 @@ pub fn stats_impl_with_all_opts(
     };
     drop(cached);
 
-    struct BlkAcc {
-        count: usize,
-        layers: HashSet<String>,
-        dynamic_count: usize,
-        sample_attribs: Vec<BTreeMap<String, String>>,
-    }
-    struct LyAcc {
-        entity_count: usize,
-        total_length: f64,
-        closed_area: f64,
-        types: BTreeMap<String, usize>,
-    }
-
-    let mut blk_map: HashMap<String, BlkAcc> = HashMap::new();
-    let mut ly_map: HashMap<String, LyAcc> = HashMap::new();
-    let mut vis_entities = 0usize;
-    let mut total_inserts = 0usize;
-    let mut total_length = 0.0_f64;
-    let mut skipped_nonfinite_len = 0usize;
-
-    let intersects_nb = |bb: [f64; 4]| -> bool {
-        if let Some(nb) = norm_region {
-            bb[2] >= nb[0] && bb[0] <= nb[2] && bb[3] >= nb[1] && bb[1] <= nb[3]
-        } else {
-            true
-        }
-    };
-
-    let length_policy = scene_ir::length::LengthPolicy {
-        include_nonplot: include_nonplot_layers,
-        explicit_layer: !layer_set.is_empty(),
-        include_occluded,
-        bounds: norm_region,
-    };
-    let mut xclip = scene_ir::source::ModelClipTotals::new(&scene, length_policy);
-    for ent in &scene.entities {
-        if !layer_set.is_empty() && !layer_set.contains(&ent.layer.to_ascii_lowercase()) {
-            continue;
-        }
-        if !intersects_nb(ent.bbox) {
-            continue;
-        }
-        let elen = if is_paperspace {
-            if let Some(ps) = &ps_breakdown {
-                if ent.etype == "VIEWPORT" || ps.paper_clip_handles.contains(&ent.handle) {
-                    continue;
-                }
-                if !ent.space.eq_ignore_ascii_case(&effective_layout) {
-                    // Keep a zero-valued row for viewport-only layouts for API compatibility.
-                    if ps.paper_layer_lengths.is_empty() && ps.paper_rows.is_empty() {
-                        ly_map.entry(ent.layer.clone()).or_insert_with(|| LyAcc {
-                            entity_count: 0, total_length: 0., closed_area: 0., types: BTreeMap::new(),
-                        });
-                    }
-                    continue;
-                }
-            }
-            // Only native paper lengths from the breakdown may enter the layer totals.
-            if !include_occluded && ent.occluded_by_wipeout {
-                continue;
-            }
-            0.0
-        } else {
-            let contribution = length_policy.contribution(&scene.layers, ent);
-            if let Some(totals) = &mut xclip {
-                totals.add(ent, contribution)?;
-            }
-            match contribution.reason {
-                scene_ir::length::LengthReason::Occluded => continue,
-                scene_ir::length::LengthReason::InvalidLength => skipped_nonfinite_len += 1,
-                _ => {}
-            }
-            contribution.length
-        };
-        vis_entities += 1;
-        total_length += elen;
-        let lacc = ly_map.entry(ent.layer.clone()).or_insert_with(|| LyAcc {
-            entity_count: 0,
-            total_length: 0.0,
-            closed_area: 0.0,
-            types: BTreeMap::new(),
-        });
-        lacc.entity_count += 1;
-        lacc.total_length += elen;
-        *lacc.types.entry(ent.etype.clone()).or_insert(0) += 1;
-    }
-
-    for (ly_name, acc) in &mut ly_map {
-        if let Some(bd) = &ps_breakdown {
-            acc.total_length = bd.paper_layer_lengths.get(ly_name).copied().unwrap_or_default();
-        }
-        if let Some(&net) = loop_summary.by_layer_net_area.get(&ly_name.to_ascii_lowercase()) {
-            acc.closed_area = net;
+    let mut totals = collect_quantities(
+        &scene, &effective_layout, &layer_set, norm_region, include_nonplot_layers,
+        include_occluded, ps_breakdown.as_ref(), None,
+    )?;
+    for (name, row) in &mut totals.layers {
+        if let Some(&net) = loop_summary.by_layer_net_area.get(&name.to_ascii_lowercase()) {
+            row.closed_area = net;
         }
     }
-
-    for bi in &scene.block_instances {
-        if is_paperspace && !bi.space.eq_ignore_ascii_case(&effective_layout) {
-            continue;
-        }
-        if !layer_set.is_empty() && !layer_set.contains(&bi.layer.to_ascii_lowercase()) {
-            continue;
-        }
-        if !intersects_nb(bi.bbox) {
-            continue;
-        }
-        total_inserts += 1;
-        let is_dyn = bi.is_dynamic_block
-            || bi.block_name.starts_with("*U")
-            || bi.raw_block_name.starts_with("*U");
-        let bacc = blk_map.entry(bi.block_name.clone()).or_insert_with(|| BlkAcc {
-            count: 0,
-            layers: HashSet::new(),
-            dynamic_count: 0,
-            sample_attribs: Vec::new(),
-        });
-        bacc.count += 1;
-        bacc.layers.insert(bi.layer.clone());
-        if is_dyn {
-            bacc.dynamic_count += 1;
-        }
-        if !bi.attribs.is_empty() && bacc.sample_attribs.len() < 5 {
-            bacc.sample_attribs.push(bi.attribs.as_ref().clone());
-        }
-    }
+    let Quantities {
+        by_block, layers: ly_map, vis_entities, total_inserts, total_length,
+        skipped_nonfinite_len, xclip,
+    } = totals;
 
     let area_scale = s_mult * s_mult;
     let total_net_area_raw = loop_summary.total_net_area.map(|a| a * area_scale);
@@ -405,28 +529,6 @@ pub fn stats_impl_with_all_opts(
     } else {
         None
     };
-    let mut by_block: Vec<BlockStatRow> = blk_map
-        .into_iter()
-        .map(|(block, acc)| {
-            let mut layers: Vec<String> = acc.layers.into_iter().collect();
-            layers.sort();
-            let canonical_block = if acc.dynamic_count > 0 && !block.starts_with("*U") {
-                Some(block.clone())
-            } else {
-                None
-            };
-            BlockStatRow {
-                block,
-                canonical_block,
-                count: acc.count,
-                layers,
-                dynamic_count: acc.dynamic_count,
-                sample_attribs: acc.sample_attribs,
-            }
-        })
-        .collect();
-    by_block.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.block.cmp(&b.block)));
-
     let default_layer_certainty = if loop_summary.total_net_area.is_none() {
         loop_summary.area_certainty
     } else {
@@ -521,9 +623,9 @@ pub fn stats_impl_with_all_opts(
             hatch_area,
             loop_summary.loops_incomplete,
             loop_summary.degraded,
-            loop_summary.degraded_reasons,
+            loop_summary.degraded_reasons.clone(),
             loop_summary.area_certainty,
-            loop_summary.excluded_nonplot_layers,
+            loop_summary.excluded_nonplot_layers.clone(),
             total_net_area_m2,
             total_net_area_m2_declared,
             calibrated_scale,

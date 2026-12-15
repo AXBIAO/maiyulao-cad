@@ -802,6 +802,7 @@ const MEASURE_ARGS: &[ArgSpec] = &[
     flg("block", "--block", None, ArgType::String, false, None, &[], "Optional block name substring filter when instances=true"),
     flg("loops", "--loops", None, ArgType::Boolean, false, Some("false"), &[], "Extract individual closed planar polygon loops with area_m2 and contained_texts"),
     flg("line_faces", "--line-faces", None, ArgType::Boolean, false, Some("false"), &[], "Single-layout LINE faces in scene XY before gap repair, hole deduction and area filters. Use loops for edge sources. CLI requires JSON."),
+    flg("only", "--only", None, ArgType::String, false, None, &["blocks", "lengths"], "Skip area solving and return grouped blocks or Model lengths for one layout",),
     flg("mixed_faces", "--mixed-faces", None, ArgType::Boolean, false, Some("false"), &[], "Compare current and source-curve faces in bounded single-layout partitions before gap repair and area rules. CLI requires JSON."),
     flg("min_area", "--min-area", None, ArgType::Number, false, Some("0.0"), &[], "Minimum polygon area in CAD squared units when loops=true"),
     flg_cli_only("no_vertices", "--no-vertices", None, ArgType::Boolean, false, Some("false"), &[], "Omit polygon vertex coordinates from --loops output"),

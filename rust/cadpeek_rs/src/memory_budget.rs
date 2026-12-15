@@ -73,7 +73,6 @@ impl Lease {
         }
     }
 
-    #[cfg(test)]
     fn try_new_on(
         total: &'static AtomicUsize,
         shared: &'static AtomicUsize,
@@ -237,6 +236,14 @@ fn claim_with_eviction(stage: &str, bytes: usize) -> Result<(), String> {
     Err(format!(
         "ResourceLimitExceeded: {stage} needs ~{bytes} bytes, {busy} reserved, {limit} available budget"
     ))
+}
+
+/// Charge an optional scene view without evicting its own scene or other documents.
+pub(crate) fn try_shared(bytes: usize) -> Option<Lease> {
+    if crate::mcp_stdio::request_cancelled() {
+        return None;
+    }
+    Lease::try_new_on(&TOTAL_RESERVED, &SHARED_LIVE, bytes, effective_limit()).ok()
 }
 
 /// Optional acceleration must not evict shared documents or fonts.

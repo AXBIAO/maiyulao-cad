@@ -1698,6 +1698,14 @@ fn tool_cad_measure(args: &Value) -> Result<Value, String> {
 }
 
 fn measure_with_context(args: &Value, file: &str) -> Result<Value, String> {
+    let only = opt_str(args, "only");
+    if args.get("only").is_some() && (only.is_none()
+        || ["loops","instances","line_faces","mixed_faces"].iter().any(|k| opt_bool(args, k, false))
+        || ["csv_dir","gap_tol","block","block_filter","source"].iter().any(|k| args.get(*k).is_some())
+        || opt_str(args,"layout").is_some_and(|l| l.eq_ignore_ascii_case("all")))
+    {
+        return Err("InvalidArgs: only requires a single layout without other measurement modes".into());
+    }
     if args.get("source").is_some() {
         return source_action(args, crate::scene_ir::source::Action::Measure);
     }
@@ -1731,7 +1739,19 @@ fn measure_with_context(args: &Value, file: &str) -> Result<Value, String> {
         }
     }
 
-    let mut val = if opt_bool(&eff_args, "loops", false) {
+    let mut val = if let Some(mode) = only {
+        let layout = opt_str(args, "layout").unwrap_or("auto");
+        let rotate = !opt_bool(args, "no_rotate", false);
+        let mut layers = opt_string_list(args, "layers");
+        if layers.is_empty() { layers = opt_string_list(args, "layer"); }
+        let cached = load_cad_doc_cached(file)?;
+        let active = crate::resolve_measure_layout_with_reason(
+            &cached.doc, layout, &crate::build_layer_states(&cached.doc),
+        )?.0;
+        let bounds = resolve_bbox_or_norm_cached_opts(args, file, &active, rotate, true)?;
+        crate::measure_only(file, layout, rotate, &layers, bounds, eff_unit, eff_scale,
+            opt_bool(args, "include_nonplot_layers", false), opt_bool(args, "include_occluded", false), mode)?
+    } else if opt_bool(&eff_args, "loops", false) {
         tool_cad_loops(&eff_args)?
     } else {
         run_stats_or_instances_tool(&eff_args, 200)?

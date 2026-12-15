@@ -114,7 +114,7 @@ pub(crate) mod titleblock_tables;
 pub(crate) use titleblock_tables::*;
 pub(crate) mod measure_search;
 pub(crate) use measure_search::*;
-pub use measure_search::{stats_impl, stats_impl_with_measure_opts, stats_impl_with_full_opts, stats_impl_with_gap_tol, stats_impl_with_all_opts, SearchHit, SearchEntityItem, SearchOutput, search_inspect_output_filtered_paged, search_inspect_output_paged, search_inspect_output, search_file_rs_filtered_paged, search_file_rs_paged, search_file_rs};
+pub use measure_search::{measure_only, stats_impl, stats_impl_with_measure_opts, stats_impl_with_full_opts, stats_impl_with_gap_tol, stats_impl_with_all_opts, SearchHit, SearchEntityItem, SearchOutput, search_inspect_output_filtered_paged, search_inspect_output_paged, search_inspect_output, search_file_rs_filtered_paged, search_file_rs_paged, search_file_rs};
 
 #[cfg(feature = "python")]
 mod pyo3_bindings;
