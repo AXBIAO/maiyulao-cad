@@ -716,6 +716,7 @@ fn resolve_lineweight_mm_x100(
 // ============================================================================
 
 struct RichBuildCtx<'a> {
+    curves: crate::curve_cache::CurveCache,
     doc: &'a CadDocument,
     decode_ctx: Arc<crate::decode_ctx::DocDecodeCtx>,
     parent_path: &'a Path,
@@ -2050,7 +2051,7 @@ impl<'a> RichBuildCtx<'a> {
                     });
                 } else {
                     let steps = ((r_px * TAU / 3.0).ceil() as usize).clamp(12, 72);
-                    let pts = arc.samples(steps, false).map(Into::into).collect();
+                    let pts = self.curves.samples(arc, steps, false);
                     self.emit_polyline_with_linetype(
                         pts,
                         true,
@@ -2073,7 +2074,7 @@ impl<'a> RichBuildCtx<'a> {
                     return self.skip_entity(e, "subpixel");
                 }
                 let steps = ((arc_px / 3.0).ceil() as usize).clamp(6, 64);
-                let pts = arc.samples(steps, true).map(Into::into).collect();
+                let pts = self.curves.samples(arc, steps, true);
                 self.emit_polyline_with_linetype(
                     pts,
                     false,
@@ -2091,7 +2092,7 @@ impl<'a> RichBuildCtx<'a> {
                 };
                 let radius = arc.u.0.hypot(arc.u.1).max(arc.v.0.hypot(arc.v.1));
                 let steps = ((radius * arc.sweep * self.px_per_unit / 3.0).ceil() as usize).clamp(12, 72);
-                let pts = arc.samples(steps, !arc.full()).map(Into::into).collect();
+                let pts = self.curves.samples(arc, steps, !arc.full());
                 self.emit_polyline_with_linetype(
                     pts,
                     arc.full(),
@@ -2104,11 +2105,11 @@ impl<'a> RichBuildCtx<'a> {
                 );
             }
             EntityType::Spline(sp) => {
-                if let Ok(trace) = crate::curves::trace_spline(sp, |p| world.transform_point(p)) {
-                    for part in trace.parts {
-                        if part.points.len() >= 2 {
+                if let Ok(parts) = self.curves.splines().display_parts(sp, |p| world.transform_point(p)) {
+                    for points in parts {
+                        if points.len() >= 2 {
                             let wpts: Vec<[f64; 2]> =
-                                part.points.into_iter().map(|p| [p.x, p.y]).collect();
+                                points.into_iter().map(|p| [p.x, p.y]).collect();
                             self.emit_polyline_with_linetype(
                                 wpts,
                                 false,
@@ -3911,6 +3912,7 @@ fn normalize_layout<'a>(
     };
 
     let mut ctx = RichBuildCtx {
+        curves: Default::default(),
         doc,
         decode_ctx,
         parent_path,

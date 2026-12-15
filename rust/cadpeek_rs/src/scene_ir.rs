@@ -917,7 +917,7 @@ fn compute_hatch_area_by_style(
     overlay_components(rings, style).0
 }
 
-fn conic_geometry(arc: crate::transform::ProjectedArc) -> Option<SceneEntity> {
+fn conic_geometry(arc: crate::transform::ProjectedArc, cache: &mut crate::curve_cache::CurveCache) -> Option<SceneEntity> {
     let (x0, y0, x1, y1) = arc.bbox()?;
     let bbox = [x0, y0, x1, y1];
     let radius = arc.u.0.hypot(arc.u.1).max(arc.v.0.hypot(arc.v.1));
@@ -926,7 +926,7 @@ fn conic_geometry(arc: crate::transform::ProjectedArc) -> Option<SceneEntity> {
     }
     let closed = arc.full();
     let steps = adaptive_arc_steps(arc.sweep, radius);
-    let pts = arc.samples(steps, !closed).map(|(x, y)| [x, y]).collect();
+    let pts = cache.samples(arc, steps, !closed);
     let metric = ArcMetric::xy(arc.u, arc.v);
     let (length, area, seg_curvatures) = if closed {
         (metric.length(arc.start, TAU), PI * arc.det().abs(), Vec::new())
@@ -3416,7 +3416,7 @@ impl<'a> BuildCtx<'a> {
                     EntityType::Ellipse(el) => m.project_ellipse(el),
                     _ => unreachable!(),
                 }?;
-                let geometry = conic_geometry(arc)?;
+                let geometry = conic_geometry(arc, &mut self.definitions.curves)?;
                 let bbox = geometry.bbox;
                 let rotation_deg = if matches!(e, EntityType::Ellipse(_)) {
                     arc.u.1.atan2(arc.u.0).to_degrees()
@@ -3433,22 +3433,22 @@ impl<'a> BuildCtx<'a> {
                 return Some(bbox);
             }
             EntityType::Spline(sp) => {
-                let xy = || crate::curves::trace_spline(sp, |p| {
+                let xy = |plans: &mut crate::curves::SplinePlans| plans.trace(sp, |p| {
                     let (x, y) = project(p);
                     acadrust::types::Vector3::new(x, y, 0.0)
                 });
                 let traced = if space == self.native_space {
-                    match crate::curves::trace_placed_spline(sp, world) {
+                    match self.definitions.curves.splines().placed(sp, world) {
                         Ok((trace, controls)) => {
                             *placed_parts = Some(controls);
                             Ok(trace)
                         }
                         // A vertical overflow need not invalidate a finite XY projection.
-                        Err("spline_nonfinite") => xy(),
+                        Err("spline_nonfinite") => xy(self.definitions.curves.splines()),
                         Err(reason) => Err(reason),
                     }
                 } else {
-                    xy()
+                    xy(self.definitions.curves.splines())
                 };
                 let trace = match traced {
                     Ok(trace) => trace,
@@ -4020,7 +4020,7 @@ impl<'a> BuildCtx<'a> {
                         if crate::mcp_stdio::request_cancelled() {
                             return None;
                         }
-                        let Some(geometry) = m.project_ellipse(el).and_then(conic_geometry) else {
+                        let Some(geometry) = m.project_ellipse(el).and_then(|arc| conic_geometry(arc, &mut self.definitions.curves)) else {
                             self.invalid_entities_skipped += 1;
                             continue;
                         };
@@ -10171,7 +10171,7 @@ fn union_area_of_level(
     nodes: &[&ContourNode],
     stats: &mut OverlayError,
     budget: &OverlayBudget,
-    #[cfg(test)] mut trace: Option<&mut area_trace::Component>,
+    #[cfg(test)] trace: Option<&mut area_trace::Component>,
     #[cfg(test)] depth: usize,
 ) -> Option<(f64, usize, bool)> {
     if nodes.is_empty() {
@@ -10182,78 +10182,7 @@ fn union_area_of_level(
         if let Some(t) = trace { t.record(depth, nodes, nodes[0].area, "single"); }
         return Some((nodes[0].area, 1, false));
     }
-    let mut total = 0.0;
-    let mut count = 0;
-    let mut used_curve_discretization = false;
-    for group in partition_by_bounds(nodes.len(), 0.0, |i| nodes[i].bbox) {
-        if group.len() == 1 {
-            #[cfg(test)]
-            if let Some(t) = trace.as_deref_mut() {
-                t.record(depth, &[nodes[group[0]]], nodes[group[0]].area, "single");
-            }
-            total += nodes[group[0]].area;
-            count += 1;
-            continue;
-        }
-        let members: Vec<_> = group.iter().map(|&i| nodes[i]).collect();
-        let curved = members.iter().any(|n| n.is_curved || n.arc.is_some() || n.curve_segments.is_some());
-        used_curve_discretization |= curved;
-        let steps = compute_level_overlay_steps(&members);
-        if curved && !budget.charge(steps.estimated) {
-            return None;
-        }
-        let bound = curved.then(|| steps.sampling_bound(&members));
-        if let Some(bound) = bound {
-            crate::cad_trace!("area.union_sampling",
-                "scope" => "same_depth_group_before_quantization",
-                "rings" => members.len(), "disks" => members.iter().filter(|n| n.arc.is_some()).count(),
-                "segmented" => members.iter().filter(|n| n.curve_segments.is_some()).count(),
-                "recovered" => members.iter().filter(|n| n.sampled_bound.is_ok()).count(),
-                "weighted" => steps.weighted.is_some(), "area_bound" => bound.ok(),
-                "unavailable" => bound.err());
-        }
-        if steps.estimated > MAX_OVERLAY_CONIC_POINTS {
-            let (area, shapes) = batched_curve_union(&members, steps, MAX_OVERLAY_CONIC_POINTS, stats)?;
-            if let Some(bound) = bound { stats.sample(bound); }
-            #[cfg(test)]
-            if let Some(t) = trace.as_deref_mut() { t.record(depth, &members, area, "batch"); }
-            total += area;
-            count += shapes;
-            used_curve_discretization = true;
-            continue;
-        }
-        let mut point_budget = MAX_OVERLAY_CONIC_POINTS;
-        let mut raw = Vec::with_capacity(group.len());
-        for index in group {
-            let node = nodes[index];
-            let (pts, node_approx) =
-                materialize_contour_node_for_overlay(node, steps, &mut point_budget)?;
-            used_curve_discretization |= node_approx;
-            raw.push(pts);
-        }
-        let mut group_stats = OverlayError::default();
-        let (sampled, shapes) = solve_components(raw, acadrust::entities::HatchStyleType::Ignore,
-            |bb, _| group_stats.local_grid(bb));
-        // A pair of faces can share an extremal vertex without sharing any
-        // interior. Keep integrated areas there, and the solver's shape count.
-        let area = match members.as_slice() {
-            [a, b] if a.is_curved && b.is_curved
-                && a.arc.is_none() && b.arc.is_none()
-                && a.curve_segments.is_none() && b.curve_segments.is_none()
-                && (0..2).any(|axis| a.bbox[axis + 2] <= b.bbox[axis]
-                    || b.bbox[axis + 2] <= a.bbox[axis]) => a.area + b.area,
-            _ => {
-                if let Some(bound) = bound { group_stats.sample(bound); }
-                stats.merge(group_stats, 1.);
-                sampled
-            }
-        };
-        #[cfg(test)]
-        if let Some(t) = trace.as_deref_mut() { t.record(depth, &members, area, "union"); }
-        total += area;
-        count += shapes;
-    }
-    Some((total, count, used_curve_discretization))
+    overlay_groups::evaluate(nodes, stats, budget, #[cfg(test)] trace, #[cfg(test)] depth)
 }
 
 /// Partition arbitrary world-coordinate contours into disjoint BBox connected components,
@@ -10341,7 +10270,8 @@ fn partitioned_area_indices(
         (result, local, #[cfg(test)] detail)
     };
     let results: Vec<_> = if comps.len() >= 2 && input_count >= 128 {
-        comps.into_par_iter().map(eval_comp).collect()
+        let request = crate::mcp_stdio::RequestContext::capture();
+        comps.into_par_iter().map(|comp| request.run(|| eval_comp(comp))).collect()
     } else {
         comps.into_iter().map(eval_comp).collect()
     };
@@ -10531,6 +10461,7 @@ mod curve_check;
 mod loop_measure;
 mod overlay_error;
 use overlay_error::OverlayError;
+mod overlay_groups;
 mod overlay_budget;
 use overlay_budget::OverlayBudget;
 mod arc_overlap;
@@ -11681,7 +11612,8 @@ fn compute_closed_loops_with_all_opts_budgeted(
                     (key, net * inv_scale2, partial, curved)
                 };
                 let layer_nets: Vec<_> = if entries.len() >= 2 && whole_len >= 128 {
-                    entries.into_par_iter().map(evaluate).collect()
+                    let request = crate::mcp_stdio::RequestContext::capture();
+                    entries.into_par_iter().map(|entry| request.run(|| evaluate(entry))).collect()
                 } else {
                     entries.into_iter().map(evaluate).collect()
                 };
@@ -16062,7 +15994,7 @@ mod tests {
                 center: (0., 0.), u: (3. * c, 4. * c), v: (3. * s, 4. * s),
                 start: phase + 0.3, sweep: TAU,
             };
-            let e = conic_geometry(arc).unwrap();
+            let e = conic_geometry(arc, &mut Default::default()).unwrap();
             assert!((e.length - 20.).abs() < 1e-12);
             assert!((length_in_rect(&e, [-3.1, -5., 0., 5.]) - 10.).abs() < 1e-12);
         }

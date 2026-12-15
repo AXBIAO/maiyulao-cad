@@ -8,6 +8,7 @@ pub mod advanced_tables;
 pub mod batch_frames;
 mod cache_version;
 mod components;
+mod curve_cache;
 mod memory_budget;
 pub mod cad_protocol;
 pub mod cad_trace;

@@ -179,6 +179,7 @@ pub struct PlacedSpline {
 // XREFs or be missing, so identify a definition by its actual source object.
 #[derive(Default)]
 pub(super) struct Definitions {
+    pub(super) curves: crate::curve_cache::CurveCache,
     splines: HashMap<*const acadrust::entities::Spline, Arc<NativeSpline>>,
     leaves: HashMap<*const EntityType, Arc<Geometry>>,
 }

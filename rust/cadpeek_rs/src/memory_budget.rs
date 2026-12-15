@@ -239,6 +239,15 @@ fn claim_with_eviction(stage: &str, bytes: usize) -> Result<(), String> {
     ))
 }
 
+/// Optional acceleration must not evict shared documents or fonts.
+pub(crate) fn try_scratch(bytes: usize) -> Option<Reservation<'static>> {
+    if crate::mcp_stdio::request_cancelled() {
+        return None;
+    }
+    try_claim_total(bytes, effective_limit()).ok()?;
+    Some(Reservation { counter: &TOTAL_RESERVED, bytes })
+}
+
 pub(crate) fn reserve(stage: &str, bytes: usize) -> Result<Reservation<'static>, String> {
     claim_with_eviction(stage, bytes)?;
     Ok(Reservation {
