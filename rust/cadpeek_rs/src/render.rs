@@ -1180,6 +1180,9 @@ pub(crate) fn name_fallback_dash_px(lt_lower: &str) -> Option<Vec<f32>> {
     {
         return None;
     }
+    if cad_kernel::domain_lexicons_disabled() {
+        return None;
+    }
     crate::ensure_domain_hooks_registered();
     if let Some(hook) = LINETYPE_NAME_FALLBACK.get() {
         if let Some(res) = hook(base) {

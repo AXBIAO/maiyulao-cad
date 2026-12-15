@@ -88,6 +88,9 @@ pub fn register_custom_class_classifier(f: CustomClassClassifierFn) {
 
 #[inline]
 pub fn classify_custom_class_via_hook(name: &str) -> Option<TarchEntityKind> {
+    if cad_kernel::domain_lexicons_disabled() {
+        return None;
+    }
     crate::ensure_domain_hooks_registered();
     CUSTOM_CLASS_CLASSIFIER.get().and_then(|f| f(name))
 }

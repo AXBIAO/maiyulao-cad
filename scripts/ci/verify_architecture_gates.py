@@ -224,18 +224,39 @@ def check_p0(check_binary: bool, binary_path: Path) -> list[str]:
         if en_hits > 12:
             errors.append(f"[FORMAT-EN-SCOPE-CAP] format_units.rs English scope literals={en_hits} > 12")
 
-    # 2b-ii. Pure-kernel title scorer inside titleblock_tables.rs must not bypass hooks to call domains::
-    tb_tables_path = SRC_ROOT / "titleblock_tables.rs"
-    if tb_tables_path.exists():
-        in_scorer = False
-        for ln, code in strip_tests_and_comments(tb_tables_path.read_text(encoding="utf-8")):
-            if "fn score_title_block_candidate_unified(" in code:
-                in_scorer = True
-            elif in_scorer and "fn extract_title_block_rs(" in code:
-                in_scorer = False
-            if in_scorer and "domains::" in code:
+    # 2b-ii. Pure-kernel modules must NEVER bypass hook registries to call `domains::` directly
+    pure_kernel_no_domain_files = (
+        "cad_protocol.rs",
+        "titleblock_tables.rs",
+        "dimensions_scale.rs",
+        "render.rs",
+        "batch_frames.rs",
+        "doc_loader.rs",
+        "protocol.rs",
+        "decode_ctx.rs",
+    )
+    for rel in pure_kernel_no_domain_files:
+        p = SRC_ROOT / rel
+        if not p.exists():
+            continue
+        for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8")):
+            if "domains::" in code:
                 errors.append(
-                    f"[KERNEL-DOMAIN] titleblock_tables.rs:{ln} bypasses TitleBlockDomainHooks inside score_title_block_candidate_unified"
+                    f"[KERNEL-DOMAIN] {rel}:{ln} bypasses hook registry to call domains:: directly: {code.strip()[:100]}"
+                )
+
+    # 2b-iii. Domain geometry/annotation analyzers must consume `wcs_view` instead of raw OCS entity fields
+    raw_ocs_re = re.compile(
+        r"(\.insertion_point\b|\.alignment_point\b|\.text_middle_point\b|\.start_angle\b|\.end_angle\b|\.first_corner\b|\bocs_to_wcs_xy\b|\bocs_arc_)"
+    )
+    for rel in ("domains/mcad.rs", "domains/aec_rooms.rs", "domains/arrow_attr.rs"):
+        p = SRC_ROOT / rel
+        if not p.exists():
+            continue
+        for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8")):
+            if raw_ocs_re.search(code):
+                errors.append(
+                    f"[DOMAIN-NO-RAW-OCS] {rel}:{ln} accesses raw OCS field/helper directly instead of crate::wcs_view: {code.strip()[:100]}"
                 )
 
     # 2c. Zero vendor prefixes (`TCH_`, `TIANZHENG`, `TARCH`, `AECC_`) in pure kernel modules
@@ -247,16 +268,30 @@ def check_p0(check_binary: bool, binary_path: Path) -> list[str]:
             if VENDOR_RE.search(code):
                 errors.append(f"[KERNEL-VENDOR] {rel}:{ln} hardcodes vendor class token: {code.strip()[:100]}")
 
-    # 3. Single unified ablation switch check
-    for p in sorted(SRC_ROOT.rglob("*.rs")):
-        rel = str(p.relative_to(SRC_ROOT))
-        if rel in ("domains/titleblock.rs", "lib_tests.rs"):
-            continue
-        for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8")):
-            if "MAIYULAO_DISABLE_TITLEBLOCK_DOMAIN" in code or "MAIYULAO_NO_TITLEBLOCK_LEXICON" in code:
-                errors.append(
-                    f"[ABLATION-SPLIT] {rel}:{ln} reads legacy ablation env directly instead of domains::titleblock::lexicon_ablation_enabled()"
-                )
+    # 3. Single unified ablation switch check (only cad-kernel/src/ablation.rs may read ablation env vars)
+    ablation_env_tokens = (
+        "MAIYULAO_DISABLE_DOMAIN_LEXICONS",
+        "MAIYULAO_DISABLE_TITLEBLOCK_DOMAIN",
+        "MAIYULAO_NO_TITLEBLOCK_LEXICON",
+    )
+    for root_dir in (SRC_ROOT, KERNEL_CRATE_ROOT / "src"):
+        for p in sorted(root_dir.rglob("*.rs")):
+            rel = str(p.relative_to(REPO))
+            if rel in (
+                "rust/crates/cad-kernel/src/ablation.rs",
+                "rust/cadpeek_rs/src/lib_tests.rs",
+            ):
+                continue
+            for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8")):
+                if any(tok in code for tok in ablation_env_tokens):
+                    errors.append(
+                        f"[ABLATION-SPLIT] {rel}:{ln} reads ablation env directly instead of cad_kernel::domain_lexicons_disabled()"
+                    )
+                if "lexicon_ablation_enabled" in code and rel.startswith("rust/cadpeek_rs/src/domains/"):
+                    if '"lexicon_ablation_enabled"' not in code:
+                        errors.append(
+                            f"[ABLATION-SCATTERED] {rel}:{ln} checks ablation inside domain provider instead of hook registry boundary"
+                        )
 
     # 4. Thin Python shim line cap
     py_init = REPO / "src/cadpeek/__init__.py"

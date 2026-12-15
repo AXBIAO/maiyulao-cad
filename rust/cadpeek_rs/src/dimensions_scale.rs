@@ -300,23 +300,7 @@ pub(crate) fn effective_dim(
 /// preserving micro/meter-scale precision such as `0.00010016` instead of truncating via `r3()`).
 #[inline]
 pub(crate) fn round_sig12(v: f64) -> f64 {
-    if !v.is_finite() || v == 0.0 {
-        return 0.0;
-    }
-    let abs_v = v.abs();
-    let exp = abs_v.log10().floor() as i32;
-    let shift = 11 - exp;
-    if shift.abs() > 300 {
-        return v;
-    }
-    let factor = 10_f64.powi(shift);
-    if factor.is_finite() && factor > 0.0 {
-        let r = (v * factor).round() / factor;
-        if r.is_finite() {
-            return r;
-        }
-    }
-    v
+    cad_kernel::ScaleContext::round_sig12(v)
 }
 
 /// Parse an explicit physical length string that MUST carry an explicit unit suffix
@@ -1178,7 +1162,7 @@ pub(crate) fn find_table_title_rs(texts: &[TextItem], bbox: [f64; 4], row_h: f64
         if t.cx < tx0 - tw * 0.1 || t.cx > tx1 + tw * 0.1 {
             continue;
         }
-        let is_table_kw = crate::domains::titleblock::is_table_title_keyword(s);
+        let is_table_kw = crate::cad_protocol::tb_is_table_title_keyword(s);
         if !is_table_kw && (t.cx - mid_x).abs() > tw * 0.35 {
             continue;
         }

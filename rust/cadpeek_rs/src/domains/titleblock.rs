@@ -116,30 +116,6 @@ fn norm_en(s: &str) -> String {
         .to_ascii_uppercase()
 }
 
-/// True when the titleblock lexicon ablation switch is active
-/// (`MAIYULAO_DISABLE_DOMAIN_LEXICONS=1`, `MAIYULAO_DISABLE_TITLEBLOCK_DOMAIN=1`,
-/// or legacy alias `MAIYULAO_NO_TITLEBLOCK_LEXICON=1`).
-/// Cached once via `OnceLock` so cell-level loops avoid thousands of `getenv` calls and
-/// POSIX `environ` races under concurrent MCP / PyO3 threads.
-pub fn lexicon_ablation_enabled() -> bool {
-    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *CACHED.get_or_init(|| {
-        for var in [
-            "MAIYULAO_DISABLE_DOMAIN_LEXICONS",
-            "MAIYULAO_DISABLE_TITLEBLOCK_DOMAIN",
-            "MAIYULAO_NO_TITLEBLOCK_LEXICON",
-        ] {
-            if std::env::var(var)
-                .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
-                .unwrap_or(false)
-            {
-                return true;
-            }
-        }
-        false
-    })
-}
-
 fn norm_unicode_upper(s: &str) -> String {
     s.trim()
         .trim_end_matches([':', '：', ';', '；', '.'])
@@ -154,9 +130,6 @@ fn norm_unicode_upper(s: &str) -> String {
 /// Returns `Some((canonical_key, is_date_field))` on exact whole-label match (never matches
 /// `"设计"` inside `"设计单位"`). Respects `MAIYULAO_DISABLE_DOMAIN_LEXICONS=1` for ablation testing.
 pub fn match_canonical_tb_label(raw: &str) -> Option<(&'static str, bool)> {
-    if lexicon_ablation_enabled() {
-        return None;
-    }
     let norm_top = norm_unicode_upper(raw);
     if let Some(custom_hit) = crate::v7_bridge::match_active_titleblock_alias(&norm_top) {
         crate::rule_telemetry::record_hit("titleblock.custom_rulepack_alias");
@@ -294,9 +267,6 @@ pub fn match_canonical_tb_label(raw: &str) -> Option<(&'static str, bool)> {
 
 /// True when `raw` is a pure title-block field/sign-off label cell (GB / ANSI / DIN / JIS / KS).
 pub fn is_titleblock_label(raw: &str) -> bool {
-    if lexicon_ablation_enabled() {
-        return false;
-    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return false;
@@ -320,9 +290,6 @@ pub fn is_titleblock_label(raw: &str) -> bool {
 
 /// True when `raw` is an explicit title label (`图名` / `TITLE` / `DRAWING TITLE` / `BENENNUNG` / `図面名称` / `도면명`).
 pub fn is_explicit_title_label(raw: &str) -> bool {
-    if lexicon_ablation_enabled() {
-        return false;
-    }
     if match_canonical_tb_label(raw)
         .is_some_and(|(canon, _)| matches!(canon, "图名" | "DRAWING TITLE" | "TITLE"))
     {
@@ -365,9 +332,6 @@ pub fn is_titleblock_boilerplate(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return true;
-    }
-    if lexicon_ablation_enabled() {
-        return false;
     }
     let zh = compact_zh(trimmed);
     let zh_inner = zh.trim_matches(|c| matches!(c, '(' | ')' | '（' | '）' | '[' | ']' | '【' | '】'));
@@ -453,9 +417,6 @@ fn tokenize_schema_key_upper(s: &str) -> Vec<String> {
 }
 
 pub fn classify_attrib_slot_lexicon(tag: &str, prompt: &str) -> AttribLexiconSlot {
-    if lexicon_ablation_enabled() {
-        return AttribLexiconSlot::Other;
-    }
     let tag_toks = tokenize_schema_key_upper(tag);
     let prompt_toks = tokenize_schema_key_upper(prompt);
     let all_toks: Vec<&str> = tag_toks
@@ -692,9 +653,6 @@ pub fn classify_attrib_slot_lexicon(tag: &str, prompt: &str) -> AttribLexiconSlo
 /// Match an inline label+value cell without delimiter (e.g. `"图号EL-101"`, `"SCALE 1:100"`,
 /// `"MASSSTAB 1:50"`). Strictly gated behind `lexicon_ablation_enabled()` (`P1-11`).
 pub fn match_inline_tb_prefix(cell_txt: &str) -> Option<(&'static str, bool, String)> {
-    if lexicon_ablation_enabled() {
-        return None;
-    }
     let ck = compact_zh(cell_txt);
     const INLINE_ZH: &[(&str, &str, bool)] = &[
         ("图号", "图号", false),
@@ -775,9 +733,6 @@ pub fn match_inline_tb_prefix(cell_txt: &str) -> Option<(&'static str, bool, Str
 
 /// Count canonical title-block label hits inside a grid/text blob; returns 0 under lexicon ablation.
 pub fn count_tb_label_hits_in_cells<'a>(cells: impl IntoIterator<Item = &'a str>) -> usize {
-    if lexicon_ablation_enabled() {
-        return 0;
-    }
     let mut hits = 0usize;
     for raw in cells {
         let trimmed = raw.trim();
@@ -803,9 +758,6 @@ pub fn count_tb_label_hits_in_cells<'a>(cells: impl IntoIterator<Item = &'a str>
 /// by exact/prefix family name (never loose substrings like `chain` in `FENCE_CHAINLINK`)
 /// plus CJK linetype fallbacks, gated by `lexicon_ablation_enabled()`.
 pub fn cjk_linetype_fallback(base_lower: &str) -> Option<Option<Vec<f32>>> {
-    if lexicon_ablation_enabled() {
-        return None;
-    }
     if base_lower.contains("实线") {
         crate::rule_telemetry::record_hit("titleblock.cjk_linetype_solid");
         return Some(None);
@@ -882,9 +834,6 @@ pub fn cjk_linetype_fallback(base_lower: &str) -> Option<Option<Vec<f32>>> {
 
 /// Domain hook for Chinese border/frame block & layer naming hints (`batch_frames`).
 pub fn is_cjk_border_name_hint(name_lower: &str) -> bool {
-    if lexicon_ablation_enabled() {
-        return false;
-    }
     let hit = name_lower.contains("图框") || name_lower.contains("标准框")
         || name_lower.split(|c: char| !c.is_alphanumeric())
             .any(|s| matches!(s, "border" | "frame" | "sheet" | "title" | "tk"));
@@ -946,9 +895,6 @@ pub fn lookup_canonical_tb_field(
     fields: &std::collections::BTreeMap<String, String>,
     slot: crate::cad_protocol::CanonicalTbSlot,
 ) -> Option<String> {
-    if lexicon_ablation_enabled() {
-        return None;
-    }
     let keys: &[&str] = match slot {
         crate::cad_protocol::CanonicalTbSlot::Company => {
             &["设计单位", "建设单位", "COMPANY", "FIRM", "CLIENT"]
@@ -977,9 +923,6 @@ pub fn lookup_canonical_tb_field(
 }
 
 pub fn is_canonical_title_key(k: &str) -> bool {
-    if lexicon_ablation_enabled() {
-        return false;
-    }
     matches!(k, "图名" | "DRAWING TITLE" | "TITLE")
 }
 
@@ -987,9 +930,6 @@ pub fn is_canonical_title_key(k: &str) -> bool {
 pub fn extract_frame_tb_csv_roles(
     tb: Option<&crate::TitleBlockInfo>,
 ) -> [String; 8] {
-    if lexicon_ablation_enabled() {
-        return Default::default();
-    }
     let get_field_any = |keys: &[&str]| -> String {
         if let Some(t) = tb {
             for want in keys {
@@ -1030,9 +970,6 @@ pub fn extract_frame_tb_csv_roles(
 }
 
 fn strip_scale_prefix_zh(body: &str) -> Option<&str> {
-    if lexicon_ablation_enabled() {
-        return None;
-    }
     for pre in ["比例：", "比例:", "比例 "] {
         if let Some(rest) = body.strip_prefix(pre) {
             let r = rest.trim();
@@ -1045,9 +982,6 @@ fn strip_scale_prefix_zh(body: &str) -> Option<&str> {
 }
 
 fn strip_title_prefix_domain(body: &str) -> Option<&str> {
-    if lexicon_ablation_enabled() {
-        return None;
-    }
     let upper = body.to_ascii_uppercase();
     for prefix in ["DRAWING TITLE:", "DRAWING TITLE ", "TITLE:", "TITLE "] {
         if upper.starts_with(prefix) && body.len() > prefix.len() + 2 {
@@ -1061,9 +995,6 @@ fn strip_title_prefix_domain(body: &str) -> Option<&str> {
 }
 
 fn is_non_numeric_scale_zh(compact_cjk: &str) -> bool {
-    if lexicon_ablation_enabled() {
-        return false;
-    }
     matches!(
         compact_cjk,
         "不按比例"
@@ -1084,9 +1015,6 @@ fn is_non_numeric_scale_zh(compact_cjk: &str) -> bool {
 }
 
 fn is_zh_date_token(t: &str) -> bool {
-    if lexicon_ablation_enabled() {
-        return false;
-    }
     if t.contains('年') {
         let digits: String = t.chars().filter(|c| c.is_ascii_digit()).collect();
         if digits.len() >= 4 {
@@ -1119,18 +1047,21 @@ fn classify_attrib_slot_bridge(tag: &str, prompt: &str) -> crate::cad_protocol::
 /// Build the full `TitleBlockDomainHooks` bundle registered into pure-kernel `cad_protocol.rs`.
 pub fn titleblock_domain_hooks() -> crate::cad_protocol::TitleBlockDomainHooks {
     crate::cad_protocol::TitleBlockDomainHooks {
-        lexicon_ablation_enabled,
         classify_attrib_slot: classify_attrib_slot_bridge,
         is_label: is_titleblock_label,
         is_explicit_title_label,
         is_boilerplate: is_titleblock_boilerplate,
         match_canonical_label: match_canonical_tb_label,
+        match_inline_prefix: match_inline_tb_prefix,
         strip_scale_prefix: strip_scale_prefix_zh,
         strip_title_prefix: strip_title_prefix_domain,
         is_non_numeric_scale_token: is_non_numeric_scale_zh,
         is_localized_date: is_zh_date_token,
         lookup_canonical_field: lookup_canonical_tb_field,
         is_title_key: is_canonical_title_key,
+        is_table_title_keyword,
+        is_plain_note_heading: is_plain_note_heading_domain,
+        is_seismic_grade_note: crate::domains::aec::is_seismic_grade_note,
     }
 }
 
@@ -1169,7 +1100,7 @@ impl cad_plugin_api::DomainAnalyzer for TitleblockAnalyzer {
             "detected_frame_count": scene.detected_frame_count,
             "headerless_cells_count": scene.headerless_titleblock_cells.len(),
             "custom_alias_slots": pack.titleblock_aliases.keys().cloned().collect::<Vec<_>>(),
-            "lexicon_ablation_enabled": lexicon_ablation_enabled(),
+            "lexicon_ablation_enabled": cad_kernel::domain_lexicons_disabled(),
         })
     }
 }

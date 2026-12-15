@@ -87,19 +87,6 @@ const NON_PLANAR_SUBJECTS: &[&str] = &[
 ];
 const SUBJECT_STRIP_TOKENS: &str = "技术要求|说明|附注|注|图中|图示|图内|图纸|标注|尺寸|单位|除|的|中|内";
 
-fn unit_note_domain_lexicon_ablated() -> bool {
-    static ABLATED: OnceLock<bool> = OnceLock::new();
-    *ABLATED.get_or_init(|| {
-        std::env::var("MAIYULAO_DISABLE_DOMAIN_LEXICONS")
-            .ok()
-            .map(|v| {
-                let s = v.trim();
-                s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("yes")
-            })
-            .unwrap_or(false)
-    })
-}
-
 /// Detect explicit drawing-unit declarations in design notes / text annotations
 /// (e.g. "图中高程以m计，其余尺寸均以cm计" or "ALL DIMENSIONS IN CM") via tri-state
 /// whole-drawing voting (`Unspecified | Verified | Conflicting`).
@@ -107,7 +94,7 @@ pub fn detect_declared_unit_vote_from_texts<'a>(
     texts: impl IntoIterator<Item = &'a str>,
     has_bbox_filter: bool,
 ) -> DeclaredUnitVote {
-    let ablated = unit_note_domain_lexicon_ablated();
+    let ablated = crate::domain_lexicons_disabled();
     static CM_RE: OnceLock<Option<Regex>> = OnceLock::new();
     static MM_RE: OnceLock<Option<Regex>> = OnceLock::new();
     static DM_RE: OnceLock<Option<Regex>> = OnceLock::new();

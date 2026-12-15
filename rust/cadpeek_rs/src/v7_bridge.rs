@@ -925,7 +925,7 @@ fn scene_summary(
         if up.contains("GB/T 1804") || up.contains("GBT1804") || up.contains("ISO 2768") {
             has_general_tolerance_note = true;
         }
-        if crate::domains::aec::is_seismic_grade_note(raw) {
+        if crate::cad_protocol::is_seismic_grade_note_via_hook(raw) {
             has_seismic_grade_note = true;
         }
         if up.contains("C25")

@@ -33,22 +33,28 @@ pub enum CanonicalTbSlot {
     Date,
 }
 
-/// Optional domain-registered hook table keeping `cad_protocol.rs` strictly zero-lexicon
-/// and zero-import from `domains::*`.
+/// Optional domain-registered hook table keeping `cad_protocol.rs` and `titleblock_tables.rs`
+/// strictly zero-lexicon and zero-import from `domains::*`.
+///
+/// Ablation (`MAIYULAO_DISABLE_DOMAIN_LEXICONS=1`) is enforced centrally inside [`tb_hooks()`]
+/// so individual provider functions never scatter ablation checks and cannot forget to honor it.
 #[derive(Clone, Copy)]
 pub struct TitleBlockDomainHooks {
-    pub lexicon_ablation_enabled: fn() -> bool,
     pub classify_attrib_slot: fn(&str, &str) -> AttribSlot,
     pub is_label: fn(&str) -> bool,
     pub is_explicit_title_label: fn(&str) -> bool,
     pub is_boilerplate: fn(&str) -> bool,
     pub match_canonical_label: fn(&str) -> Option<(&'static str, bool)>,
+    pub match_inline_prefix: fn(&str) -> Option<(&'static str, bool, String)>,
     pub strip_scale_prefix: for<'a> fn(&'a str) -> Option<&'a str>,
     pub strip_title_prefix: for<'a> fn(&'a str) -> Option<&'a str>,
     pub is_non_numeric_scale_token: fn(&str) -> bool,
     pub is_localized_date: fn(&str) -> bool,
     pub lookup_canonical_field: fn(&BTreeMap<String, String>, CanonicalTbSlot) -> Option<String>,
     pub is_title_key: fn(&str) -> bool,
+    pub is_table_title_keyword: fn(&str) -> bool,
+    pub is_plain_note_heading: fn(&str) -> bool,
+    pub is_seismic_grade_note: fn(&str) -> bool,
 }
 
 static TB_DOMAIN_HOOKS: std::sync::OnceLock<TitleBlockDomainHooks> = std::sync::OnceLock::new();
@@ -59,42 +65,73 @@ pub fn register_titleblock_domain_hooks(hooks: TitleBlockDomainHooks) {
 
 #[inline]
 pub(crate) fn tb_hooks() -> Option<&'static TitleBlockDomainHooks> {
+    if cad_kernel::domain_lexicons_disabled() {
+        return None;
+    }
     crate::ensure_domain_hooks_registered();
     TB_DOMAIN_HOOKS.get()
 }
 
 #[inline]
-fn tb_ablated() -> bool {
-    tb_hooks().is_some_and(|h| (h.lexicon_ablation_enabled)())
+pub(crate) fn tb_ablated() -> bool {
+    cad_kernel::domain_lexicons_disabled()
 }
 
 #[inline]
-fn tb_is_boilerplate(s: &str) -> bool {
-    tb_hooks().is_some_and(|h| (h.is_boilerplate)(s))
+pub(crate) fn tb_is_boilerplate(s: &str) -> bool {
+    s.trim().is_empty() || tb_hooks().is_some_and(|h| (h.is_boilerplate)(s))
 }
 
 #[inline]
-fn tb_is_title_key(k: &str) -> bool {
-    tb_hooks().map_or_else(
-        || matches!(k, "DRAWING TITLE" | "TITLE"),
-        |h| (h.is_title_key)(k),
-    )
+pub(crate) fn tb_is_title_key(k: &str) -> bool {
+    tb_hooks().is_some_and(|h| (h.is_title_key)(k))
 }
 
 #[inline]
-fn tb_lookup_slot(fields: &BTreeMap<String, String>, slot: CanonicalTbSlot) -> Option<String> {
-    if let Some(h) = tb_hooks() {
-        return (h.lookup_canonical_field)(fields, slot);
-    }
-    let keys: &[&str] = match slot {
-        CanonicalTbSlot::Company => &["COMPANY", "FIRM"],
-        CanonicalTbSlot::Project => &["PROJECT NAME", "PROJECT"],
-        CanonicalTbSlot::DrawingTitle => &["DRAWING TITLE", "TITLE"],
-        CanonicalTbSlot::DrawingNo => &["DRAWING NO", "DWG NO", "DOC NO", "DOCUMENT NO", "SHEET NO"],
-        CanonicalTbSlot::Scale => &["SCALE"],
-        CanonicalTbSlot::Date => &["DATE"],
+pub(crate) fn tb_lookup_slot(fields: &BTreeMap<String, String>, slot: CanonicalTbSlot) -> Option<String> {
+    tb_hooks().and_then(|h| (h.lookup_canonical_field)(fields, slot))
+}
+
+#[inline]
+pub(crate) fn tb_is_table_title_keyword(s: &str) -> bool {
+    tb_hooks().is_some_and(|h| (h.is_table_title_keyword)(s))
+}
+
+#[inline]
+pub(crate) fn tb_is_plain_note_heading(s: &str) -> bool {
+    let t = s.trim();
+    t.ends_with(':') || t.ends_with('：') || tb_hooks().is_some_and(|h| (h.is_plain_note_heading)(t))
+}
+
+#[inline]
+pub(crate) fn is_seismic_grade_note_via_hook(raw: &str) -> bool {
+    tb_hooks().is_some_and(|h| (h.is_seismic_grade_note)(raw))
+}
+
+/// Count title-block label hits across cell texts via the registered domain hook
+/// (returns `0` automatically under lexicon ablation).
+pub(crate) fn count_tb_label_hits_via_hook<'a>(cells: impl IntoIterator<Item = &'a str>) -> usize {
+    let Some(h) = tb_hooks() else {
+        return 0;
     };
-    keys.iter().find_map(|&k| fields.get(k).map(|v| v.trim().to_string()).filter(|s| !s.is_empty()))
+    let mut hits = 0usize;
+    for raw in cells {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if (h.match_canonical_label)(trimmed).is_some()
+            || (h.is_label)(trimmed)
+            || (h.match_inline_prefix)(trimmed).is_some()
+        {
+            hits += 1;
+        } else if let Some((lhs, _)) = trimmed.split_once([':', '：', ';', '；']) {
+            if (h.match_canonical_label)(lhs).is_some() || (h.is_label)(lhs) {
+                hits += 1;
+            }
+        }
+    }
+    hits
 }
 
 // ===========================================================================

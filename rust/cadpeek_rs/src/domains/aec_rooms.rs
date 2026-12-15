@@ -16,7 +16,7 @@ use crate::render::load_cached_doc;
 use crate::scene_ir::{contour_signed_area as poly_signed_area, polygon_centroid, polyline_perimeter};
 use crate::{
     build_layer_states, check_block_expand, compute_block_bboxes, detect_ucs_deg,
-    entity_is_visible, ocs_to_wcs_xy, resolve_active_layout, rot_xy, BlockExpandGuard,
+    entity_is_visible, resolve_active_layout, rot_xy, BlockExpandGuard,
     DrawingScaleContext, MAX_BLOCK_DEPTH,
 };
 use acadrust::{CadDocument, EntityType};
@@ -27,7 +27,6 @@ use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{RTree, AABB};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
-use std::f64::consts::TAU;
 use std::path::Path;
 
 #[derive(Debug, Clone, Serialize)]
@@ -438,42 +437,6 @@ fn infer_unit_to_mm(
     }
 }
 
-fn text_visual_anchor_wcs(t: &acadrust::entities::Text) -> (f64, f64) {
-    use acadrust::entities::{TextHorizontalAlignment, TextVerticalAlignment};
-    let ap_valid = t.alignment_point.filter(|ap| {
-        ap.x.abs() > 1e-6
-            || ap.y.abs() > 1e-6
-            || (t.insertion_point.x.abs() <= 1e-6 && t.insertion_point.y.abs() <= 1e-6)
-    });
-    let pt = match t.horizontal_alignment {
-        TextHorizontalAlignment::Center
-        | TextHorizontalAlignment::Middle
-        | TextHorizontalAlignment::Right => ap_valid.unwrap_or(t.insertion_point),
-        TextHorizontalAlignment::Aligned | TextHorizontalAlignment::Fit => {
-            if let Some(ap) = ap_valid {
-                acadrust::Vector3::new(
-                    0.5 * (t.insertion_point.x + ap.x),
-                    0.5 * (t.insertion_point.y + ap.y),
-                    t.insertion_point.z,
-                )
-            } else {
-                t.insertion_point
-            }
-        }
-        _ => {
-            if matches!(
-                t.vertical_alignment,
-                TextVerticalAlignment::Top | TextVerticalAlignment::Middle
-            ) {
-                ap_valid.unwrap_or(t.insertion_point)
-            } else {
-                t.insertion_point
-            }
-        }
-    };
-    ocs_to_wcs_xy(t.normal, pt.x, pt.y, pt.z)
-}
-
 /// Union-find for vertex snapping.
 /// Delegate planar noding + minimal bounded CCW face extraction to the single kernel
 /// engine (`scene_ir::extract_minimal_faces_with_tag`), eliminating duplicate DCEL logic.
@@ -811,15 +774,11 @@ pub(super) fn extract_rooms_on_layers_with_tarch(
                 }
             }
             EntityType::Arc(arc) => {
-                let r = arc.radius.abs() * scale_mag;
-                let sweep = (arc.end_angle - arc.start_angle).rem_euclid(TAU);
-                let sweep_deg = sweep.to_degrees();
-                if is_wall_ly && sweep > 0. {
-                    let end = |angle: f64| [arc.center.x + arc.radius * angle.cos(),
-                                             arc.center.y + arc.radius * angle.sin()];
-                    let vertices = [(end(arc.start_angle), (sweep * 0.25).tan()), (end(arc.end_angle), 0.)];
-                    let points = crate::curves::project_bulge_poly(
-                        vertices.into_iter(), false, arc.center.z, arc.normal, steps, |p| Some([p.x,p.y]));
+                let w_arc = crate::wcs_view::arc_wcs(arc);
+                let r = w_arc.radius * scale_mag;
+                let sweep_deg = w_arc.sweep_rad.to_degrees();
+                if is_wall_ly && w_arc.sweep_rad > 0.0 {
+                    let points = crate::wcs_view::project_arc_poly_wcs(arc, steps);
                     all_segs.extend(points.windows(2).map(|pair| RawSeg {
                         a: xform(pair[0][0], pair[0][1]),
                         b: xform(pair[1][0], pair[1][1]),
@@ -828,24 +787,18 @@ pub(super) fn extract_rooms_on_layers_with_tarch(
                     return;
                 }
                 if r >= g_min * 0.4 && r <= g_max * 1.25 && (25.0..=190.0).contains(&sweep_deg) {
-                    let (cx, cy) =
-                        ocs_to_wcs_xy(arc.normal, arc.center.x, arc.center.y, arc.center.z);
-                    let (sx, sy) =
-                        crate::ocs_arc_point_wcs(arc.normal, arc.center, arc.radius, arc.start_angle);
-                    let (ex, ey) =
-                        crate::ocs_arc_point_wcs(arc.normal, arc.center, arc.radius, arc.end_angle);
                     door_arcs.push(DoorArc {
-                        center: xform(cx, cy),
+                        center: xform(w_arc.center[0], w_arc.center[1]),
                         radius: r,
-                        start_pt: xform(sx, sy),
-                        end_pt: xform(ex, ey),
+                        start_pt: xform(w_arc.start_pt[0], w_arc.start_pt[1]),
+                        end_pt: xform(w_arc.end_pt[0], w_arc.end_pt[1]),
                     });
                 }
             }
             EntityType::Text(t) => {
                 let txt = decode_ctx.decode_text(&t.value, "").trim().to_string();
                 if !txt.is_empty() {
-                    let (ax, ay) = text_visual_anchor_wcs(t);
+                    let [ax, ay] = crate::wcs_view::text_visual_anchor_wcs(t);
                     room_texts.push(RoomText {
                         text: txt,
                         xy: xform(ax, ay),
@@ -855,9 +808,10 @@ pub(super) fn extract_rooms_on_layers_with_tarch(
             EntityType::MText(m) => {
                 let txt = decode_ctx.strip_mtext(&m.value, "").trim().to_string();
                 if !txt.is_empty() {
+                    let [mx, my] = crate::wcs_view::mtext_anchor_wcs(m);
                     room_texts.push(RoomText {
                         text: txt,
-                        xy: xform(m.insertion_point.x, m.insertion_point.y),
+                        xy: xform(mx, my),
                     });
                 }
             }
@@ -872,7 +826,7 @@ pub(super) fn extract_rooms_on_layers_with_tarch(
                         && (selected.is_empty() || selected.contains(&att_layer.to_ascii_lowercase())) {
                         let txt = decode_ctx.extract_attrib_text(doc, att, "").trim().to_string();
                         if !txt.is_empty() {
-                            let (ax, ay) = crate::attrib_anchor_wcs(att);
+                            let [ax, ay] = crate::wcs_view::attrib_anchor_wcs_2d(att);
                             room_texts.push(RoomText {
                                 text: txt,
                                 xy: xform(ax, ay),
@@ -2298,8 +2252,7 @@ mod tests {
             intersections: vec![],
             span_bbox: None,
             inferred_from_bubbles: false,
-            degraded: false,
-            degraded_reasons: vec![],
+            degradation: cad_kernel::DegradationMeta::new(),
         };
         let rep3 = extract_virtual_rooms_from_doc(&doc, "room_ax.dxf", "Model", false, Some(&grid)).unwrap();
         assert_eq!(rep3.virtual_rooms[0].axis_location.as_deref(), Some("1-2轴 × A-B轴"));

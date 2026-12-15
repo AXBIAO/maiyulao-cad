@@ -10,13 +10,10 @@ use crate::batch_frames::{
     search_dir_or_catalog_rs, split_frames_export_rs, split_frames_export_with_shx_rs,
 };
 use crate::domains::{
-    aec, attach_axis_locations_to_json, attach_axis_locations_with_grid,
-    enrich_audit_json_with_domain_filtered_returning_grid, mcad,
+    attach_axis_locations_to_json, attach_axis_locations_with_grid,
+    enrich_audit_json_with_domain_filtered_returning_grid,
 };
-use crate::health_annotate::{
-    annotate_review_dxf_with_strict_opts, audit_with_health, compute_health_rs,
-    ReviewAnnotation,
-};
+use crate::health_annotate::{audit_with_health, ReviewAnnotation};
 use crate::pdf_export::export_pdf_impl_with_layers;
 use crate::render::{
     compute_robust_bbox_for_doc, render_file_with_labels, resolve_raster_out_path,
@@ -28,7 +25,6 @@ use crate::scene_ir::{
 use crate::svg_labels::export_svg_with_font;
 use crate::symbol_match::match_symbol_file_rs;
 use crate::tiles::{generate_tiles_with_opts_and_layers_rs, parse_gcp_arg, GcpPoint};
-use crate::topology::diff_impl_opts_with_theme;
 use crate::v7_bridge;
 use crate::{
     attach_frames_to_inspect_obj, format_inspect_obj_value, inspect_for_output,
@@ -2375,49 +2371,36 @@ fn tool_cad_axes(args: &Value) -> Result<Value, String> {
     let file = req_str(args, "file")?;
     let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
     let save_context = opt_bool(args, "save_context", false);
-    let (source_file, pack) =
-        v7_bridge::resolve_rule_pack_readonly(Path::new(file), context_arg.as_deref())?;
-    let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
-    let grid = aec::extract_axis_grid_rs(file, layout, !no_rotate)?;
-    let mut val =
-        serde_json::to_value(&grid).map_err(|e| format!("Failed serializing axis grid: {e}"))?;
-    if let Some(pt) = args.get("locate").filter(|v| !v.is_null()) {
-        let xy_opt = if let Some(s) = pt.as_str() {
-            let parts: Vec<f64> = s
-                .split(|c: char| c == ',' || c.is_whitespace())
-                .filter(|x| !x.is_empty())
-                .filter_map(|x| x.parse::<f64>().ok())
-                .collect();
-            (parts.len() == 2).then(|| (parts[0], parts[1]))
+    let locate = if let Some(pt) = args.get("locate").filter(|v| !v.is_null()) {
+        if let Some(s) = pt.as_str() {
+            Some(crate::command_dispatch::parse_xy_str(s)?)
         } else if let Some(arr) = pt.as_array() {
             if arr.len() == 2 {
                 match (arr[0].as_f64(), arr[1].as_f64()) {
-                    (Some(x), Some(y)) => Some((x, y)),
-                    _ => None,
+                    (Some(x), Some(y)) if x.is_finite() && y.is_finite() => Some((x, y)),
+                    _ => return Err("InvalidPoint: expected finite [x, y] numbers".to_string()),
                 }
             } else {
-                None
+                return Err("InvalidPoint: expected [x, y] array of length 2".to_string());
             }
         } else {
-            None
-        };
-        if let Some((x, y)) = xy_opt {
-            if let Some(loc) = grid.locate_point(x, y) {
-                if let Some(obj) = val.as_object_mut() {
-                    obj.insert("located".into(), serde_json::to_value(&loc).unwrap_or(json!(null)));
-                }
-            }
+            return Err("InvalidPoint: expected 'x,y' string or [x, y] array".to_string());
         }
-    }
-    if let (Some(obj), Some(ctx_val)) = (
-        val.as_object_mut(),
-        v7_bridge::build_context_applied_json(source_file.as_deref(), &pack),
-    ) {
-        obj.insert("context_applied".into(), ctx_val);
-    }
-    v7_bridge::finalize_saved_context_in_json(Path::new(file), &pack, save_context, Some(&mut val))?;
+    } else {
+        None
+    };
+    let (_, _, val) = crate::command_dispatch::execute_axes(crate::command_dispatch::AxesRequest {
+        file,
+        layout,
+        auto_rotate: !no_rotate,
+        locate,
+        ctx: crate::command_dispatch::ContextOpts {
+            context: context_arg.as_deref(),
+            save_context,
+        },
+    })?;
     Ok(val)
 }
 
@@ -2425,63 +2408,46 @@ fn tool_cad_cross_check(args: &Value) -> Result<Value, String> {
     let file = req_str(args, "file")?;
     let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
     let save_context = opt_bool(args, "save_context", false);
-    let (source_file, pack) =
-        v7_bridge::resolve_rule_pack_readonly(Path::new(file), context_arg.as_deref())?;
-    let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
-    let rep = aec::cross_check_schedule_rs(file, layout, !no_rotate)?;
-    let mut val = serde_json::to_value(&rep)
-        .map_err(|e| format!("Failed serializing cross_check result: {e}"))?;
-    if let (Some(obj), Some(ctx_val)) = (
-        val.as_object_mut(),
-        v7_bridge::build_context_applied_json(source_file.as_deref(), &pack),
-    ) {
-        obj.insert("context_applied".into(), ctx_val);
-    }
-    v7_bridge::finalize_saved_context_in_json(Path::new(file), &pack, save_context, Some(&mut val))?;
+    let (_, val) = crate::command_dispatch::execute_cross_check(
+        crate::command_dispatch::CrossCheckRequest {
+            file,
+            layout,
+            auto_rotate: !no_rotate,
+            ctx: crate::command_dispatch::ContextOpts {
+                context: context_arg.as_deref(),
+                save_context,
+            },
+        },
+    )?;
     Ok(val)
 }
 
 fn tool_cad_overlay_check(args: &Value) -> Result<Value, String> {
     let files = opt_path_list(args, "files")?;
-    if files.len() < 2 {
-        return Err("InvalidArgs: 'files' must contain at least 2 CAD paths".to_string());
-    }
     let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
     let save_context = opt_bool(args, "save_context", false);
-    let (source_file, pack) =
-        v7_bridge::resolve_rule_pack_readonly(Path::new(&files[0]), context_arg.as_deref())?;
-    let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
     let base_layers = opt_string_list(args, "base_layers");
     let other_layers = opt_string_list(args, "other_layers");
     let clash_tol = opt_f64(args, "clash_tol", 0.0);
-    crate::error_classify::validate_finite_nonneg("--clash-tol", Some(clash_tol))?;
     let limit = opt_usize(args, "limit", 200);
-    let rep = aec::overlay_check_rs(
-        &files,
-        layout,
-        !no_rotate,
-        &base_layers,
-        &other_layers,
-        clash_tol,
-        limit,
-    )?;
-    let mut val = serde_json::to_value(&rep)
-        .map_err(|e| format!("Failed serializing overlay_check result: {e}"))?;
-    if let (Some(obj), Some(ctx_val)) = (
-        val.as_object_mut(),
-        v7_bridge::build_context_applied_json(source_file.as_deref(), &pack),
-    ) {
-        obj.insert("context_applied".into(), ctx_val);
-    }
-    v7_bridge::finalize_saved_context_in_json(
-        Path::new(&files[0]),
-        &pack,
-        save_context,
-        Some(&mut val),
+    let (_, val) = crate::command_dispatch::execute_overlay_check(
+        crate::command_dispatch::OverlayCheckRequest {
+            files: &files,
+            layout,
+            auto_rotate: !no_rotate,
+            base_layers: &base_layers,
+            other_layers: &other_layers,
+            clash_tol,
+            limit,
+            ctx: crate::command_dispatch::ContextOpts {
+                context: context_arg.as_deref(),
+                save_context,
+            },
+        },
     )?;
     Ok(val)
 }
@@ -2490,21 +2456,17 @@ fn tool_cad_pmi(args: &Value) -> Result<Value, String> {
     let file = req_str(args, "file")?;
     let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
     let save_context = opt_bool(args, "save_context", false);
-    let (source_file, pack) =
-        v7_bridge::resolve_rule_pack_readonly(Path::new(file), context_arg.as_deref())?;
-    let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
-    let rep = mcad::extract_pmi_rs(file, layout, !no_rotate)?;
-    let mut val =
-        serde_json::to_value(&rep).map_err(|e| format!("Failed serializing pmi result: {e}"))?;
-    if let (Some(obj), Some(ctx_val)) = (
-        val.as_object_mut(),
-        v7_bridge::build_context_applied_json(source_file.as_deref(), &pack),
-    ) {
-        obj.insert("context_applied".into(), ctx_val);
-    }
-    v7_bridge::finalize_saved_context_in_json(Path::new(file), &pack, save_context, Some(&mut val))?;
+    let (_, val) = crate::command_dispatch::execute_pmi(crate::command_dispatch::PmiRequest {
+        file,
+        layout,
+        auto_rotate: !no_rotate,
+        ctx: crate::command_dispatch::ContextOpts {
+            context: context_arg.as_deref(),
+            save_context,
+        },
+    })?;
     Ok(val)
 }
 
@@ -2513,46 +2475,32 @@ fn tool_cad_diff(args: &Value) -> Result<Value, String> {
     let file_b = req_str(args, "file_b")?;
     let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
     let save_context = opt_bool(args, "save_context", false);
-    let (source_file, pack) =
-        v7_bridge::resolve_rule_pack_readonly(Path::new(file_b), context_arg.as_deref())?;
-    let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
     let tol = args.get("tol").and_then(|v| v.as_f64());
     let auto_align = opt_bool(args, "auto_align", false);
     let with_axes = opt_bool(args, "with_axes", false);
     let out = opt_str(args, "out");
-    let out_is_pdf = out
-        .and_then(|p| Path::new(p).extension().and_then(|e| e.to_str()))
-        .map(|e| e.eq_ignore_ascii_case("pdf"))
-        .unwrap_or(false);
-    let jpg = opt_str(args, "jpg").or_else(|| if !out_is_pdf { out } else { None });
-    let pdf = opt_str(args, "pdf").or_else(|| if out_is_pdf { out } else { None });
+    let jpg = opt_str(args, "jpg");
+    let pdf = opt_str(args, "pdf");
     let theme = opt_str(args, "theme").unwrap_or("color");
-
-    let res = diff_impl_opts_with_theme(
+    let (_, val) = crate::command_dispatch::execute_diff(crate::command_dispatch::DiffRequest {
         file_a,
         file_b,
         layout,
-        !no_rotate,
+        auto_rotate: !no_rotate,
         tol,
+        auto_align,
+        with_axes,
+        out,
         pdf,
         jpg,
-        auto_align,
         theme,
-    )?;
-    let mut val =
-        serde_json::to_value(&res).map_err(|e| format!("Failed serializing diff result: {e}"))?;
-    if with_axes {
-        attach_axis_locations_to_json(&mut val, file_b, layout, !no_rotate)?;
-    }
-    if let (Some(obj), Some(ctx_val)) = (
-        val.as_object_mut(),
-        v7_bridge::build_context_applied_json(source_file.as_deref(), &pack),
-    ) {
-        obj.insert("context_applied".into(), ctx_val);
-    }
-    v7_bridge::finalize_saved_context_in_json(Path::new(file_b), &pack, save_context, Some(&mut val))?;
+        ctx: crate::command_dispatch::ContextOpts {
+            context: context_arg.as_deref(),
+            save_context,
+        },
+    })?;
     Ok(val)
 }
 
@@ -2625,8 +2573,12 @@ fn tool_cad_health(args: &Value) -> Result<Value, String> {
     let file = req_str(args, "file")?;
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
-    let res = compute_health_rs(file, layout, !no_rotate)?;
-    serde_json::to_value(&res).map_err(|e| format!("Failed serializing health result: {e}"))
+    let (_, val) = crate::command_dispatch::execute_health(crate::command_dispatch::HealthRequest {
+        file,
+        layout,
+        auto_rotate: !no_rotate,
+    })?;
+    Ok(val)
 }
 
 fn parse_annotations_value(val: &Value) -> Result<Vec<ReviewAnnotation>, String> {
@@ -2648,9 +2600,6 @@ fn tool_cad_annotate(args: &Value) -> Result<Value, String> {
     let out = req_str(args, "out")?;
     let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
     let save_context = opt_bool(args, "save_context", false);
-    let (source_file, pack) =
-        v7_bridge::resolve_rule_pack_readonly(Path::new(file), context_arg.as_deref())?;
-    let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
     let include_audit = opt_bool(args, "include_audit", false);
@@ -2677,26 +2626,23 @@ fn tool_cad_annotate(args: &Value) -> Result<Value, String> {
         all_notes.extend(parse_annotations_value(&parsed)?);
     }
 
-    let res = annotate_review_dxf_with_strict_opts(
-        file,
-        out,
-        &all_notes,
-        include_audit,
-        layer,
-        layout,
-        !no_rotate,
-        allow_lossy_dwg,
-        strict_lossless,
+    let (_, val) = crate::command_dispatch::execute_annotate(
+        crate::command_dispatch::AnnotateRequest {
+            file,
+            out,
+            notes: &all_notes,
+            include_audit,
+            layer,
+            layout,
+            auto_rotate: !no_rotate,
+            allow_lossy_dwg,
+            strict_lossless,
+            ctx: crate::command_dispatch::ContextOpts {
+                context: context_arg.as_deref(),
+                save_context,
+            },
+        },
     )?;
-    let mut val = serde_json::to_value(&res)
-        .map_err(|e| format!("Failed serializing annotate result: {e}"))?;
-    if let (Some(obj), Some(ctx_val)) = (
-        val.as_object_mut(),
-        v7_bridge::build_context_applied_json(source_file.as_deref(), &pack),
-    ) {
-        obj.insert("context_applied".into(), ctx_val);
-    }
-    v7_bridge::finalize_saved_context_in_json(Path::new(file), &pack, save_context, Some(&mut val))?;
     Ok(val)
 }
 

@@ -34,14 +34,20 @@ pub const MAX_MINSERT_GRID: usize = 200;
 
 /// Normalized scale & unit context computed for a drawing sheet so thresholds scale cleanly
 /// from meter/inch layouts to millimeter detail sheets without hardcoded world-unit constants.
+///
+/// Wraps [`cad_kernel::ScaleContext`] directly so typed [`cad_kernel::CadUnits`],
+/// [`cad_kernel::PhysicalMm`], and all scale-adaptive tolerance methods share a single source
+/// of truth across `cad-kernel` and `maiyulao-cad`.
 #[derive(Debug, Clone, Copy)]
-pub struct DrawingScaleContext {
-    pub sheet_w: f64,
-    pub sheet_h: f64,
-    pub sheet_diag: f64,
-    pub median_text_h: f64,
-    pub insunits_code: i16,
-    pub insunits_to_mm: Option<f64>,
+pub struct DrawingScaleContext(pub cad_kernel::ScaleContext);
+
+impl std::ops::Deref for DrawingScaleContext {
+    type Target = cad_kernel::ScaleContext;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
 impl DrawingScaleContext {
@@ -50,38 +56,26 @@ impl DrawingScaleContext {
         cad_plugin_api::rule_pack::insertion_unit(code).map(|(_, _, m)| m * 1000.0)
     }
 
+    #[inline]
+    pub fn into_scale_context(self) -> cad_kernel::ScaleContext {
+        self.0
+    }
+
     pub fn from_span_and_texts(
         doc: &CadDocument,
         span_w: f64,
         span_h: f64,
         text_heights: &[f64],
     ) -> Self {
-        let w = span_w.abs().max(1e-6);
-        let h = span_h.abs().max(1e-6);
-        let diag = w.hypot(h).max(1e-6);
         let insunits_code = doc.header.insertion_units;
         let insunits_to_mm = Self::insunits_scale_to_mm(insunits_code);
-        let mut hs: Vec<f64> = text_heights
-            .iter()
-            .copied()
-            .filter(|v| v.is_finite() && *v > 1e-6 && *v < 1e7)
-            .collect();
-        let median_text_h = if !hs.is_empty() {
-            hs.sort_by(|a, b| a.total_cmp(b));
-            hs[hs.len() / 2]
-        } else if diag.is_finite() && diag > 1e-5 {
-            (diag * 0.004).max(1e-4)
-        } else {
-            insunits_to_mm.map(|s| 3.5 / s).unwrap_or(2.5)
-        };
-        Self {
-            sheet_w: w,
-            sheet_h: h,
-            sheet_diag: diag,
-            median_text_h,
+        Self(cad_kernel::ScaleContext::new(
+            span_w,
+            span_h,
+            text_heights,
             insunits_code,
             insunits_to_mm,
-        }
+        ))
     }
 
     pub fn from_doc_and_ents(
@@ -157,39 +151,6 @@ impl DrawingScaleContext {
             .map(|b| ((b.xmax - b.xmin).abs(), (b.ymax - b.ymin).abs()))
             .unwrap_or((100.0, 100.0));
         Self::from_span_and_texts(doc, sw, sh, &text_hs)
-    }
-
-    pub fn leader_text_max_dist(&self) -> f64 {
-        (self.median_text_h * 8.0)
-            .max(self.sheet_diag * 0.03)
-            .max(1e-3)
-    }
-
-    pub fn leader_geom_max_dist(&self) -> f64 {
-        (self.median_text_h * 25.0)
-            .max(self.sheet_diag * 0.08)
-            .max(1e-3)
-    }
-
-    pub fn default_diff_tol(&self) -> f64 {
-        (self.sheet_diag * 0.002)
-            .max(self.median_text_h * 0.5)
-            .max(1e-4)
-    }
-
-    pub fn default_gap_tol(&self) -> f64 {
-        (self.sheet_diag * 2e-4)
-            .clamp(1e-4, (self.median_text_h * 0.25).max(1e-4))
-    }
-
-    pub fn min_area_eps(&self) -> f64 {
-        (self.sheet_diag * 1e-4).powi(2).max(1e-10)
-    }
-
-    pub fn text_search_radius(&self) -> f64 {
-        (self.median_text_h * 20.0)
-            .max(self.sheet_diag * 0.06)
-            .max(1e-3)
     }
 }
 

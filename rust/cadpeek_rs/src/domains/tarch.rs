@@ -26,9 +26,6 @@ pub use crate::protocol::{
 /// Classify a TianZheng (`TCH_*` / `TDb*` / `TArch`) DXF/DWG class or subclass name into a
 /// parametric custom-object family (strictly inside `domains/tarch.rs`, outside core `protocol.rs`).
 pub fn classify_tarch_class(name: &str) -> Option<TarchEntityKind> {
-    if crate::domains::titleblock::lexicon_ablation_enabled() {
-        return None;
-    }
     if !cad_enablers::is_tarch_class_name(name) {
         return None;
     }
@@ -62,9 +59,6 @@ fn has_bounded_ascii_marker(buf: &[u8], needle: &[u8]) -> bool {
 
 /// Scan raw file header bytes for TianZheng proprietary binary/ASCII signatures.
 pub fn scan_tarch_header_markers(buf: &[u8]) -> Vec<String> {
-    if crate::domains::titleblock::lexicon_ablation_enabled() {
-        return Vec::new();
-    }
     let mut markers = Vec::new();
     for needle in [b"TCH_".as_slice(), b"TArch", b"TDbSym", b"TIANZHENG"] {
         if has_bounded_ascii_marker(buf, needle) {
@@ -77,9 +71,6 @@ pub fn scan_tarch_header_markers(buf: &[u8]) -> Vec<String> {
 /// Return true if a DXF/DWG custom class/subclass name belongs to TianZheng Architecture.
 /// Delegates to the single source of truth in `cad_enablers::is_tarch_class_name`.
 pub fn is_tarch_class_name(name: &str) -> bool {
-    if crate::domains::titleblock::lexicon_ablation_enabled() {
-        return false;
-    }
     cad_enablers::is_tarch_class_name(name)
 }
 

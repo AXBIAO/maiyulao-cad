@@ -1658,7 +1658,7 @@ pub(crate) fn score_title_block_candidate_unified(
             continue;
         }
         let hooks = if use_domain_exclusions {
-            crate::cad_protocol::tb_hooks().filter(|h| !(h.lexicon_ablation_enabled)())
+            crate::cad_protocol::tb_hooks()
         } else {
             None
         };
@@ -1807,9 +1807,9 @@ pub(crate) fn extract_title_block_rs(
     bbox: Option<&BBoxDict>,
 ) -> Option<TitleBlockInfo> {
     let bb = bbox?;
-    let ablated = crate::domains::titleblock::lexicon_ablation_enabled();
+    let ablated = crate::cad_protocol::tb_ablated();
     let exact_key_label = |raw: &str| -> Option<(&'static str, bool)> {
-        crate::domains::titleblock::match_canonical_tb_label(raw)
+        crate::cad_protocol::tb_hooks().and_then(|h| (h.match_canonical_label)(raw))
     };
     let is_any_key_label = |raw: &str| -> bool {
         if exact_key_label(raw).is_some() {
@@ -1841,7 +1841,7 @@ pub(crate) fn extract_title_block_rs(
             continue;
         }
         let sc = if !ablated {
-            let kw = crate::domains::titleblock::count_tb_label_hits_in_cells(
+            let kw = crate::cad_protocol::count_tb_label_hits_via_hook(
                 gt.grid.iter().flat_map(|row| row.iter().map(String::as_str)),
             );
             if kw >= 2 { kw } else { 0 }
@@ -1922,7 +1922,7 @@ pub(crate) fn extract_title_block_rs(
                         }
                     }
                 } else if let Some((kl, is_dt, val)) =
-                    crate::domains::titleblock::match_inline_tb_prefix(cell_txt)
+                    crate::cad_protocol::tb_hooks().and_then(|h| (h.match_inline_prefix)(cell_txt))
                 {
                     // Pass 2b: Space-delimited or code-prefixed inline label (gated by domain lexicon).
                     if !is_dt || is_valid_date_field(&val) {
@@ -1991,7 +1991,7 @@ pub(crate) fn extract_title_block_rs(
         if ablated || br_texts.len() < 4 {
             return None;
         }
-        let kw_hits = crate::domains::titleblock::count_tb_label_hits_in_cells(
+        let kw_hits = crate::cad_protocol::count_tb_label_hits_via_hook(
             br_texts.iter().map(|t| t.text.as_str()),
         );
         if kw_hits < 3 {
@@ -2068,20 +2068,20 @@ pub(crate) fn extract_title_block_rs(
     // Deterministic label-neighbor contract only (zero domain keyword/length heuristics):
     // When no explicit label cell matches, fields faithfully return None while full `grid` &
     // `title_block_raw_cells` are exposed for upstream LLM/VLM interpretation.
-    let company = crate::domains::titleblock::lookup_canonical_tb_field(
+    let company = crate::cad_protocol::tb_lookup_slot(
         &fields,
         crate::cad_protocol::CanonicalTbSlot::Company,
     );
-    let project = crate::domains::titleblock::lookup_canonical_tb_field(
+    let project = crate::cad_protocol::tb_lookup_slot(
         &fields,
         crate::cad_protocol::CanonicalTbSlot::Project,
     );
     let is_title_boilerplate = |s: &str| -> bool {
-        crate::domains::titleblock::is_titleblock_boilerplate(s)
+        crate::cad_protocol::tb_is_boilerplate(s)
     };
 
     let mut fields_rejected: Vec<RejectedTitleField> = Vec::new();
-    let drawing_title = match crate::domains::titleblock::lookup_canonical_tb_field(
+    let drawing_title = match crate::cad_protocol::tb_lookup_slot(
         &fields,
         crate::cad_protocol::CanonicalTbSlot::DrawingTitle,
     ) {
@@ -2096,7 +2096,7 @@ pub(crate) fn extract_title_block_rs(
         }
         other => other,
     };
-    let drawing_no = match crate::domains::titleblock::lookup_canonical_tb_field(
+    let drawing_no = match crate::cad_protocol::tb_lookup_slot(
         &fields,
         crate::cad_protocol::CanonicalTbSlot::DrawingNo,
     ) {
@@ -2115,7 +2115,7 @@ pub(crate) fn extract_title_block_rs(
         }
         None => None,
     };
-    let scale = match crate::domains::titleblock::lookup_canonical_tb_field(
+    let scale = match crate::cad_protocol::tb_lookup_slot(
         &fields,
         crate::cad_protocol::CanonicalTbSlot::Scale,
     ) {
@@ -2134,7 +2134,7 @@ pub(crate) fn extract_title_block_rs(
         }
         None => None,
     };
-    let date = match crate::domains::titleblock::lookup_canonical_tb_field(
+    let date = match crate::cad_protocol::tb_lookup_slot(
         &fields,
         crate::cad_protocol::CanonicalTbSlot::Date,
     ) {
@@ -2156,14 +2156,14 @@ pub(crate) fn extract_title_block_rs(
 
     let mut captured_non_title: HashSet<String> = HashSet::new();
     for (k, v) in &fields {
-        if !crate::domains::titleblock::is_canonical_title_key(k) {
+        if !crate::cad_protocol::tb_is_title_key(k) {
             let comp: String = v.chars().filter(|c| !c.is_whitespace()).collect();
             if !comp.is_empty() {
                 captured_non_title.insert(comp);
             }
         }
     }
-    let use_domain_exclusions = !crate::domains::titleblock::lexicon_ablation_enabled();
+    let use_domain_exclusions = !crate::cad_protocol::tb_ablated();
     let drawing_title_candidate = score_title_block_candidate_unified(
         &tb_grid,
         best_gt,
@@ -2274,7 +2274,7 @@ pub(crate) fn extract_design_notes_rs(
             || t.starts_with("• ")
     };
     let is_plain_note_heading = |s: &str| -> bool {
-        crate::domains::titleblock::is_plain_note_heading_domain(s)
+        crate::cad_protocol::tb_is_plain_note_heading(s)
     };
     let is_short_heading_led_note = |ls: &[String]| -> bool {
         if ls.len() < 2 {

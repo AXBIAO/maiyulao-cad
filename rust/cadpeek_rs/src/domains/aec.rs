@@ -145,9 +145,6 @@ pub fn decode_rebar_private_codes_hook(
     font_name: &str,
     shx_registry: Option<&crate::shx_font::ShxFontRegistry>,
 ) -> Option<(String, bool)> {
-    if crate::domains::titleblock::lexicon_ablation_enabled() {
-        return None;
-    }
     if !has_rebar_private_codes(raw) {
         return None;
     }
@@ -162,9 +159,6 @@ pub fn decode_rebar_private_codes_hook(
 
 /// Domain predicate for Chinese structural seismic-grade design notes (`v7_bridge` elicitation).
 pub fn is_seismic_grade_note(raw: &str) -> bool {
-    if crate::domains::titleblock::lexicon_ablation_enabled() {
-        return false;
-    }
     let hit = raw.contains("抗震等级") || raw.contains("抗震设防");
     if hit {
         crate::rule_telemetry::record_hit("aec.seismic_grade_note");
@@ -240,10 +234,8 @@ pub struct AxisGrid {
     pub span_bbox: Option<[f64; 4]>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub inferred_from_bubbles: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub degraded: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub degraded_reasons: Vec<String>,
+    #[serde(flatten)]
+    pub degradation: cad_kernel::DegradationMeta,
 }
 
 fn r2(v: f64) -> f64 {
@@ -991,9 +983,9 @@ pub fn extract_axis_grid_from_ir(
         None
     };
 
-    let mut degraded_reasons = Vec::new();
+    let mut degradation = cad_kernel::DegradationMeta::new();
     if inferred_from_bubbles {
-        degraded_reasons.push("axis_lines_inferred_from_bubbles".to_string());
+        degradation.push("axis_lines_inferred_from_bubbles");
     }
     AxisGrid {
         ok: true,
@@ -1005,8 +997,7 @@ pub fn extract_axis_grid_from_ir(
         intersections,
         span_bbox,
         inferred_from_bubbles,
-        degraded: !degraded_reasons.is_empty(),
-        degraded_reasons,
+        degradation,
     }
 }
 
@@ -1652,10 +1643,8 @@ pub struct OverlayCheckReport {
     pub total_clashes: usize,
     pub clashes_truncated: bool,
     pub clashes: Vec<OverlayClashItem>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub degraded: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub degraded_reasons: Vec<String>,
+    #[serde(flatten)]
+    pub degradation: cad_kernel::DegradationMeta,
 }
 
 fn fit_helmert_2d(pairs: &[([f64; 2], [f64; 2])]) -> Option<(f64, f64, f64, f64, f64)> {
@@ -1909,8 +1898,7 @@ pub fn overlay_check_rs(
         total_clashes,
         clashes_truncated,
         clashes,
-        degraded: !degraded_reasons.is_empty(),
-        degraded_reasons,
+        degradation: cad_kernel::DegradationMeta::from_reasons(degraded_reasons),
     })
 }
 

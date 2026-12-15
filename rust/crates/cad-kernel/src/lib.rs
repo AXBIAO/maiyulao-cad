@@ -5,16 +5,22 @@
 //! Architectural boundary (enforced by Cargo at compile time):
 //! `cad-kernel` has ZERO dependencies on domain packs, plugins, enablers, or sidecars.
 
+pub mod ablation;
 pub mod canonical_scene;
 pub mod curves;
+pub mod degradation;
 pub mod expander;
 pub mod format_units;
+pub mod scale_context;
 pub mod transform;
 
+pub use ablation::domain_lexicons_disabled;
 pub use canonical_scene::{
     CanonicalClipRegion, CanonicalDiagnostics, CanonicalEntity, CanonicalScene,
     CanonicalVisualStyle,
 };
+pub use degradation::DegradationMeta;
+pub use scale_context::{CadUnits, PhysicalMm, ScaleContext};
 pub use expander::{
     as_insert, block_base_point, build_layer_states, check_block_expand, compose_mat2d,
     effective_child_layer, expand_insert_cells, expand_insert_cells_se3,

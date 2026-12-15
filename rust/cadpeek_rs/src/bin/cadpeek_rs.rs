@@ -11,8 +11,8 @@
 
 use _rust_core::cli_schema as schema;
 use _rust_core::domains::{
-    aec, attach_axis_locations_to_json, attach_axis_locations_with_grid,
-    enrich_audit_json_with_domain_filtered_returning_grid, mcad,
+    attach_axis_locations_to_json, attach_axis_locations_with_grid,
+    enrich_audit_json_with_domain_filtered_returning_grid,
 };
 
 use _rust_core::batch_frames::{
@@ -20,10 +20,7 @@ use _rust_core::batch_frames::{
     export_frames_unified_with_cad_rs, search_catalog_rs, search_dir_or_catalog_rs,
     split_frames_export_rs, split_frames_export_with_shx_rs, FramesOutput,
 };
-use _rust_core::health_annotate::{
-    annotate_review_dxf_with_strict_opts, audit_with_health, compute_health_rs,
-    ReviewAnnotation,
-};
+use _rust_core::health_annotate::{audit_with_health, ReviewAnnotation};
 use _rust_core::mcp_stdio::run_mcp_stdio_with_profile;
 use _rust_core::pdf_export::export_pdf_impl_with_layers;
 use _rust_core::render::{
@@ -37,7 +34,6 @@ use _rust_core::scene_ir::{
 use _rust_core::svg_labels::export_svg_with_font;
 use _rust_core::symbol_match::match_symbol_file_rs;
 use _rust_core::tiles::{generate_tiles_with_opts_and_layers_rs, parse_gcp_arg, GcpPoint};
-use _rust_core::topology::diff_impl_opts_with_theme;
 use _rust_core::v7_bridge::{self, finalize_measure_json};
 use _rust_core::{
     attach_frames_to_inspect_obj, build_layer_states, clear_cad_doc_cache, format_inspect_obj_value,
@@ -4502,52 +4498,28 @@ fn run() -> Result<(), String> {
             save_context,
             json,
         } => {
-            let (source_file, pack) = v7_bridge::resolve_rule_pack_readonly(
-                Path::new(&file_b),
-                context.as_deref(),
-            )?;
-            let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
-            let out_is_pdf = out
-                .as_deref()
-                .and_then(|p| Path::new(p).extension().and_then(|e| e.to_str()))
-                .map(|e| e.eq_ignore_ascii_case("pdf"))
-                .unwrap_or(false);
-            let eff_pdf = pdf.as_deref().or_else(|| if out_is_pdf { out.as_deref() } else { None });
-            let eff_jpg = jpg.as_deref().or_else(|| if !out_is_pdf { out.as_deref() } else { None });
-            let res = diff_impl_opts_with_theme(
-                &file_a,
-                &file_b,
-                &layout,
-                !no_rotate,
-                tol,
-                eff_pdf,
-                eff_jpg,
-                auto_align,
-                &theme,
+            let (res, val) = _rust_core::command_dispatch::execute_diff(
+                _rust_core::command_dispatch::DiffRequest {
+                    file_a: &file_a,
+                    file_b: &file_b,
+                    layout: &layout,
+                    auto_rotate: !no_rotate,
+                    tol,
+                    auto_align,
+                    with_axes,
+                    out: out.as_deref(),
+                    pdf: pdf.as_deref(),
+                    jpg: jpg.as_deref(),
+                    theme: &theme,
+                    ctx: _rust_core::command_dispatch::ContextOpts {
+                        context: context.as_deref(),
+                        save_context,
+                    },
+                },
             )?;
             if json {
-                let mut val = serde_json::to_value(&res)
-                    .map_err(|e| format!("Failed serializing diff result: {e}"))?;
-                if with_axes {
-                    attach_axis_locations_to_json(&mut val, &file_b, &layout, !no_rotate)?;
-                }
-                if let (Ok(cached), Some(obj)) = (load_cad_doc_cached(&file_b), val.as_object_mut()) {
-                    let snap = Value::Object(obj.clone());
-                    v7_bridge::attach_elicitation_and_context(
-                        obj,
-                        VerbKind::Diff,
-                        &cached.doc,
-                        Some(&snap),
-                        None,
-                        source_file.as_deref(),
-                        &pack,
-                        None,
-                    );
-                }
-                v7_bridge::finalize_saved_context_in_json(Path::new(&file_b), &pack, save_context, Some(&mut val))?;
                 print_json_pretty(&val)?;
             } else {
-                v7_bridge::finalize_saved_context_in_json(Path::new(&file_b), &pack, save_context, None)?;
                 println!(
                     "Diff [{}] A({}) vs B({}): unchanged={}, added={}, removed={}, modified={}",
                     res.layout,
@@ -4665,46 +4637,25 @@ fn run() -> Result<(), String> {
             save_context,
             json,
         } => {
-            let (source_file, pack) =
-                v7_bridge::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
-            let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
-            let grid = aec::extract_axis_grid_rs(&file, &layout, !no_rotate)?;
-            let located = if let Some(ref pt_str) = locate {
-                let parts: Vec<&str> = pt_str
-                    .split(|c: char| c == ',' || c.is_whitespace())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                if parts.len() != 2 {
-                    return Err(format!("InvalidPoint: expected 'x,y', got '{pt_str}'"));
-                }
-                let x: f64 = parts[0]
-                    .parse()
-                    .map_err(|_| format!("InvalidPoint: non-numeric x in '{pt_str}'"))?;
-                let y: f64 = parts[1]
-                    .parse()
-                    .map_err(|_| format!("InvalidPoint: non-numeric y in '{pt_str}'"))?;
-                grid.locate_point(x, y)
-            } else {
-                None
+            let locate_xy = match locate.as_deref() {
+                Some(pt_str) => Some(_rust_core::command_dispatch::parse_xy_str(pt_str)?),
+                None => None,
             };
+            let (grid, located, val) = _rust_core::command_dispatch::execute_axes(
+                _rust_core::command_dispatch::AxesRequest {
+                    file: &file,
+                    layout: &layout,
+                    auto_rotate: !no_rotate,
+                    locate: locate_xy,
+                    ctx: _rust_core::command_dispatch::ContextOpts {
+                        context: context.as_deref(),
+                        save_context,
+                    },
+                },
+            )?;
             if json {
-                let mut val = serde_json::to_value(&grid)
-                    .map_err(|e| format!("Failed serializing axis grid: {e}"))?;
-                if let Some(loc) = located {
-                    if let Some(obj) = val.as_object_mut() {
-                        obj.insert("located".into(), serde_json::to_value(&loc).unwrap_or(json!(null)));
-                    }
-                }
-                if let (Some(obj), Some(ctx_val)) = (
-                    val.as_object_mut(),
-                    v7_bridge::build_context_applied_json(source_file.as_deref(), &pack),
-                ) {
-                    obj.insert("context_applied".into(), ctx_val);
-                }
-                v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
                 print_json_pretty(&val)?;
             } else {
-                v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
                 println!(
                     "Axes [{}]: {} X-axes, {} Y-axes, {} intersections",
                     grid.layout,
@@ -4725,23 +4676,20 @@ fn run() -> Result<(), String> {
             save_context,
             json,
         } => {
-            let (source_file, pack) =
-                v7_bridge::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
-            let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
-            let rep = aec::cross_check_schedule_rs(&file, &layout, !no_rotate)?;
+            let (rep, val) = _rust_core::command_dispatch::execute_cross_check(
+                _rust_core::command_dispatch::CrossCheckRequest {
+                    file: &file,
+                    layout: &layout,
+                    auto_rotate: !no_rotate,
+                    ctx: _rust_core::command_dispatch::ContextOpts {
+                        context: context.as_deref(),
+                        save_context,
+                    },
+                },
+            )?;
             if json {
-                let mut val = serde_json::to_value(&rep)
-                    .map_err(|e| format!("Failed serializing cross_check result: {e}"))?;
-                if let (Some(obj), Some(ctx_val)) = (
-                    val.as_object_mut(),
-                    v7_bridge::build_context_applied_json(source_file.as_deref(), &pack),
-                ) {
-                    obj.insert("context_applied".into(), ctx_val);
-                }
-                v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
                 print_json_pretty(&val)?;
             } else {
-                v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
                 println!(
                     "CrossCheck [{}]: tables={} items={} match={} missing={} extra={}",
                     rep.layout,
@@ -4771,26 +4719,26 @@ fn run() -> Result<(), String> {
             save_context,
             json,
         } => {
-            _rust_core::error_classify::validate_finite_nonneg("--clash-tol", Some(clash_tol))?;
-            let (source_file, pack) =
-                v7_bridge::resolve_rule_pack_readonly(Path::new(&files[0]), context.as_deref())?;
-            let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
             let bl = parse_csv_list(&base_layer);
             let ol = parse_csv_list(&other_layer);
-            let rep = aec::overlay_check_rs(&files, &layout, !no_rotate, &bl, &ol, clash_tol, limit)?;
+            let (rep, val) = _rust_core::command_dispatch::execute_overlay_check(
+                _rust_core::command_dispatch::OverlayCheckRequest {
+                    files: &files,
+                    layout: &layout,
+                    auto_rotate: !no_rotate,
+                    base_layers: &bl,
+                    other_layers: &ol,
+                    clash_tol,
+                    limit,
+                    ctx: _rust_core::command_dispatch::ContextOpts {
+                        context: context.as_deref(),
+                        save_context,
+                    },
+                },
+            )?;
             if json {
-                let mut val = serde_json::to_value(&rep)
-                    .map_err(|e| format!("Failed serializing overlay_check result: {e}"))?;
-                if let (Some(obj), Some(ctx_val)) = (
-                    val.as_object_mut(),
-                    v7_bridge::build_context_applied_json(source_file.as_deref(), &pack),
-                ) {
-                    obj.insert("context_applied".into(), ctx_val);
-                }
-                v7_bridge::finalize_saved_context_in_json(Path::new(&files[0]), &pack, save_context, Some(&mut val))?;
                 print_json_pretty(&val)?;
             } else {
-                v7_bridge::finalize_saved_context_in_json(Path::new(&files[0]), &pack, save_context, None)?;
                 println!(
                     "OverlayCheck base={} axes={}x{} clashes={}",
                     rep.base_file, rep.base_axes[0], rep.base_axes[1], rep.total_clashes
@@ -4811,23 +4759,20 @@ fn run() -> Result<(), String> {
             save_context,
             json,
         } => {
-            let (source_file, pack) =
-                v7_bridge::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
-            let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
-            let rep = mcad::extract_pmi_rs(&file, &layout, !no_rotate)?;
+            let (rep, val) = _rust_core::command_dispatch::execute_pmi(
+                _rust_core::command_dispatch::PmiRequest {
+                    file: &file,
+                    layout: &layout,
+                    auto_rotate: !no_rotate,
+                    ctx: _rust_core::command_dispatch::ContextOpts {
+                        context: context.as_deref(),
+                        save_context,
+                    },
+                },
+            )?;
             if json {
-                let mut val = serde_json::to_value(&rep)
-                    .map_err(|e| format!("Failed serializing pmi result: {e}"))?;
-                if let (Some(obj), Some(ctx_val)) = (
-                    val.as_object_mut(),
-                    v7_bridge::build_context_applied_json(source_file.as_deref(), &pack),
-                ) {
-                    obj.insert("context_applied".into(), ctx_val);
-                }
-                v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
                 print_json_pretty(&val)?;
             } else {
-                v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
                 println!(
                     "PMI [{}]: GD&T={} ISO286={} Threads={} Chamfers={} Roughness={}",
                     rep.layout,
@@ -4874,9 +4819,15 @@ fn run() -> Result<(), String> {
             no_rotate,
             json,
         } => {
-            let res = compute_health_rs(&file, &layout, !no_rotate)?;
+            let (res, val) = _rust_core::command_dispatch::execute_health(
+                _rust_core::command_dispatch::HealthRequest {
+                    file: &file,
+                    layout: &layout,
+                    auto_rotate: !no_rotate,
+                },
+            )?;
             if json {
-                print_json_pretty(&res)?;
+                print_json_pretty(&val)?;
             } else {
                 println!(
                     "Health [{}]: {} ({} findings) | visible={}, texts={}, tables={}, oda_fallback={}",
@@ -4911,11 +4862,6 @@ fn run() -> Result<(), String> {
             save_context,
             json,
         } => {
-            let (source_file, pack) = v7_bridge::resolve_rule_pack_readonly(
-                Path::new(&file),
-                context.as_deref(),
-            )?;
-            let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
             let mut all_notes: Vec<ReviewAnnotation> = Vec::new();
             if let Some(ref np) = notes_json {
                 all_notes.extend(parse_notes_json_file(np)?);
@@ -4923,37 +4869,26 @@ fn run() -> Result<(), String> {
             for raw_note in &note {
                 all_notes.push(parse_review_note_arg(raw_note)?);
             }
-            let res = annotate_review_dxf_with_strict_opts(
-                &file,
-                &out,
-                &all_notes,
-                include_audit,
-                Some(&layer),
-                &layout,
-                !no_rotate,
-                allow_lossy_dwg,
-                strict_lossless,
+            let (res, val) = _rust_core::command_dispatch::execute_annotate(
+                _rust_core::command_dispatch::AnnotateRequest {
+                    file: &file,
+                    out: &out,
+                    notes: &all_notes,
+                    include_audit,
+                    layer: Some(&layer),
+                    layout: &layout,
+                    auto_rotate: !no_rotate,
+                    allow_lossy_dwg,
+                    strict_lossless,
+                    ctx: _rust_core::command_dispatch::ContextOpts {
+                        context: context.as_deref(),
+                        save_context,
+                    },
+                },
             )?;
             if json {
-                let mut val = serde_json::to_value(&res)
-                    .map_err(|e| format!("Failed serializing annotate result: {e}"))?;
-                if let (Ok(cached), Some(obj)) = (load_cad_doc_cached(&file), val.as_object_mut()) {
-                    let snap = Value::Object(obj.clone());
-                    v7_bridge::attach_elicitation_and_context(
-                        obj,
-                        VerbKind::Annotate,
-                        &cached.doc,
-                        Some(&snap),
-                        None,
-                        source_file.as_deref(),
-                        &pack,
-                        None,
-                    );
-                }
-                v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
                 print_json_pretty(&val)?;
             } else {
-                v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
                 println!(
                     "Annotated DXF -> {} (layer={}, added={}, audit_anomalies={})",
                     res.out_dxf_path,

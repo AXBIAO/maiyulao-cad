@@ -62,6 +62,9 @@ fn apply_private_pua_decoder(
     font_name: &str,
     shx_registry: Option<&ShxFontRegistry>,
 ) -> (String, bool) {
+    if cad_kernel::domain_lexicons_disabled() {
+        return (raw.to_string(), false);
+    }
     crate::ensure_domain_hooks_registered();
     if let Some(hook) = PRIVATE_PUA_DECODER.get() {
         if let Some(res) = hook(raw, font_name, shx_registry) {

@@ -240,10 +240,8 @@ pub struct AuditOutcome {
     pub total_gross_area_cad_lower_bound: Option<f64>,
     #[serde(default)]
     pub loops_incomplete: bool,
-    #[serde(default)]
-    pub degraded: bool,
-    #[serde(default)]
-    pub degraded_reasons: Vec<String>,
+    #[serde(flatten)]
+    pub degradation: cad_kernel::DegradationMeta,
     #[serde(default)]
     pub area_certainty: crate::scene_ir::AreaCertainty,
     #[serde(default)]
@@ -480,10 +478,7 @@ pub fn audit_impl_opts_with_gap_tol(
         bbox_filter,
         layers,
     )?;
-    if !out.degraded_reasons.is_empty() {
-        out.degraded = true;
-    }
-    if crate::has_doc_completeness_degradation(&out.degraded_reasons) {
+    if crate::has_doc_completeness_degradation(out.degradation.reasons()) {
         if let Some(g) = out.total_gross_area_cad.take() {
             out.total_gross_area_cad_lower_bound = Some(g);
         }
@@ -1073,7 +1068,10 @@ pub(crate) fn audit_doc_filtered_with_source(
         loop_summary.degraded_reasons.clone()
     };
     scene.append_doc_reasons(&mut degraded_reasons);
-    let degraded = noding_skipped || !degraded_reasons.is_empty();
+    let mut degradation = cad_kernel::DegradationMeta::from_reasons(degraded_reasons);
+    if noding_skipped {
+        degradation.mark_degraded();
+    }
     let excluded_nonplot_layers = if let Some(ref ps) = paper_space_breakdown {
         ps.paper_excluded_nonplot_layers.clone()
     } else {
@@ -1316,8 +1314,7 @@ pub(crate) fn audit_doc_filtered_with_source(
         total_net_area_cad_lower_bound,
         total_gross_area_cad_lower_bound,
         loops_incomplete,
-        degraded,
-        degraded_reasons,
+        degradation,
         area_certainty: if let Some(ref ps) = paper_space_breakdown {
             ps.combined_area_certainty
         } else {
@@ -1399,10 +1396,8 @@ pub struct DiffOutcome {
     pub representation_only_changes: Vec<DiffItem>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub alignment: Option<DiffAlignmentInfo>,
-    #[serde(default)]
-    pub degraded: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub degraded_reasons: Vec<String>,
+    #[serde(flatten)]
+    pub degradation: cad_kernel::DegradationMeta,
 }
 
 /// Continuous unquantized geometry summary for translation-invariant R*-tree tolerance
@@ -1721,7 +1716,8 @@ impl Similarity2D {
     }
 
     fn is_near_identity(&self, span_ref: f64, unchanged_tol: f64) -> bool {
-        let trans_tol = (span_ref * 1e-6).max(unchanged_tol * 0.25).max(1e-12);
+        let scale = cad_kernel::ScaleContext::new(span_ref, span_ref, &[], 0, None);
+        let trans_tol = scale.near_identity_trans_tol(unchanged_tol).value();
         (self.scale - 1.0).abs() < 1e-4
             && self.rot_rad.to_degrees().abs() < 0.01
             && self.tx.hypot(self.ty) < trans_tol
@@ -3664,10 +3660,10 @@ pub fn diff_impl_opts_with_theme(
         out_jpg = Some(jpg_p.to_string());
     }
 
+    let mut degradation = cad_kernel::DegradationMeta::from_reasons(diff_degraded_reasons);
     if unresolved_a + unresolved_b > 0 {
-        diff_degraded_reasons.push("curve_geometry_unresolved".to_string());
+        degradation.push("curve_geometry_unresolved");
     }
-    let diff_degraded = !diff_degraded_reasons.is_empty();
     Ok(DiffOutcome {
         ok: true,
         file_a: path_a.to_string(),
@@ -3689,8 +3685,7 @@ pub fn diff_impl_opts_with_theme(
         total_changes,
         representation_only_changes,
         alignment,
-        degraded: diff_degraded,
-        degraded_reasons: diff_degraded_reasons,
+        degradation,
     })
 }
 

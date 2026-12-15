@@ -401,15 +401,20 @@ pub fn register_frame_domain_hooks(border_hint: BorderNameHintFn, tb_roles: Fram
 
 #[inline]
 fn is_localized_border_name(name_lower: &str) -> bool {
+    if cad_kernel::domain_lexicons_disabled() {
+        return false;
+    }
     crate::ensure_domain_hooks_registered();
     BORDER_NAME_HINT_HOOK.get().is_some_and(|f| f(name_lower))
 }
 
 #[inline]
 fn extract_tb_csv_roles(tb: Option<&TitleBlockInfo>) -> [String; 8] {
-    crate::ensure_domain_hooks_registered();
-    if let Some(f) = FRAME_TB_CSV_ROLES_HOOK.get() {
-        return f(tb);
+    if !cad_kernel::domain_lexicons_disabled() {
+        crate::ensure_domain_hooks_registered();
+        if let Some(f) = FRAME_TB_CSV_ROLES_HOOK.get() {
+            return f(tb);
+        }
     }
     [
         tb.and_then(|t| t.drawing_no.clone()).unwrap_or_default(),

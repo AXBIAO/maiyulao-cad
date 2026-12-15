@@ -18,7 +18,7 @@ use crate::domains::arrow_attr::{extract_arrow_attributions_from_doc, Annotation
 use crate::render::load_cached_doc;
 use crate::{
     build_layer_states, collect_layouts, detect_ucs_deg, entity_is_visible, layout_entities,
-    ocs_to_wcs_xy, resolve_active_layout, rot_xy,
+    resolve_active_layout, rot_xy,
 };
 use acadrust::entities::Dimension;
 use acadrust::{CadDocument, EntityType};
@@ -700,10 +700,8 @@ pub struct PmiReport {
     pub unit_to_mm: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit_unavailable_reason: Option<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub degraded: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub degraded_reasons: Vec<String>,
+    #[serde(flatten)]
+    pub degradation: cad_kernel::DegradationMeta,
     pub gdt_count: usize,
     pub iso286_count: usize,
     pub thread_count: usize,
@@ -1323,7 +1321,8 @@ pub fn extract_pmi_from_doc(
 
         match e {
             EntityType::Tolerance(tol) => {
-                let xy = xform(tol.insertion_point.x, tol.insertion_point.y);
+                let [wx, wy] = crate::wcs_view::tolerance_anchor_wcs(tol);
+                let xy = xform(wx, wy);
                 let norm_tol = normalize_gdt_diameter_signs(&tol.text);
                 let rows = parse_gdt_tolerance_text(&norm_tol);
                 if !rows.is_empty() {
@@ -1333,8 +1332,7 @@ pub fn extract_pmi_from_doc(
             EntityType::Text(t) => {
                 let txt = decode_ctx.decode_text(&t.value, "").trim().to_string();
                 if !txt.is_empty() {
-                    let (wx, wy) =
-                        ocs_to_wcs_xy(t.normal, t.insertion_point.x, t.insertion_point.y, t.insertion_point.z);
+                    let [wx, wy] = crate::wcs_view::text_insertion_wcs(t);
                     let xy = xform(wx, wy);
                     let norm_txt = normalize_gdt_diameter_signs(&txt);
                     let rows = parse_gdt_tolerance_text(&norm_txt);
@@ -1348,7 +1346,7 @@ pub fn extract_pmi_from_doc(
                 if !att.flags.invisible {
                     let txt = decode_ctx.extract_attrib_text(doc, att, "");
                     if !txt.is_empty() {
-                        let (wx, wy) = crate::attrib_anchor_wcs(att);
+                        let [wx, wy] = crate::wcs_view::attrib_anchor_wcs_2d(att);
                         let xy = xform(wx, wy);
                         text_items.push((txt, xy, layer, false, false));
                     }
@@ -1356,7 +1354,8 @@ pub fn extract_pmi_from_doc(
             }
             EntityType::MText(m) => {
                 let raw_val = &m.value;
-                let xy = xform(m.insertion_point.x, m.insertion_point.y);
+                let [wx, wy] = crate::wcs_view::mtext_anchor_wcs(m);
+                let xy = xform(wx, wy);
                 let norm_raw = normalize_gdt_diameter_signs(raw_val);
                 let rows = parse_gdt_tolerance_text(&norm_raw);
                 if !rows.is_empty() {
@@ -1392,7 +1391,7 @@ pub fn extract_pmi_from_doc(
                 {
                     txt = format!("∅{txt}");
                 }
-                let Some((mw_x, mw_y)) = crate::dimension_text_middle_wcs(d.base()) else {
+                let Some([mw_x, mw_y]) = crate::wcs_view::dimension_text_middle_wcs_2d(d.base()) else {
                     return;
                 };
                 let xy = xform(mw_x, mw_y);
@@ -1605,11 +1604,11 @@ pub fn extract_pmi_from_doc(
                 }
             }
             EntityType::Circle(c) => {
-                let (wx, wy) = ocs_to_wcs_xy(c.normal, c.center.x, c.center.y, c.center.z);
+                let ([wx, wy], raw_r) = crate::wcs_view::circle_wcs(c);
                 let p = xform(wx, wy);
                 let sx = mat[0].hypot(mat[2]).abs().max(1e-9);
                 let sy = mat[1].hypot(mat[3]).abs().max(1e-9);
-                let r = c.radius.abs() * sx.max(sy);
+                let r = raw_r * sx.max(sy);
                 let idx = geom_meta.len();
                 geom_meta.push(("CIRCLE", layer, p));
                 geom_nodes.push(GeomWithData::new(
@@ -1639,14 +1638,9 @@ pub fn extract_pmi_from_doc(
                 ));
             }
             EntityType::LwPolyline(lp) => {
-                let pts: Vec<[f64; 2]> = lp
-                    .vertices
-                    .iter()
-                    .map(|v| {
-                        let (wx, wy) =
-                            ocs_to_wcs_xy(lp.normal, v.location.x, v.location.y, lp.elevation);
-                        xform(wx, wy)
-                    })
+                let pts: Vec<[f64; 2]> = crate::wcs_view::lwpolyline_vertices_wcs(lp)
+                    .into_iter()
+                    .map(|[wx, wy]| xform(wx, wy))
                     .collect();
                 if pts.len() >= 2 {
                     let count = if lp.is_closed { pts.len() } else { pts.len() - 1 };
@@ -1665,14 +1659,9 @@ pub fn extract_pmi_from_doc(
                 }
             }
             EntityType::Polyline2D(p2) => {
-                let pts: Vec<[f64; 2]> = p2
-                    .vertices
-                    .iter()
-                    .map(|v| {
-                        let (wx, wy) =
-                            ocs_to_wcs_xy(p2.normal, v.location.x, v.location.y, p2.elevation);
-                        xform(wx, wy)
-                    })
+                let pts: Vec<[f64; 2]> = crate::wcs_view::polyline2d_vertices_wcs(p2)
+                    .into_iter()
+                    .map(|[wx, wy]| xform(wx, wy))
                     .collect();
                 let closed = p2.flags.is_closed();
                 if pts.len() >= 2 {
@@ -1692,11 +1681,11 @@ pub fn extract_pmi_from_doc(
                 }
             }
             EntityType::Arc(a) => {
-                let (wx, wy) = ocs_to_wcs_xy(a.normal, a.center.x, a.center.y, a.center.z);
-                let p = xform(wx, wy);
+                let w_arc = crate::wcs_view::arc_wcs(a);
+                let p = xform(w_arc.center[0], w_arc.center[1]);
                 let sx = mat[0].hypot(mat[2]).abs().max(1e-9);
                 let sy = mat[1].hypot(mat[3]).abs().max(1e-9);
-                let r = a.radius.abs() * sx.max(sy);
+                let r = w_arc.radius * sx.max(sy);
                 let idx = geom_meta.len();
                 geom_meta.push(("ARC", layer, p));
                 geom_nodes.push(GeomWithData::new(
@@ -2305,13 +2294,13 @@ pub fn extract_pmi_from_doc(
         extract_arrow_attributions_from_doc(doc, file_str, layout_arg, auto_rotate)
             .unwrap_or_default();
 
-    let mut degraded_reasons = Vec::new();
+    let mut degradation = cad_kernel::DegradationMeta::new();
     let unit_unavailable_reason = if insunits_to_mm.is_none() {
         let reason = format!(
             "unitless_or_unknown_insunits({})",
             doc.header.insertion_units
         );
-        degraded_reasons.push(reason.clone());
+        degradation.push(reason.clone());
         Some(reason)
     } else {
         None
@@ -2323,8 +2312,7 @@ pub fn extract_pmi_from_doc(
         layout: decode_ctx.decode_text(&raw_layout, ""),
         unit_to_mm: insunits_to_mm,
         unit_unavailable_reason,
-        degraded: !degraded_reasons.is_empty(),
-        degraded_reasons,
+        degradation,
         gdt_count: gdt_frames.len(),
         iso286_count: iso286_fits.len(),
         thread_count: threads.len(),

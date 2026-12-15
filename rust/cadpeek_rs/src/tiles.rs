@@ -1625,10 +1625,8 @@ pub struct TilePyramidOutcome {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epsg_source: Option<String>,
     pub geodata: Option<GeoDataInfo>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub degraded: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub degraded_reasons: Vec<String>,
+    #[serde(flatten)]
+    pub degradation: cad_kernel::DegradationMeta,
     pub indexed_entities: usize,
     pub indexed_labels: usize,
     pub elapsed_ms: u64,
@@ -2544,11 +2542,12 @@ pub fn generate_tiles_with_opts_and_layers_rs(
             epsg: mapper.as_ref().and_then(|m| m.epsg),
             epsg_source: mapper.as_ref().map(|m| m.epsg_source.to_string()),
             geodata,
-            degraded: mapper.as_ref().is_some_and(|m| !m.degraded_reasons.is_empty()),
-            degraded_reasons: mapper
-                .as_ref()
-                .map(|m| m.degraded_reasons.clone())
-                .unwrap_or_default(),
+            degradation: cad_kernel::DegradationMeta::from_reasons(
+                mapper
+                    .as_ref()
+                    .map(|m| m.degraded_reasons.clone())
+                    .unwrap_or_default(),
+            ),
             indexed_entities: ir.primitives.len(),
             indexed_labels: 0,
             elapsed_ms: t0.elapsed().as_millis() as u64,
@@ -2991,11 +2990,12 @@ pub fn generate_tiles_with_opts_and_layers_rs(
         epsg: mapper.as_ref().and_then(|m| m.epsg),
         epsg_source: mapper.as_ref().map(|m| m.epsg_source.to_string()),
         geodata,
-        degraded: mapper.as_ref().is_some_and(|m| !m.degraded_reasons.is_empty()),
-        degraded_reasons: mapper
-            .as_ref()
-            .map(|m| m.degraded_reasons.clone())
-            .unwrap_or_default(),
+        degradation: cad_kernel::DegradationMeta::from_reasons(
+            mapper
+                .as_ref()
+                .map(|m| m.degraded_reasons.clone())
+                .unwrap_or_default(),
+        ),
         indexed_entities,
         indexed_labels: label_points.len(),
         elapsed_ms,
