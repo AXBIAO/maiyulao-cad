@@ -16,7 +16,32 @@
 - [x] 2. 建立文档、对象引用和事务。拒绝过期或不明确的目标、非法参数和无法安全处理的对象。
 - [x] 3. 接入三端编辑入口。实现独立 INSERT 平移。保证失败时源文件和已有目标不变。
 - [x] 4. 对 DWG 和 DXF 各移动一个实例 300 mm。核对其余实例、图块定义、图层、元数据、尺寸及面积，检查三端一致、失败回滚及并发发布。
-- [ ] 5. 运行项目门禁和回归，记录真实结果、复现命令和边界。提交分支供评审。
+- [x] 5. 运行项目门禁和回归，记录真实结果、复现命令和边界。提交分支供评审。
+
+## 本地验收记录
+
+2026-12-15 在调试构建上用 CLI、MCP 和 Python 分别编辑 DWG 与 DXF。样例三扇同名门中，仅将放置点为 (3900, 180) 的实例移到 (4200, 180)。其余 12 个实例、文字、图层统计、6 个尺寸和 AREA 外轮廓 72 m² 均保持一致。ezdxf 独立审计 DXF，未报告错误或修复。另测了 XDATA 保留、过期版本、批次失败、越界移动和并发写入同一路径。
+
+局部渲染可见门弧与原墙体重叠。该样例用于验证独立实例定位，不能作为完成门墙改造的施工图。返回的 `readback_verified` 表示回读通过已实现的字段检查，不担保任意 CAD 扩展数据或设计约束。
+
+对 15 张公开 DWG，各取首个模型空间顶层、无属性、非动态的本地图块，沿世界 X 轴平移一个图纸单位。7 张无候选，4 张写回并复查成功，3 张旧版图因回读属性或对象差异拒写，1 张含外参拒写。该抽查不能外推整库编辑成功率。自动化用例固定了 `blocks_and_tables`、AC1018 和外参图三个场景。
+
+本地 Rust 主包通过 453 项、忽略 4 项，其余工作区通过 103 项。Python 绘图与写回专项通过 62 项，公开图纸、MCP 传输和架构回归通过 119 项。Node 通过 5 项。P2 架构和版本同步检查通过。本次未执行本地 Release 构建或完整 Python 测试矩阵。草稿 PR #20 依赖 #19，当前目标分支未触发主分支 CI。
+
+在仓库根目录按[绘图指南](../examples/drawing.md)复现实例。以下命令使用已安装调试版 PyO3 的虚拟环境。
+
+```sh
+export RUSTUP_TOOLCHAIN=1.98.0
+export CAD_BIN="$PWD/rust/cadpeek_rs/target/debug/maiyulao-cad"
+export MAIYULAO_CAD_BIN="$CAD_BIN"
+cargo test --manifest-path rust/cadpeek_rs/Cargo.toml --no-default-features --features cli
+cargo test --manifest-path rust/cadpeek_rs/Cargo.toml --workspace --exclude maiyulao-cad
+.venv/bin/pytest -q tests/test_create_drawing.py tests/test_edit_drawing.py tests/test_writeback_fidelity.py tests/test_review_hardening_regressions.py tests/test_v10_convergence_gate.py
+.venv/bin/pytest -q tests/test_public_15_dwg_gate.py tests/test_mcp_transport.py tests/test_architecture_governance.py
+node --test tests/node_runtime.test.js
+python3 scripts/ci/verify_architecture_gates.py --phase p2
+python3 scripts/ci/sync_versions.py --check
+```
 
 ## 后续扩展顺序
 
