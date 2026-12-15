@@ -7,14 +7,12 @@ from typing import Any
 from . import _rust_core
 
 __version__: str = _rust_core.version()
+version = _rust_core.version
+build_id = _rust_core.build_id
 
 
 def _call_json(fn: Any, *args: Any, **kwargs: Any) -> Any:
     return json.loads(fn(*args, **kwargs))
-
-
-version = _rust_core.version
-build_id = _rust_core.build_id
 
 
 def clear_doc_cache() -> None:
