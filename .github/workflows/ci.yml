@@ -92,6 +92,8 @@ jobs:
       - name: Build standalone CLI for CLI/agent integration tests
         working-directory: rust/cadpeek_rs
         run: cargo build --release --no-default-features --features cli --bin maiyulao-cad
+      - name: Check curve topology, area, elapsed time and peak memory
+        run: .venv/bin/python scripts/eval/curve_regression.py rust/cadpeek_rs/target/release/maiyulao-cad
       - name: Build & install PyO3 extension into .venv
         run: VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release
       - name: Verify runtime, API contracts, conservation and independent public controls

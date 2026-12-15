@@ -115,10 +115,10 @@ impl SplineSpan {
         self.solve_arc(arc).map(|(hits, _, _, _)| hits)
     }
 
-    fn solve_arc(
+    fn radial_polynomial(
         &self,
         arc: &ProjectedArc,
-    ) -> Result<(Vec<ArcCrossing>, CubicBez, CubicBez, f64), &'static str> {
+    ) -> Result<([f64; 7], CubicBez, CubicBez, f64), &'static str> {
         let (det, scale) = arc.crossing_frame().ok_or("degenerate_arc")?;
         // In the (u,v) basis the projected conic is the unit circle.
         let unit = |p: Point| {
@@ -162,6 +162,98 @@ impl SplineSpan {
         if !poly.is_finite() || !error.is_finite() || error >= 1e-6 {
             return Err("ill_conditioned");
         }
+        Ok((coeff, bez, den, error))
+    }
+
+    /// Parameters at radial extrema, transverse contacts and arc sample rays.
+    /// On a short angularly monotone polynomial span these partition the
+    /// projected strip into pieces whose sampled chords cannot alternate sides.
+    pub fn radial_stations(&self, arc: &ProjectedArc, n: usize) -> Option<Vec<f64>> {
+        self.polynomial()?;
+        let (coeff, bez, _, error) = self.radial_polynomial(arc).ok()?;
+        let points = [bez.p0, bez.p1, bez.p2, bez.p3].map(|p| p.to_vec2());
+        let sign = points[0].cross(points[3]).signum();
+        // Ordered control rays within a half plane imply a monotone angle.
+        for (i, p) in points.iter().enumerate() {
+            if (p.hypot() - 1.).abs() > 0.1
+                || points[i + 1..]
+                    .iter()
+                    .any(|q| p.dot(*q) <= 0. || sign * p.cross(*q) < 0.)
+            {
+                return None;
+            }
+        }
+        let angle = |p: kurbo::Vec2| {
+            let a = ((p.atan2() - arc.start) * arc.sweep.signum()).rem_euclid(TAU);
+            if TAU - a < error {
+                0.
+            } else {
+                a
+            }
+        };
+        let a = angle(points[0]);
+        let b = angle(points[3]);
+        if n == 0
+            || a.max(b) > arc.sweep.abs() + error
+            || (b - a) * arc.sweep.signum() * sign <= 0.
+            || (a - b).abs() >= PI / 2.
+        {
+            return None;
+        }
+        let poly = Poly::new(coeff);
+        let tol = 32. * f64::EPSILON;
+        let mut cuts = vec![0., 1.];
+        cuts.extend(poly.deriv().roots_between(0., 1., tol).iter().copied());
+        cuts.sort_by(f64::total_cmp);
+        // This is an eligibility test only. Never flatten a resolved offset.
+        if cuts.iter().any(|&t| poly.eval(t).abs() > 1e-4) {
+            return None;
+        }
+        let roots = poly.roots_between(0., 1., tol);
+        let mut crossings = Vec::new();
+        for w in cuts.windows(2) {
+            let (l, r) = (poly.eval(w[0]), poly.eval(w[1]));
+            if l.abs() > 2. * error && r.abs() > 2. * error && l.signum() != r.signum() {
+                crossings.push(*roots.iter().find(|&&t| w[0] < t && t < w[1])?);
+            }
+        }
+        cuts.extend(crossings);
+        let step = arc.sweep.abs() / n as f64;
+        let lo = (a.min(b) / step).floor() as usize + 1;
+        let hi = (a.max(b) / step).ceil() as usize;
+        if hi.saturating_sub(lo) > 512 {
+            return None;
+        }
+        for i in lo..hi {
+            let (s, c) = (arc.start + arc.sweep.signum() * step * i as f64).sin_cos();
+            let [u, v, w, z] = points.map(|p| c * p.y - s * p.x);
+            let ray = Poly::new([
+                u,
+                3. * (v - u),
+                3. * (w - 2. * v + u),
+                z - 3. * w + 3. * v - u,
+            ]);
+            if u.abs() <= error || z.abs() <= error {
+                continue;
+            }
+            let hits = ray.roots_between(0., 1., tol);
+            if hits.len() != 1 {
+                return None;
+            }
+            cuts.push(hits[0]);
+        }
+        cuts.sort_by(f64::total_cmp);
+        cuts.dedup_by(|a, b| (*a - *b).abs() <= tol);
+        Some(cuts)
+    }
+
+    fn solve_arc(
+        &self,
+        arc: &ProjectedArc,
+    ) -> Result<(Vec<ArcCrossing>, CubicBez, CubicBez, f64), &'static str> {
+        let (coeff, bez, den, error) = self.radial_polynomial(arc)?;
+        let (_, scale) = arc.crossing_frame().ok_or("degenerate_arc")?;
+        let poly = Poly::new(coeff);
         let at = |t| projected(bez.eval(t), den.eval(t));
         let radial = |t| at(t).to_vec2().hypot() - 1.;
         // Even-multiplicity contacts can be absent from the sign-changing roots.

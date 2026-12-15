@@ -97,7 +97,7 @@ fn indexed_layer_preserves_holes_repeats_and_original_input_ids() {
     let whole = partitioned_area(&inputs[..3], None);
     assert_eq!(whole.0, 105.);
     let mut trace = Space::default();
-    let layer = partitioned_area_indices(&inputs, [2, 0, 0, 3].into_iter(), None, &mut OverlayError::default(), Some(&mut trace));
+    let layer = partitioned_area_indices(&inputs, [2, 0, 0, 3].into_iter(), None, &mut OverlayError::default(), &super::OverlayBudget::default(), Some(&mut trace));
     assert_eq!(layer.0, 112.);
     assert!(!layer.3);
     let mut ids: Vec<_> = trace.components.iter().flat_map(|c| c.inputs.iter().copied()).collect();
@@ -182,7 +182,7 @@ fn corrected_pair_requires_disjoint_interiors_and_no_native_arc() {
     let check = |other: &ContourNode, expected: f64, tolerance: f64| {
         for pair in [[&left, other], [other, &left]] {
             let mut stats = OverlayError::default();
-            let (area, _, approx) = union_area_of_level(&pair, &mut stats, None, 0).unwrap();
+            let (area, _, approx) = union_area_of_level(&pair, &mut stats, &super::OverlayBudget::default(), None, 0).unwrap();
             assert_eq!(stats.union_calls, usize::from(expected != 2.25));
             assert!((area - expected).abs() <= tolerance, "{area} vs {expected}");
             assert!(approx);

@@ -164,14 +164,19 @@ pub(super) fn stitch(
         .max(1e-6);
     // A pair of crossings can fall between adjacent samples, even in
     // different chord components. Resolve them before partitioning.
-    let replacements = if !line_faces && skips.is_none()
+    let mut radial = std::collections::BTreeSet::new();
+    let mut replacements = if !line_faces && skips.is_none()
         && !gap_tol_opt.is_some_and(|g| g > 0.) {
         let mut parts = super::spline_nodes::line_contacts(scene, &finite_segs);
-        super::curve_nodes::recover_lenses(scene, &finite_segs, &mut parts);
+        super::curve_nodes::recover_lenses(scene, &finite_segs, &mut parts, &mut radial);
         parts
     } else {
         BTreeMap::new()
     };
+    let previous_precision = !replacements.is_empty();
+    super::radial::align(scene, &finite_segs, radial, &mut replacements);
+    let radial_keys: std::collections::BTreeSet<_> = replacements.keys()
+        .filter_map(|&i| finite_segs[i].origin.map(|o| o.chord)).collect();
     let finite_segs = if replacements.is_empty() {
         finite_segs
     } else {
@@ -311,12 +316,21 @@ pub(super) fn stitch(
         let precision = if replacements.is_empty() { None } else {
             let keys: std::collections::BTreeSet<_> = seg_slice.iter()
                 .filter(|s| s.is_approx && s.exact_len > 0. && s.src_arc.is_none())
-                .filter_map(|s| s.origin.map(|o| o.chord)).collect();
+                .filter_map(|s| s.origin.map(|o| o.chord))
+                .filter(|key| previous_precision || radial_keys.contains(key)).collect();
             (!keys.is_empty()).then(|| super::spline_nodes::Precision {
                 keys, already_noded: false, tol: (open_eps_len * 1e-5).max(
                     64. * f64::EPSILON * cluster_ox.abs().max(cluster_oy.abs())),
             })
         };
+        // In a radially aligned strip the separation can be smaller than
+        // the snap tolerance of the entire connected component.
+        let open_eps_area = if let Some(ref p) = precision {
+            if seg_slice.iter().all(|s| p.contains(s) || s.src_arc.is_some()) && seg_slice.iter().any(|s| p.contains(s) && s.origin.is_some_and(|o|
+                scene.entities[o.chord[0]].projected_arc.is_some())) {
+                p.tol.powi(2).min(open_eps_area)
+            } else { open_eps_area }
+        } else { open_eps_area };
         let (mut stitched_local, step_trunc, noding_budget_err) =
             super::extract_cycles_from_open_segments_local_with_limits(
                 seg_slice, snap_tol_space, open_eps_len, open_eps_area,

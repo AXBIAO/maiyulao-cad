@@ -7094,12 +7094,19 @@ fn node_open_segments_local_with_limits(
         );
     }
     // Purely deterministic operation step budget (zero wall-clock Instant::now() non-determinism).
-    let eff_max_pair_checks: u64 = max_pair_checks.unwrap_or_else(|| {
+    let mut eff_max_pair_checks: u64 = max_pair_checks.unwrap_or_else(|| {
         budget_ms
             .map(|ms| ms.saturating_mul(200).min(6_000_000).max(1))
             .unwrap_or(6_000_000)
     });
 
+    let aligned = match arc_overlap::align(segments, max_total_splits, &mut eff_max_pair_checks) {
+        Ok(arcs) => arcs,
+        Err(reason) => return (Vec::new(), Some(reason)),
+    };
+    let segments = aligned.as_ref().map_or(segments, |a| a.segments.as_slice());
+    let max_total_splits = max_total_splits - (segments.len() - n);
+    let n = segments.len();
     let items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = segments
         .iter()
         .enumerate()
@@ -10159,6 +10166,7 @@ fn batched_curve_union(
 fn union_area_of_level(
     nodes: &[&ContourNode],
     stats: &mut OverlayError,
+    budget: &OverlayBudget,
     #[cfg(test)] mut trace: Option<&mut area_trace::Component>,
     #[cfg(test)] depth: usize,
 ) -> Option<(f64, usize, bool)> {
@@ -10187,6 +10195,9 @@ fn union_area_of_level(
         let curved = members.iter().any(|n| n.is_curved || n.arc.is_some() || n.curve_segments.is_some());
         used_curve_discretization |= curved;
         let steps = compute_level_overlay_steps(&members);
+        if curved && !budget.charge(steps.estimated) {
+            return None;
+        }
         let bound = curved.then(|| steps.sampling_bound(&members));
         if let Some(bound) = bound {
             crate::cad_trace!("area.union_sampling",
@@ -10225,8 +10236,8 @@ fn union_area_of_level(
             [a, b] if a.is_curved && b.is_curved
                 && a.arc.is_none() && b.arc.is_none()
                 && a.curve_segments.is_none() && b.curve_segments.is_none()
-                && (0..2).any(|axis| a.bbox[axis + 2] == b.bbox[axis]
-                    || b.bbox[axis + 2] == a.bbox[axis]) => a.area + b.area,
+                && (0..2).any(|axis| a.bbox[axis + 2] <= b.bbox[axis]
+                    || b.bbox[axis + 2] <= a.bbox[axis]) => a.area + b.area,
             _ => {
                 if let Some(bound) = bound { group_stats.sample(bound); }
                 stats.merge(group_stats, 1.);
@@ -10254,7 +10265,7 @@ fn partitioned_area(
     contours: &[AreaContour],
     #[cfg(test)] trace: Option<&mut area_trace::Space>,
 ) -> (f64, f64, usize, bool, bool) {
-    partitioned_area_indices(contours, 0..contours.len(), None, &mut OverlayError::default(), #[cfg(test)] trace)
+    partitioned_area_indices(contours, 0..contours.len(), None, &mut OverlayError::default(), &OverlayBudget::default(), #[cfg(test)] trace)
 }
 
 fn partitioned_area_indices(
@@ -10262,6 +10273,7 @@ fn partitioned_area_indices(
     indices: impl ExactSizeIterator<Item = usize>,
     evidence: Option<&FxHashMap<usize, Result<f64, &'static str>>>,
     stats: &mut OverlayError,
+    budget: &OverlayBudget,
     #[cfg(test)] trace: Option<&mut area_trace::Space>,
 ) -> (f64, f64, usize, bool, bool) {
     let input_count = indices.len();
@@ -10305,7 +10317,7 @@ fn partitioned_area_indices(
             .map(|&ci| shift_area_contour(&contours[valid_idx[ci]], min_x, min_y));
         local_area(shifted, eps_len, eps_area, |i| {
             evidence.and_then(|map| map.get(&valid_idx[comp[i]])).copied()
-        }, local, #[cfg(test)] detail)
+        }, local, budget, #[cfg(test)] detail)
     };
     #[cfg(test)]
     let enabled = trace.is_some();
@@ -10388,6 +10400,7 @@ fn local_area(
     eps_area: f64,
     evidence: impl Fn(usize) -> Option<Result<f64, &'static str>>,
     stats: &mut OverlayError,
+    budget: &OverlayBudget,
     #[cfg(test)] mut trace: Option<&mut area_trace::Component>,
 ) -> Option<(f64, f64, usize, bool)> {
     let mut unique = deduplicate_area_contours_local(contours, eps_len, eps_area, #[cfg(test)] trace.as_deref_mut());
@@ -10400,7 +10413,7 @@ fn local_area(
         return Some((0.0, 0.0, 0, false));
     }
     let by_depth = contours_by_depth(&unique, eps_len);
-    area_by_depth(&by_depth, stats, #[cfg(test)] trace)
+    area_by_depth(&by_depth, stats, budget, #[cfg(test)] trace)
 }
 
 fn contours_by_depth(unique: &[ContourNode], eps_len: f64) -> Vec<Vec<&ContourNode>> {
@@ -10418,16 +10431,17 @@ fn contours_by_depth(unique: &[ContourNode], eps_len: f64) -> Vec<Vec<&ContourNo
 fn area_by_depth(
     by_depth: &[Vec<&ContourNode>],
     stats: &mut OverlayError,
+    budget: &OverlayBudget,
     #[cfg(test)] mut trace: Option<&mut area_trace::Component>,
 ) -> Option<(f64, f64, usize, bool)> {
     let (gross_area, outer_cnt, mut used_curve_discretization) =
-        union_area_of_level(&by_depth[0], stats, #[cfg(test)] trace.as_deref_mut(), #[cfg(test)] 0)?;
+        union_area_of_level(&by_depth[0], stats, budget, #[cfg(test)] trace.as_deref_mut(), #[cfg(test)] 0)?;
     let mut net_area = gross_area;
     for (d, level) in by_depth.iter().enumerate().skip(1) {
         if level.is_empty() {
             continue;
         }
-        let (u_d, _, lvl_curved) = union_area_of_level(level, stats, #[cfg(test)] trace.as_deref_mut(), #[cfg(test)] d)?;
+        let (u_d, _, lvl_curved) = union_area_of_level(level, stats, budget, #[cfg(test)] trace.as_deref_mut(), #[cfg(test)] d)?;
         used_curve_discretization |= lvl_curved;
         if d % 2 == 1 {
             net_area -= u_d;
@@ -10480,7 +10494,7 @@ fn net_area_via_overlay(contours: &[Vec<[f64; 2]>]) -> (f64, usize) {
             )
         })
         .collect();
-    let (net, _gross, cnt, _) = local_area(shifted.into_iter(), eps_len, eps_area, |_| None, &mut OverlayError::default(), None).unwrap();
+    let (net, _gross, cnt, _) = local_area(shifted.into_iter(), eps_len, eps_area, |_| None, &mut OverlayError::default(), &OverlayBudget::default(), None).unwrap();
     (net, cnt)
 }
 
@@ -10513,6 +10527,10 @@ mod curve_check;
 mod loop_measure;
 mod overlay_error;
 use overlay_error::OverlayError;
+mod overlay_budget;
+use overlay_budget::OverlayBudget;
+mod arc_overlap;
+mod radial;
 mod curve_nodes;
 mod spline_nodes;
 mod polygonize;
@@ -11245,6 +11263,7 @@ fn compute_closed_loops_with_all_opts_budgeted(
     #[cfg(test)]
     let mut traces = Vec::new();
     let mut overlay_error = OverlayError::default();
+    let overlay_budget = OverlayBudget::default();
     let mut total_net_area = 0.0_f64;
     let mut total_gross_area = 0.0_f64;
     let mut total_hatch_area = 0.0_f64;
@@ -11604,7 +11623,7 @@ fn compute_closed_loops_with_all_opts_budgeted(
         let mut space_error = OverlayError::default();
         let (net_space, gross_space, shapes_cnt, incomplete, overlay_curved) =
             partitioned_area_indices(&all_overlay_inputs[..whole_len], 0..whole_len, evidence,
-                &mut space_error, #[cfg(test)] traces.last_mut());
+                &mut space_error, &overlay_budget, #[cfg(test)] traces.last_mut());
         overlay_error.merge(space_error, inv_scale);
         if compute_per_layer && !incomplete && !scene.model_clips.is_empty()
             && scene.active_layout.eq_ignore_ascii_case("Model")
@@ -11614,7 +11633,7 @@ fn compute_closed_loops_with_all_opts_budgeted(
             } else {
                 source::clip_area(
                     scene, &all_overlay_inputs[..whole_len],
-                    raw_loops.iter().map(|r| (r.inputs.clone(), &r.origins)), net_space,
+                    raw_loops.iter().map(|r| (r.inputs.clone(), &r.origins)), net_space, &overlay_budget,
                 )
             });
         }
@@ -11654,7 +11673,7 @@ fn compute_closed_loops_with_all_opts_budgeted(
                 let evaluate = |(key, indices): (String, Vec<usize>)| {
                     let (net, _, _, partial, curved) =
                         partitioned_area_indices(&all_overlay_inputs, indices.into_iter(), evidence,
-                            &mut OverlayError::default(), #[cfg(test)] None);
+                            &mut OverlayError::default(), &overlay_budget, #[cfg(test)] None);
                     (key, net * inv_scale2, partial, curved)
                 };
                 let layer_nets: Vec<_> = if entries.len() >= 2 && whole_len >= 128 {
@@ -11781,6 +11800,18 @@ fn compute_closed_loops_with_all_opts_budgeted(
         row.id = i + 1;
     }
 
+    if overlay_budget.exhausted() {
+        // Which component runs first depends on Rayon scheduling. Do not
+        // expose schedule-dependent partial sums or estimated precision.
+        any_area_degraded = true;
+        any_incomplete = true;
+        total_gross_area = 0.;
+        overlay_error = OverlayError::default();
+        overlay_shapes_count = 0;
+        clip_area = Some(Err("conic_overlay_point_budget"));
+        degraded_reasons.retain(|r| r != "conic_overlay_point_budget");
+        degraded_reasons.push(format!("conic_overlay_point_budget(total_limit={})", overlay_budget.limit));
+    }
     // Mathematical semantics for degraded areas:
     // - Gross area is monotone non-negative additive, so observed gross area IS a valid lower bound.
     // - Net area uses Even-Odd subtraction (outer - holes). Missing a damaged spline or budgeted
@@ -12581,8 +12612,11 @@ fn compute_level_overlay_steps(nodes: &[&ContourNode]) -> OverlaySampling {
                     PolyCurveSeg::Line(..) => count = count.saturating_add(1),
                 }
             }
+        } else {
+            count = count.saturating_add(n.pts.len());
         }
     }
+    plan.estimated = count;
     // The area lost to n chords is bounded by |det| * angle^3 / (12 n^2).
     // Allocate n proportional to the cube root of that coefficient, retaining
     // the same total area tolerance even for short arcs on very large circles.
@@ -12828,7 +12862,7 @@ fn evaluate_region_with_clips<C: std::borrow::Borrow<AreaContour>>(
         };
 
         if inside {
-            let Some((net, gross, _, curved)) = area_by_depth(&by_depth, &mut OverlayError::default(), #[cfg(test)] None)
+            let Some((net, gross, _, curved)) = area_by_depth(&by_depth, &mut OverlayError::default(), &OverlayBudget::default(), #[cfg(test)] None)
             else {
                 budget_exceeded = true;
                 break;

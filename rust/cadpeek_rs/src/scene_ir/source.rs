@@ -1114,6 +1114,7 @@ pub(super) fn clip_area<'a>(
     contours: &[super::AreaContour],
     loops: impl Iterator<Item = (std::ops::Range<usize>, &'a super::LoopOrigins)>,
     original: f64,
+    budget: &super::OverlayBudget,
 ) -> Result<ClipArea, &'static str> {
     use super::{AreaCertainty, PreparedModelRegionContours};
     use std::collections::BTreeMap;
@@ -1177,6 +1178,7 @@ pub(super) fn clip_area<'a>(
                 component.into_iter(),
                 None,
                 &mut super::OverlayError::default(),
+                budget,
                 #[cfg(test)]
                 None,
             );

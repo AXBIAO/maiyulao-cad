@@ -125,6 +125,7 @@ pub(super) fn recover_lenses(
     scene: &NormalizedScene,
     segments: &[&OpenSeg],
     replacements: &mut std::collections::BTreeMap<usize, Vec<OpenSeg>>,
+    radial: &mut std::collections::BTreeSet<(usize,usize,usize,usize)>,
 ) {
     use rstar::AABB;
     if !segments.iter().any(|s| s.src_arc.is_some())
@@ -212,8 +213,18 @@ pub(super) fn recover_lenses(
                 }
                 let lens = match span.arc_lens(arc) {
                     Ok(lens) => lens,
-                    Err("crossing_count") => continue,
+                    Err("crossing_count") => {
+                        // Disjoint near-parallel curves can have many
+                        // intersections between their independent chords.
+                        if span.radial_stations(arc, conic.points.len().saturating_sub(1)).is_some() {
+                            radial.insert((row, base, hit.data, arc_base));
+                        }
+                        continue;
+                    }
                     Err(reason) => {
+                        if reason == "ambiguous_contact" {
+                            radial.insert((row,base,hit.data,arc_base));
+                        }
                         let count = skipped.entry(reason).or_default();
                         *count += 1;
                         if *count == 1 {

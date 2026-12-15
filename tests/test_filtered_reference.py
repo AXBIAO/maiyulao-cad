@@ -94,6 +94,35 @@ def test_overlapping_open_arcs_do_not_enclose_area(tmp_path, end_a, end_b, radiu
     assert area == 0.0
 
 
+@pytest.mark.parametrize("rotation,z,close", [
+    (0, 0, False), (300, 8, False), (0, 0, True), (300, 0, True)
+])
+def test_partial_coincident_arcs_share_samples(tmp_path, rotation, z, close):
+    doc = ezdxf.new("R2010")
+    model = doc.modelspace()
+    for start, end, height in [(0, 85, 0), (95, 170, 0), (5, 170, z)]:
+        model.add_arc((0, 0, height), 10, start + rotation, end + rotation)
+    if close:
+        def endpoint(degrees):
+            a = math.radians(degrees + rotation)
+            return 10 * math.cos(a), 10 * math.sin(a)
+        model.add_line(endpoint(170), endpoint(0))
+    path = tmp_path / "partial.dxf"
+    doc.saveas(path)
+    theta = math.radians(170)
+    expected = 50 * (theta - math.sin(theta)) if close else 0.0
+    for flags in ([], ["--loops"]):
+        value = _run_json(common.cad_bin(), ["measure", str(path), "--layout", "Model",
+                                               "--json", *flags])
+        assert not value["loops_incomplete"]
+        assert value["total_net_area"] == pytest.approx(expected, rel=1e-8)
+        if flags:
+            assert value["total"] == int(close)
+        else:
+            length = 10 * math.radians(325) + (20 * math.sin(theta / 2) if close else 0)
+            assert value["total_linear_length"] == pytest.approx(length, rel=1e-8)
+
+
 def test_distinct_quarter_arcs_preserve_narrow_sector(tmp_path):
     doc = ezdxf.new("R2010")
     model = doc.modelspace()
