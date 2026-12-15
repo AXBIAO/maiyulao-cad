@@ -13593,7 +13593,7 @@ pub(crate) fn paperspace_measure_with_visibility(
         "preparations" => preparations,
         "peak_sets" => peak_sets,
     );
-    let (union_gross_raw, union_net_raw, union_certainty) = if viewport_entries.is_empty() || vp_clips.is_empty() {
+    let (union_gross_raw, union_net_raw, union_certainty) = if viewport_entries.is_empty() {
         (Some(0.0), Some(0.0), AreaCertainty::Exact)
     } else if any_vp_noding_degraded {
         let worst_vp = viewport_entries

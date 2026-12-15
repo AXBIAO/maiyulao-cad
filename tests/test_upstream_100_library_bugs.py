@@ -645,12 +645,16 @@ def test_t19_degenerate_and_dense_splines(tmp_path: Path):
 
 
 def test_t20_empty_drawing_zero_entities_renders_clean_canvas(tmp_path: Path):
-    """Empty DXF with 0 visible entities renders valid blank JPEG without panic."""
+    """Empty DXF with 0 visible entities rejects implicit fake bbox (#6.17) and renders clean blank JPEG with explicit bbox."""
     doc = ezdxf.new("R2010")
     p = tmp_path / "t20_empty.dxf"
     doc.saveas(str(p))
     out = tmp_path / "t20.jpg"
-    rr = json.loads(_rust_core.render_file(str(p), str(out), "auto", True, "light", None, 400, 100, None))
+    with pytest.raises(ValueError, match="EmptyFile"):
+        _rust_core.render_file(str(p), str(out), "auto", True, "light", None, 400, 100, None)
+    rr = json.loads(
+        _rust_core.render_file(str(p), str(out), "auto", True, "light", (0.0, 0.0, 100.0, 100.0), 400, 100, None)
+    )
     assert rr["visible_entities"] == 0
     _verify_valid_jpeg(out)
 
@@ -1017,7 +1021,7 @@ def test_j11_solid_pure_white_canvas_jpeg_encoder_4(tmp_path: Path):
     p = tmp_path / "j11.dxf"
     doc.saveas(str(p))
     out = tmp_path / "j11.jpg"
-    _rust_core.render_file(str(p), str(out), "auto", True, "light", None, 256, 50, None)
+    _rust_core.render_file(str(p), str(out), "auto", True, "light", (0.0, 0.0, 100.0, 100.0), 256, 50, None)
     _verify_valid_jpeg(out)
     with Image.open(out) as im:
         assert min(im.convert("RGB").getpixel((10, 10))) > 250
@@ -1029,7 +1033,7 @@ def test_j12_solid_pure_black_dark_canvas(tmp_path: Path):
     p = tmp_path / "j12.dxf"
     doc.saveas(str(p))
     out = tmp_path / "j12.jpg"
-    _rust_core.render_file(str(p), str(out), "auto", True, "dark", None, 256, 50, None)
+    _rust_core.render_file(str(p), str(out), "auto", True, "dark", (0.0, 0.0, 100.0, 100.0), 256, 50, None)
     _verify_valid_jpeg(out)
     with Image.open(out) as im:
         assert max(im.convert("RGB").getpixel((10, 10))) < 5
@@ -1311,7 +1315,7 @@ def test_p17_aci7_light_vs_dark_consistency_ezdxf_227(tmp_path: Path):
 
 
 def test_p18_all_frozen_layers_no_empty_shape_error_ezdxf_1096(tmp_path: Path):
-    """ezdxf #1096: All-frozen-layer drawing succeeds on both Rust & PyMuPDF without EmptyShapeError."""
+    """ezdxf #1096: All-frozen-layer drawing reports EmptyFile without implicit fake bbox (#6.17) and renders cleanly with explicit bbox."""
     doc = ezdxf.new("R2010")
     doc.layers.add("FRZ", color=1).freeze()
     doc.modelspace().add_line((0, 0), (100, 100), dxfattribs={"layer": "FRZ"})
@@ -1320,7 +1324,9 @@ def test_p18_all_frozen_layers_no_empty_shape_error_ezdxf_1096(tmp_path: Path):
     out = tmp_path / "p18_rust.jpg"
     info = inspect_cad(p)
     assert info["visible_entities"] == 0
-    crop_cad(p, out)
+    with pytest.raises(ValueError, match="EmptyFile"):
+        crop_cad(p, out)
+    crop_cad(p, out, bbox=(0.0, 0.0, 100.0, 100.0))
     _verify_valid_jpeg(out)
 
 

@@ -110,7 +110,12 @@ def test_v10_dim_anchors_sub_views_and_layout_all_e2e(tmp_path: Path):
     assert q_all.get("hit_count", len(q_all.get("hits", []))) >= 2
 
     m_all = _run_cli("measure", str(dxf_p), "--layout", "all", "--json")
-    assert m_all.get("total_net_area", 0.0) >= 499_999.0
+    assert m_all.get("total_net_area") is None
+    assert m_all.get("total_net_area_unavailable_reason") == "mixed_layout_coordinate_systems"
+    model_row = next(
+        r for r in m_all.get("layouts_data", []) if r.get("active_layout", "").lower() == "model"
+    )
+    assert model_row.get("total_net_area", 0.0) >= 499_999.0
 
     a_all = _run_cli("audit", str(dxf_p), "--layout", "all", "--json")
     assert a_all.get("ok") is True
