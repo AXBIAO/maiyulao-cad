@@ -1,7 +1,5 @@
 """卖鱼佬看图王 (Maiyulao CAD) — thin PyO3 JSON wrapper over ``cadpeek._rust_core``."""
 
-from __future__ import annotations
-
 import json
 from pathlib import Path
 from typing import Any
@@ -158,9 +156,7 @@ def diff_drawings(
 
 def create_drawing(spec: dict[str, Any], out_path: str | Path) -> dict[str, Any]:
     """Create a new editable Model-space DWG/DXF from an inline drawing specification."""
-    return _call_json(
-        _rust_core.create_drawing_json, json.dumps(spec, ensure_ascii=False, allow_nan=False), str(out_path),
-    )
+    return _call_json(_rust_core.create_drawing_json, json.dumps(spec, allow_nan=False), str(out_path))
 
 
 def annotate_drawing(
