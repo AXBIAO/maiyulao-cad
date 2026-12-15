@@ -34,10 +34,18 @@ impl OverlayBudget {
                 "exceeded"=>true,"reason"=>"component_exceeds_limit");
             return false;
         }
-        let update = self.used.fetch_update(Relaxed, Relaxed, |used| {
-            (used <= self.limit).then(|| used.saturating_add(points).min(self.limit + 1))
-        });
-        let Ok(before) = update else { return false };
+        // Keep the exhausted sentinel sticky across concurrent component charges.
+        let mut before = self.used.load(Relaxed);
+        loop {
+            if before > self.limit {
+                return false;
+            }
+            let next = before.saturating_add(points).min(self.limit + 1);
+            match self.used.compare_exchange_weak(before, next, Relaxed, Relaxed) {
+                Ok(_) => break,
+                Err(observed) => before = observed,
+            }
+        }
         let fits = points <= self.limit - before;
         if !fits || points > super::MAX_OVERLAY_CONIC_POINTS {
             crate::cad_trace!("area.overlay_budget","limit"=>self.limit,"used"=>before,
@@ -45,6 +53,22 @@ impl OverlayBudget {
         }
         fits
     }
+}
+
+#[test]
+fn concurrent_charges_share_one_allowance() {
+    let budget = OverlayBudget {
+        limit: 1024,
+        used: AtomicUsize::new(0),
+    };
+    let accepted: usize = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..4)
+            .map(|_| scope.spawn(|| (0..512).filter(|_| budget.charge(1)).count()))
+            .collect();
+        workers.into_iter().map(|w| w.join().unwrap()).sum()
+    });
+    assert_eq!(accepted, budget.limit);
+    assert!(budget.exhausted());
 }
 
 #[test]
