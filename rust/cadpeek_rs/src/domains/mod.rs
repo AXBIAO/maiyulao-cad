@@ -28,6 +28,7 @@ pub fn default_domain_analyzer_registry() -> cad_plugin_api::AnalyzerRegistry {
 
 use crate::render::load_cached_doc;
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 fn item_xy(item: &Value) -> Option<(f64, f64)> {
@@ -80,8 +81,13 @@ pub fn attach_axis_locations_to_json(
     auto_rotate: bool,
 ) -> Result<(), String> {
     let grid = aec::extract_axis_grid_rs(file, layout, auto_rotate)?;
+    attach_axis_locations_with_grid(val, &grid);
+    Ok(())
+}
+
+pub fn attach_axis_locations_with_grid(val: &mut Value, grid: &aec::AxisGrid) {
     let Some(obj) = val.as_object_mut() else {
-        return Ok(());
+        return;
     };
     obj.insert(
         "axis_grid_summary".into(),
@@ -92,7 +98,7 @@ pub fn attach_axis_locations_to_json(
         }),
     );
     if !grid.has_grid() {
-        return Ok(());
+        return;
     }
     for key in [
         "entities",
@@ -116,7 +122,145 @@ pub fn attach_axis_locations_to_json(
             }
         }
     }
-    Ok(())
+}
+
+/// Attach `axis_location` strings for either a single layout or `--layout all` (grouping items
+/// by their `layout` / `space` field and extracting each layout's axis grid independently).
+/// Optional axis-enrichment failures are recorded in `degraded_reasons` rather than discarding
+/// the primary query result.
+pub fn attach_axis_locations_for_layout_or_all(
+    val: &mut Value,
+    file: &str,
+    layout: &str,
+    auto_rotate: bool,
+) {
+    if !layout.eq_ignore_ascii_case("all") {
+        if let Err(err) = attach_axis_locations_to_json(val, file, layout, auto_rotate) {
+            push_optional_enrichment_degraded(val, &format!("with_axes_unavailable({err})"));
+        }
+        return;
+    }
+    let layout_names: Vec<String> = {
+        let mut names = Vec::new();
+        let mut seen = HashSet::new();
+        if let Some(obj) = val.as_object() {
+            if let Some(arr) = obj.get("layouts_queried").and_then(|v| v.as_array()) {
+                for l in arr {
+                    if let Some(s) = l.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        if seen.insert(s.to_ascii_lowercase()) {
+                            names.push(s.to_string());
+                        }
+                    }
+                }
+            }
+            for key in ["entities", "hits", "instances", "matches"] {
+                if let Some(arr) = obj.get(key).and_then(|v| v.as_array()) {
+                    for item in arr {
+                        if let Some(s) = item
+                            .get("layout")
+                            .or_else(|| item.get("space"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let lay = s.split(':').next().unwrap_or(s);
+                            if seen.insert(lay.to_ascii_lowercase()) {
+                                names.push(lay.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if names.is_empty() {
+            if let Ok((doc, _, _)) = load_cached_doc(Path::new(file)) {
+                let ls = crate::build_layer_states(&doc);
+                names = crate::list_target_layouts_for_all(&doc, &ls);
+            }
+        }
+        names
+    };
+
+    let mut grids: HashMap<String, aec::AxisGrid> = HashMap::new();
+    let mut total_x = 0usize;
+    let mut total_y = 0usize;
+    let mut total_intersections = 0usize;
+    let mut per_layout_summary = serde_json::Map::new();
+    for lay in &layout_names {
+        match aec::extract_axis_grid_rs(file, lay, auto_rotate) {
+            Ok(grid) => {
+                total_x += grid.x_axes.len();
+                total_y += grid.y_axes.len();
+                total_intersections += grid.intersections.len();
+                per_layout_summary.insert(
+                    lay.clone(),
+                    json!({
+                        "x_axes": grid.x_axes.len(),
+                        "y_axes": grid.y_axes.len(),
+                        "intersections": grid.intersections.len(),
+                    }),
+                );
+                grids.insert(lay.to_ascii_lowercase(), grid);
+            }
+            Err(err) => {
+                push_optional_enrichment_degraded(
+                    val,
+                    &format!("with_axes_layout_unavailable({lay}: {err})"),
+                );
+            }
+        }
+    }
+
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    obj.insert(
+        "axis_grid_summary".into(),
+        json!({
+            "x_axes": total_x,
+            "y_axes": total_y,
+            "intersections": total_intersections,
+            "by_layout": per_layout_summary,
+        }),
+    );
+    for key in ["entities", "hits", "instances", "matches"] {
+        if let Some(arr) = obj.get_mut(key).and_then(|v| v.as_array_mut()) {
+            for item in arr {
+                let lay_key = item
+                    .get("layout")
+                    .or_else(|| item.get("space"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.split(':').next().unwrap_or(s).trim().to_ascii_lowercase());
+                let Some(lk) = lay_key else { continue };
+                let Some(grid) = grids.get(&lk) else { continue };
+                if !grid.has_grid() {
+                    continue;
+                }
+                if let Some((x, y)) = item_xy(item) {
+                    if let Some(loc) = grid.locate_point(x, y) {
+                        if let Some(m) = item.as_object_mut() {
+                            m.insert("axis_location".into(), json!(loc.description));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn push_optional_enrichment_degraded(val: &mut Value, reason: &str) {
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    obj.insert("degraded".into(), json!(true));
+    let entry = obj
+        .entry("degraded_reasons".to_string())
+        .or_insert_with(|| json!([]));
+    if let Some(arr) = entry.as_array_mut() {
+        if !arr.iter().any(|v| v.as_str() == Some(reason)) {
+            arr.push(json!(reason));
+        }
+    }
 }
 
 /// Enrich a core `audit` JSON object in-place when `--domain aec` or `--domain mcad` is selected.
@@ -144,6 +288,24 @@ pub fn enrich_audit_json_with_domain_filtered(
     bbox_filter: Option<[f64; 4]>,
     layers: &[String],
 ) -> Result<(), String> {
+    let _ = enrich_audit_json_with_domain_filtered_returning_grid(
+        audit_obj, file, layout, auto_rotate, domain, bbox_filter, layers,
+    )?;
+    Ok(())
+}
+
+/// Same as [`enrich_audit_json_with_domain_filtered`], additionally returning the unfiltered
+/// [`aec::AxisGrid`] when `domain == "aec"` so callers with `--with-axes` reuse it instead of
+/// rebuilding `RichSceneIR` and re-decoding TArch entities.
+pub fn enrich_audit_json_with_domain_filtered_returning_grid(
+    audit_obj: &mut serde_json::Map<String, Value>,
+    file: &str,
+    layout: &str,
+    auto_rotate: bool,
+    domain: &str,
+    bbox_filter: Option<[f64; 4]>,
+    layers: &[String],
+) -> Result<Option<aec::AxisGrid>, String> {
     let norm_bbox =
         bbox_filter.map(|[x0, y0, x1, y1]| [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]);
     let layer_set: std::collections::HashSet<String> = layers
@@ -174,9 +336,22 @@ pub fn enrich_audit_json_with_domain_filtered(
         true
     };
 
-    match domain.trim().to_ascii_lowercase().as_str() {
+    let domain_norm = crate::error_classify::validate_domain(domain)?;
+    match domain_norm {
         "aec" => {
-            let mut grid = aec::extract_axis_grid_rs(file, layout, auto_rotate)?;
+            let path = Path::new(file);
+            let (doc, _, _) = load_cached_doc(path)?;
+            // Build TArch report and AxisGrid once per audit call, sharing them across
+            // cross_check_schedule, virtual rooms, and optional --with-axes attachment.
+            let decoded_tarch = tarch::decode_tarch_entities(&doc);
+            let unfiltered_grid = aec::extract_axis_grid_with_doc(
+                &doc,
+                path,
+                layout,
+                auto_rotate,
+                Some(&decoded_tarch),
+            )?;
+            let mut grid = unfiltered_grid.clone();
             if !layer_set.is_empty() || norm_bbox.is_some() {
                 let keep_axis = |ax: &aec::AxisLine| -> bool {
                     if !layer_set.is_empty() && !layer_set.contains(&ax.layer.to_ascii_lowercase())
@@ -197,6 +372,30 @@ pub fn enrich_audit_json_with_domain_filtered(
                 };
                 grid.x_axes.retain(|ax| keep_axis(ax));
                 grid.y_axes.retain(|ax| keep_axis(ax));
+                grid.oblique_axes.retain(|ob| {
+                    let ly_ok = layer_set.is_empty()
+                        || layer_set.contains(&ob.layer.to_ascii_lowercase());
+                    let bb_ok = norm_bbox.map_or(true, |nb| {
+                        let x0 = ob.p0[0].min(ob.p1[0]);
+                        let y0 = ob.p0[1].min(ob.p1[1]);
+                        let x1 = ob.p0[0].max(ob.p1[0]);
+                        let y1 = ob.p0[1].max(ob.p1[1]);
+                        x1 >= nb[0] && x0 <= nb[2] && y1 >= nb[1] && y0 <= nb[3]
+                    });
+                    ly_ok && bb_ok
+                });
+                grid.arc_axes.retain(|aa| {
+                    let ly_ok = layer_set.is_empty()
+                        || layer_set.contains(&aa.layer.to_ascii_lowercase());
+                    let bb_ok = norm_bbox.map_or(true, |nb| {
+                        aa.center[0] + aa.radius >= nb[0]
+                            && aa.center[0] - aa.radius <= nb[2]
+                            && aa.center[1] + aa.radius >= nb[1]
+                            && aa.center[1] - aa.radius <= nb[3]
+                    });
+                    ly_ok && bb_ok
+                });
+                grid.rebuild_intersections_and_span();
             }
             if grid.has_grid() {
                 if let Some(arr) = audit_obj
@@ -234,9 +433,17 @@ pub fn enrich_audit_json_with_domain_filtered(
                     }
                 }
             }
-            let mut cc = aec::cross_check_schedule_rs(file, layout, auto_rotate).ok();
+            let mut cc = aec::cross_check_schedule_with_context(
+                file,
+                layout,
+                auto_rotate,
+                Some(&unfiltered_grid),
+                Some(&decoded_tarch),
+            )
+            .ok();
             if let Some(ref mut rep) = cc {
                 if !layer_set.is_empty() || norm_bbox.is_some() {
+                    let (mut matched, mut plan_missing, mut plan_extra) = (0usize, 0usize, 0usize);
                     for item in &mut rep.items {
                         item.plan_occurrences.retain(|o| {
                             if let Some(nb) = norm_bbox {
@@ -250,12 +457,24 @@ pub fn enrich_audit_json_with_domain_filtered(
                         });
                         item.plan_qty = item.plan_occurrences.len();
                         item.delta = item.plan_qty as isize - item.table_qty as isize;
+                        item.status = if item.delta == 0 {
+                            matched += 1;
+                            "match"
+                        } else if item.delta < 0 {
+                            plan_missing += 1;
+                            "plan_missing"
+                        } else {
+                            plan_extra += 1;
+                            "plan_extra"
+                        };
                     }
+                    rep.items_checked = rep.items.len();
+                    rep.matched = matched;
+                    rep.plan_missing = plan_missing;
+                    rep.plan_extra = plan_extra;
                 }
             }
-            let mut tarch = load_cached_doc(Path::new(file))
-                .ok()
-                .map(|(doc, _, _)| tarch::decode_tarch_entities(&doc));
+            let mut tarch = Some(decoded_tarch.clone());
             if let Some(ref mut tr) = tarch {
                 if !layer_set.is_empty() || norm_bbox.is_some() {
                     let us = tr.unit_scale;
@@ -268,13 +487,23 @@ pub fn enrich_audit_json_with_domain_filtered(
                             })
                     });
                     tr.decoded_count = tr.entities.len();
+                    tr.walls = tr.entities.iter().filter(|e| e.kind == tarch::TarchEntityKind::Wall).count();
+                    tr.openings = tr.entities.iter().filter(|e| e.kind == tarch::TarchEntityKind::Opening).count();
+                    tr.columns = tr.entities.iter().filter(|e| e.kind == tarch::TarchEntityKind::Column).count();
+                    tr.axes = tr.entities.iter().filter(|e| e.kind == tarch::TarchEntityKind::Axis).count();
+                    tr.elevations = tr.entities.iter().filter(|e| e.kind == tarch::TarchEntityKind::Elevation).count();
                 }
             }
-            let mut vrooms_rep = load_cached_doc(Path::new(file)).ok().and_then(|(doc, _, _)| {
-                aec_rooms::extract_rooms_on_layers(
-                    &doc, file, layout, auto_rotate, Some(&grid), &layer_set,
-                ).ok()
-            });
+            let mut vrooms_rep = aec_rooms::extract_rooms_on_layers_with_tarch(
+                &doc,
+                file,
+                layout,
+                auto_rotate,
+                Some(&grid),
+                &layer_set,
+                Some(&decoded_tarch),
+            )
+            .ok();
             if let Some(ref mut vr) = vrooms_rep {
                 if !layer_set.is_empty() || norm_bbox.is_some() {
                     vr.virtual_rooms.retain(|r| {
@@ -285,6 +514,12 @@ pub fn enrich_audit_json_with_domain_filtered(
                             true
                         }
                     });
+                    if let Some(nb) = norm_bbox {
+                        vr.door_openings.retain(|d| {
+                            d.xy[0] >= nb[0] && d.xy[0] <= nb[2]
+                                && d.xy[1] >= nb[1] && d.xy[1] <= nb[3]
+                        });
+                    }
                     vr.virtual_rooms_total_area_m2 = if vr.unit_inferred || vr.virtual_rooms.is_empty() {
                         None
                     } else {
@@ -318,6 +553,21 @@ pub fn enrich_audit_json_with_domain_filtered(
                 .as_ref()
                 .map(|r| r.door_openings.clone())
                 .unwrap_or_default();
+            if let Some(ref r) = vrooms_rep {
+                if r.degradation.degraded {
+                    audit_obj.insert("degraded".into(), json!(true));
+                    let entry = audit_obj
+                        .entry("degraded_reasons")
+                        .or_insert_with(|| json!([]));
+                    if let Some(arr) = entry.as_array_mut() {
+                        for reason in &r.degradation.degraded_reasons {
+                            if !arr.iter().any(|v| v.as_str() == Some(reason.as_str())) {
+                                arr.push(json!(reason));
+                            }
+                        }
+                    }
+                }
+            }
             audit_obj.insert(
                 "aec".into(),
                 json!({
@@ -334,10 +584,15 @@ pub fn enrich_audit_json_with_domain_filtered(
                         "area_m2_unavailable_reason": r.area_m2_unavailable_reason,
                         "wall_pairs_detected": r.wall_pairs_detected,
                         "virtual_bridges_inserted": r.virtual_bridges_inserted,
+                        "segments_filtered": r.segments_filtered,
+                        "door_openings_truncated": r.door_openings_truncated,
+                        "degraded": r.degradation.degraded,
+                        "degraded_reasons": r.degradation.degraded_reasons,
                     })),
                     "annotation_attributions": arrow_attrs,
                 }),
             );
+            return Ok(Some(unfiltered_grid));
         }
         "mcad" => {
             let mut pmi = mcad::extract_pmi_rs(file, layout, auto_rotate)?;
@@ -355,10 +610,9 @@ pub fn enrich_audit_json_with_domain_filtered(
                 pmi.roughness.retain(|r| keep_pt_layer(r.xy, &r.layer));
                 pmi.general_toleranced_dims
                     .retain(|g| keep_pt_layer(g.xy, &g.layer));
+                // Preserve global `balloon_no` assigned across the full layout so filtered
+                // queries identify the exact same inspection characteristic (#8.12).
                 pmi.balloons.retain(|b| keep_pt_layer(b.xy, &b.layer));
-                for (i, b) in pmi.balloons.iter_mut().enumerate() {
-                    b.balloon_no = i + 1;
-                }
                 pmi.annotation_attributions.retain(|a| {
                     let ly = a.target_layer.as_deref().unwrap_or("");
                     keep_pt_layer(a.arrow_tip_xy, ly)
@@ -380,5 +634,5 @@ pub fn enrich_audit_json_with_domain_filtered(
         }
         _ => {}
     }
-    Ok(())
+    Ok(None)
 }

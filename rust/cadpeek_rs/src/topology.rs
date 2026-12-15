@@ -36,6 +36,8 @@ pub struct DetectedFrame {
     pub layer: String,
     pub title: String,
     pub jpg_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jpg_error: Option<String>,
 }
 
 #[derive(Serialize, Clone)]
@@ -50,6 +52,8 @@ pub struct FramesOutcome {
     pub frames_truncated: bool,
     #[serde(default)]
     pub total_frames_detected: usize,
+    #[serde(flatten)]
+    pub degradation: cad_kernel::DegradationMeta,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -66,6 +70,7 @@ pub fn frames_impl(
     let detected = crate::batch_frames::detect_frames_rs(path_str, layout_arg, auto_rotate)?;
     let mut frames_out = Vec::with_capacity(detected.frames.len());
     let mut pdf_frame_args: Vec<(String, (f64, f64, f64, f64))> = Vec::new();
+    let mut degradation = detected.degradation.clone();
 
     for f in &detected.frames {
         let bb = (f.bbox[0], f.bbox[1], f.bbox[2], f.bbox[3]);
@@ -76,10 +81,11 @@ pub fn frames_impl(
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| format!("Frame_{}", f.index));
         let mut jpg_path = None;
+        let mut jpg_error = None;
         if let Some(dir) = export_dir {
             let p = Path::new(dir).join(format!("frame_{:02}.jpg", f.index));
             let p_str = p.to_string_lossy().into_owned();
-            if render_file_ex(
+            match render_file_ex(
                 path_str,
                 &p_str,
                 layout_arg,
@@ -91,10 +97,12 @@ pub fn frames_impl(
                 None,
                 None,
                 false,
-            )
-            .is_ok()
-            {
-                jpg_path = Some(p_str);
+            ) {
+                Ok(_) => jpg_path = Some(p_str),
+                Err(err) => {
+                    degradation.push(format!("frame_{}_jpg_export_failed({err})", f.index));
+                    jpg_error = Some(err);
+                }
             }
         }
         pdf_frame_args.push((title.clone(), bb));
@@ -108,6 +116,7 @@ pub fn frames_impl(
             layer: f.layer.clone(),
             title,
             jpg_path,
+            jpg_error,
         });
     }
 
@@ -137,6 +146,7 @@ pub fn frames_impl(
         pdf_path: pdf_out,
         frames_truncated: detected.frames_truncated,
         total_frames_detected: detected.total_frames_detected,
+        degradation,
     })
 }
 
@@ -176,7 +186,8 @@ pub struct TopologyLoop {
     pub source: &'static str,
     pub layer: String,
     pub area_cad: f64,
-    pub area_m2_mm_unit: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area_m2_mm_unit: Option<f64>,
     #[serde(default)]
     pub area_m2: Option<f64>,
     pub bbox: [f64; 4],
@@ -211,7 +222,9 @@ pub struct AuditOutcome {
     pub units_source: String,
     pub ucs_deg: f64,
     pub total_dims: usize,
-    pub inferred_scale: f64,
+    pub inferred_scale: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inferred_scale_unavailable_reason: Option<String>,
     pub scale_clusters: Vec<ScaleCluster>,
     pub dim_anomalies: Vec<DimAnomaly>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -237,10 +250,8 @@ pub struct AuditOutcome {
     pub total_gross_area_cad_lower_bound: Option<f64>,
     #[serde(default)]
     pub loops_incomplete: bool,
-    #[serde(default)]
-    pub degraded: bool,
-    #[serde(default)]
-    pub degraded_reasons: Vec<String>,
+    #[serde(flatten)]
+    pub degradation: cad_kernel::DegradationMeta,
     #[serde(default)]
     pub area_certainty: crate::scene_ir::AreaCertainty,
     #[serde(default)]
@@ -477,10 +488,7 @@ pub fn audit_impl_opts_with_gap_tol(
         bbox_filter,
         layers,
     )?;
-    if !out.degraded_reasons.is_empty() {
-        out.degraded = true;
-    }
-    if crate::has_doc_completeness_degradation(&out.degraded_reasons) {
+    if crate::has_doc_completeness_degradation(out.degradation.reasons()) {
         if let Some(g) = out.total_gross_area_cad.take() {
             out.total_gross_area_cad_lower_bound = Some(g);
         }
@@ -554,6 +562,7 @@ pub(crate) fn audit_doc_filtered_with_source(
     bbox_filter: Option<[f64; 4]>,
     layers: &[String],
 ) -> Result<AuditOutcome, String> {
+    let gap_tol_opt = crate::error_classify::validate_gap_tol(gap_tol_opt)?;
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, source_path);
     let layer_states = build_layer_states(doc);
     let (eff_layout, layout_selection_reason, active_layout_per_tilemode) =
@@ -714,8 +723,11 @@ pub(crate) fn audit_doc_filtered_with_source(
                     continue;
                 }
                 let base = d.base();
-                let wx = mat[0] * base.text_middle_point.x + mat[1] * base.text_middle_point.y + mat[4];
-                let wy = mat[2] * base.text_middle_point.x + mat[3] * base.text_middle_point.y + mat[5];
+                let Some((mw_x, mw_y)) = crate::dimension_text_middle_wcs(base) else {
+                    continue;
+                };
+                let wx = mat[0] * mw_x + mat[1] * mw_y + mat[4];
+                let wy = mat[2] * mw_x + mat[3] * mw_y + mat[5];
                 let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
                 if let Some(nb) = norm_bbox {
                     if rx < nb[0] || rx > nb[2] || ry < nb[1] || ry > nb[3] {
@@ -827,7 +839,14 @@ pub(crate) fn audit_doc_filtered_with_source(
         }
     }
     clusters.sort_by(|a, b| b.1.cmp(&a.1));
-    let inferred_scale = clusters.first().map(|c| c.0).unwrap_or(1.0);
+    let inferred_scale = clusters.first().map(|c| c.0);
+    let inferred_scale_unavailable_reason = if inferred_scale.is_some() {
+        None
+    } else if total_dims == 0 {
+        Some("no_dimensions_in_layout".to_string())
+    } else {
+        Some("no_clustered_dimension_ratios".to_string())
+    };
     let scale_clusters: Vec<ScaleCluster> = clusters
         .iter()
         .take(5)
@@ -873,6 +892,8 @@ pub(crate) fn audit_doc_filtered_with_source(
     let is_schematic_regime = all_explicit_descriptive || unclustered_explicit;
     let drawing_regime: &'static str = if is_schematic_regime {
         "schematic_or_diagram"
+    } else if scale_clusters.is_empty() {
+        "unknown"
     } else if scale_clusters
         .iter()
         .filter(|c| !c.is_primary && c.count >= 2)
@@ -1057,7 +1078,10 @@ pub(crate) fn audit_doc_filtered_with_source(
         loop_summary.degraded_reasons.clone()
     };
     scene.append_doc_reasons(&mut degraded_reasons);
-    let degraded = noding_skipped || !degraded_reasons.is_empty();
+    let mut degradation = cad_kernel::DegradationMeta::from_reasons(degraded_reasons);
+    if noding_skipped {
+        degradation.mark_degraded();
+    }
     let excluded_nonplot_layers = if let Some(ref ps) = paper_space_breakdown {
         ps.paper_excluded_nonplot_layers.clone()
     } else {
@@ -1156,7 +1180,13 @@ pub(crate) fn audit_doc_filtered_with_source(
             source: src,
             layer: row.layer.clone(),
             area_cad: r2(row.area),
-            area_m2_mm_unit: (row.area * 1e-6 * 1000.0).round() / 1000.0,
+            area_m2_mm_unit: if is_paper_layout {
+                None
+            } else {
+                resolved_to_m
+                    .filter(|&m| (m - 1e-3).abs() < 1e-9)
+                    .map(|_| (row.area * 1e-6 * 1000.0).round() / 1000.0)
+            },
             area_m2,
             bbox: [
                 r2(row.bbox[0]),
@@ -1274,6 +1304,7 @@ pub(crate) fn audit_doc_filtered_with_source(
         ucs_deg,
         total_dims,
         inferred_scale,
+        inferred_scale_unavailable_reason,
         scale_clusters,
         dim_anomalies,
         schematic_dim_notes,
@@ -1293,8 +1324,7 @@ pub(crate) fn audit_doc_filtered_with_source(
         total_net_area_cad_lower_bound,
         total_gross_area_cad_lower_bound,
         loops_incomplete,
-        degraded,
-        degraded_reasons,
+        degradation,
         area_certainty: if let Some(ref ps) = paper_space_breakdown {
             ps.combined_area_certainty
         } else {
@@ -1376,10 +1406,8 @@ pub struct DiffOutcome {
     pub representation_only_changes: Vec<DiffItem>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub alignment: Option<DiffAlignmentInfo>,
-    #[serde(default)]
-    pub degraded: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub degraded_reasons: Vec<String>,
+    #[serde(flatten)]
+    pub degradation: cad_kernel::DegradationMeta,
 }
 
 /// Continuous unquantized geometry summary for translation-invariant R*-tree tolerance
@@ -1697,10 +1725,12 @@ impl Similarity2D {
         (x0, y0, x1, y1)
     }
 
-    fn is_near_identity(&self) -> bool {
+    fn is_near_identity(&self, span_ref: f64, unchanged_tol: f64) -> bool {
+        let scale = cad_kernel::ScaleContext::new(span_ref, span_ref, &[], 0, None);
+        let trans_tol = scale.near_identity_trans_tol(unchanged_tol).value();
         (self.scale - 1.0).abs() < 1e-4
             && self.rot_rad.to_degrees().abs() < 0.01
-            && self.tx.hypot(self.ty) < 0.01
+            && self.tx.hypot(self.ty) < trans_tol
     }
 
     fn fit_two_pairs(
@@ -1847,6 +1877,7 @@ fn estimate_diff_alignment_ransac(
     ents_a: &[DiffEnt],
     ents_b: &[DiffEnt],
     tol: f64,
+    unchanged_tol: f64,
 ) -> (Option<Similarity2D>, DiffAlignmentInfo) {
     let lm_a = collect_unique_landmarks(ents_a);
     let lm_b = collect_unique_landmarks(ents_b);
@@ -1860,9 +1891,10 @@ fn estimate_diff_alignment_ransac(
     }
 
     let span_b = entities_overall_bbox(ents_b)
+        .or_else(|| entities_overall_bbox(ents_a))
         .map(|(x0, y0, x1, y1)| (x1 - x0).max(y1 - y0))
-        .unwrap_or(100.0);
-    let inlier_tol = (span_b * 0.002).clamp(0.5, 50.0).max(tol * 2.0);
+        .unwrap_or_else(|| (tol * 100.0).max(1e-6));
+    let inlier_tol = (span_b * 0.002).max(tol * 2.0).max(1e-9);
     let inlier_tol_sq = inlier_tol * inlier_tol;
 
     let total_landmarks = pairs.len();
@@ -1923,7 +1955,7 @@ fn estimate_diff_alignment_ransac(
                 } else {
                     rot_deg
                 };
-                if refined.is_near_identity() {
+                if refined.is_near_identity(span_b, unchanged_tol) {
                     return (
                         None,
                         DiffAlignmentInfo {
@@ -1947,7 +1979,7 @@ fn estimate_diff_alignment_ransac(
                         method: "landmarks_ransac".to_string(),
                         scale: r4(refined.scale),
                         rotation_deg: r2(rot_norm),
-                        translation: [r2(refined.tx), r2(refined.ty)],
+                        translation: [crate::dimensions_scale::round_sig12(refined.tx), crate::dimensions_scale::round_sig12(refined.ty)],
                         inliers: best_inliers.len(),
                         total_landmarks,
                         rms_error: r4(rms),
@@ -1971,8 +2003,7 @@ fn estimate_diff_alignment_ransac(
             let cb = (0.5 * (bb.0 + bb.2), 0.5 * (bb.1 + bb.3));
             if let Some(sim) = Similarity2D::from_ab_t(s, 0.0, cb.0 - s * ca.0, cb.1 - s * ca.1) {
                 let r4 = |v: f64| (v * 10000.0).round() / 10000.0;
-                let r2 = |v: f64| (v * 100.0).round() / 100.0;
-                if sim.is_near_identity() {
+                if sim.is_near_identity(span_b, unchanged_tol) {
                     return (
                         None,
                         DiffAlignmentInfo {
@@ -1996,7 +2027,10 @@ fn estimate_diff_alignment_ransac(
                         method: "bbox_fallback".to_string(),
                         scale: r4(sim.scale),
                         rotation_deg: 0.0,
-                        translation: [r2(sim.tx), r2(sim.ty)],
+                        translation: [
+                            crate::dimensions_scale::round_sig12(sim.tx),
+                            crate::dimensions_scale::round_sig12(sim.ty),
+                        ],
                         inliers: 0,
                         total_landmarks,
                         rms_error: 0.0,
@@ -3172,6 +3206,8 @@ pub fn diff_impl_opts_with_theme(
     auto_align: bool,
     theme: &str,
 ) -> Result<DiffOutcome, String> {
+    let tol_opt = crate::error_classify::validate_finite_nonneg("--tol", tol_opt)?;
+    crate::error_classify::validate_theme(theme)?;
     let pa_path = Path::new(path_a);
     let pb_path = Path::new(path_b);
     let (doc_a, probe_a) = crate::load_cad_doc(pa_path)?;
@@ -3205,8 +3241,12 @@ pub fn diff_impl_opts_with_theme(
         .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or_else(|| scale_b.default_diff_tol());
 
+    let base_unchanged_tol = tol_opt
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or_else(|| (1.0 / q_step).max(1e-6));
     let alignment = if auto_align {
-        let (sim_opt, info) = estimate_diff_alignment_ransac(&ents_a, &ents_b, tol);
+        let (sim_opt, info) =
+            estimate_diff_alignment_ransac(&ents_a, &ents_b, tol, base_unchanged_tol);
         if let Some(sim) = sim_opt {
             let (_la, aligned_a, _, unresolved) = extract_diff_entities_aligned(
                 &doc_a,
@@ -3630,10 +3670,10 @@ pub fn diff_impl_opts_with_theme(
         out_jpg = Some(jpg_p.to_string());
     }
 
+    let mut degradation = cad_kernel::DegradationMeta::from_reasons(diff_degraded_reasons);
     if unresolved_a + unresolved_b > 0 {
-        diff_degraded_reasons.push("curve_geometry_unresolved".to_string());
+        degradation.push("curve_geometry_unresolved");
     }
-    let diff_degraded = !diff_degraded_reasons.is_empty();
     Ok(DiffOutcome {
         ok: true,
         file_a: path_a.to_string(),
@@ -3655,8 +3695,7 @@ pub fn diff_impl_opts_with_theme(
         total_changes,
         representation_only_changes,
         alignment,
-        degraded: diff_degraded,
-        degraded_reasons: diff_degraded_reasons,
+        degradation,
     })
 }
 

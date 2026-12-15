@@ -84,7 +84,7 @@ fn publish(
         .map_err(|e| format!("PDF write: {e}"))?;
     let path = file.into_temp_path();
     before_replace()?;
-    path.persist(target)
+    crate::cache_version::persist_temp_path_with_umask(path, target)
         .map_err(|e| format!("PDF replace: {}", e.error))
 }
 

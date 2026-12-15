@@ -52,19 +52,38 @@ pub(crate) fn extract_grid_tables_rs(
     let mut hs: Vec<f64> = texts
         .iter()
         .map(|t| t.height.abs())
-        .filter(|&h| h.is_finite() && h > 1e-6)
+        .filter(|&h| h.is_finite() && h > 1e-12)
         .collect();
     hs.sort_by(|a, b| a.total_cmp(b));
     let sheet_ref = smart_bbox
         .map(|b| b.width.max(b.height))
-        .unwrap_or(1000.0)
-        .max(1e-6);
+        .filter(|&v| v.is_finite() && v > 1e-12)
+        .unwrap_or_else(|| {
+            let (mut x0, mut y0, mut x1, mut y1) =
+                (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+            for t in texts {
+                x0 = x0.min(t.x);
+                y0 = y0.min(t.y);
+                x1 = x1.max(t.x);
+                y1 = y1.max(t.y);
+            }
+            let span = if x0.is_finite() && x1 >= x0 && y1 >= y0 {
+                (x1 - x0).max(y1 - y0)
+            } else {
+                0.0
+            };
+            if span.is_finite() && span > 1e-12 {
+                span
+            } else {
+                hs.get(hs.len() / 2).map(|&h| h * 300.0).unwrap_or(1.0)
+            }
+        });
     let med_th = if hs.is_empty() {
-        (sheet_ref * 0.003).max(1e-4)
+        (sheet_ref * 0.003).max(1e-12)
     } else {
         hs[hs.len() / 2]
     };
-    let min_seg_len = (med_th * 0.45).max(1e-5);
+    let min_seg_len = (med_th * 0.45).max(1e-12);
 
     // On massive terrain/plan drawings (>20k entities), pre-filter orthogonal segments by proximity
     // to extracted texts so 400k+ distant contour lines cannot exhaust the segment budget before
@@ -1638,19 +1657,20 @@ pub(crate) fn score_title_block_candidate_unified(
         if is_code_or_numeric(trimmed) {
             continue;
         }
-        if use_domain_exclusions
-            && (domains::titleblock::is_titleblock_label(trimmed)
-                || domains::titleblock::is_titleblock_boilerplate(trimmed))
-        {
-            continue;
+        let hooks = if use_domain_exclusions {
+            crate::cad_protocol::tb_hooks()
+        } else {
+            None
+        };
+        if let Some(h) = hooks {
+            if (h.is_label)(trimmed) || (h.is_boilerplate)(trimmed) {
+                continue;
+            }
         }
 
         let left = left_neighbor_text(r, c);
-        if let Some(ltxt) = left {
-            if use_domain_exclusions
-                && domains::titleblock::is_titleblock_label(ltxt)
-                && !domains::titleblock::is_explicit_title_label(ltxt)
-            {
+        if let (Some(ltxt), Some(h)) = (left, hooks) {
+            if (h.is_label)(ltxt) && !(h.is_explicit_title_label)(ltxt) {
                 continue;
             }
         }
@@ -1730,19 +1750,18 @@ pub(crate) fn score_title_block_candidate_unified(
             }
         }
 
-        // Clean whitespace inside candidate text while preserving meaningful spaces,
-        // and strip explicit "TITLE " / "TITLE:" label prefix if attached to the same cell.
+        // Clean whitespace inside candidate text while preserving meaningful spaces;
+        // any domain label prefix stripping is delegated to the registered domain hook
+        // so pure-kernel scoring stays lexicon-free under ablation.
         let mut normalized_text = trimmed
             .lines()
             .map(|l| l.trim())
             .filter(|l| !l.is_empty())
             .collect::<Vec<_>>()
             .join(" ");
-        let upper_norm = normalized_text.to_ascii_uppercase();
-        for prefix in ["DRAWING TITLE:", "DRAWING TITLE ", "TITLE:", "TITLE "] {
-            if upper_norm.starts_with(prefix) && normalized_text.len() > prefix.len() + 2 {
-                normalized_text = normalized_text[prefix.len()..].trim().to_string();
-                break;
+        if let Some(h) = hooks {
+            if let Some(stripped) = (h.strip_title_prefix)(&normalized_text) {
+                normalized_text = stripped.to_string();
             }
         }
 
@@ -1788,9 +1807,9 @@ pub(crate) fn extract_title_block_rs(
     bbox: Option<&BBoxDict>,
 ) -> Option<TitleBlockInfo> {
     let bb = bbox?;
-    let ablated = crate::domains::titleblock::lexicon_ablation_enabled();
+    let ablated = crate::cad_protocol::tb_ablated();
     let exact_key_label = |raw: &str| -> Option<(&'static str, bool)> {
-        crate::domains::titleblock::match_canonical_tb_label(raw)
+        crate::cad_protocol::tb_hooks().and_then(|h| (h.match_canonical_label)(raw))
     };
     let is_any_key_label = |raw: &str| -> bool {
         if exact_key_label(raw).is_some() {
@@ -1822,7 +1841,7 @@ pub(crate) fn extract_title_block_rs(
             continue;
         }
         let sc = if !ablated {
-            let kw = crate::domains::titleblock::count_tb_label_hits_in_cells(
+            let kw = crate::cad_protocol::count_tb_label_hits_via_hook(
                 gt.grid.iter().flat_map(|row| row.iter().map(String::as_str)),
             );
             if kw >= 2 { kw } else { 0 }
@@ -1903,7 +1922,7 @@ pub(crate) fn extract_title_block_rs(
                         }
                     }
                 } else if let Some((kl, is_dt, val)) =
-                    crate::domains::titleblock::match_inline_tb_prefix(cell_txt)
+                    crate::cad_protocol::tb_hooks().and_then(|h| (h.match_inline_prefix)(cell_txt))
                 {
                     // Pass 2b: Space-delimited or code-prefixed inline label (gated by domain lexicon).
                     if !is_dt || is_valid_date_field(&val) {
@@ -1972,7 +1991,7 @@ pub(crate) fn extract_title_block_rs(
         if ablated || br_texts.len() < 4 {
             return None;
         }
-        let kw_hits = crate::domains::titleblock::count_tb_label_hits_in_cells(
+        let kw_hits = crate::cad_protocol::count_tb_label_hits_via_hook(
             br_texts.iter().map(|t| t.text.as_str()),
         );
         if kw_hits < 3 {
@@ -2049,20 +2068,20 @@ pub(crate) fn extract_title_block_rs(
     // Deterministic label-neighbor contract only (zero domain keyword/length heuristics):
     // When no explicit label cell matches, fields faithfully return None while full `grid` &
     // `title_block_raw_cells` are exposed for upstream LLM/VLM interpretation.
-    let company = crate::domains::titleblock::lookup_canonical_tb_field(
+    let company = crate::cad_protocol::tb_lookup_slot(
         &fields,
         crate::cad_protocol::CanonicalTbSlot::Company,
     );
-    let project = crate::domains::titleblock::lookup_canonical_tb_field(
+    let project = crate::cad_protocol::tb_lookup_slot(
         &fields,
         crate::cad_protocol::CanonicalTbSlot::Project,
     );
     let is_title_boilerplate = |s: &str| -> bool {
-        crate::domains::titleblock::is_titleblock_boilerplate(s)
+        crate::cad_protocol::tb_is_boilerplate(s)
     };
 
     let mut fields_rejected: Vec<RejectedTitleField> = Vec::new();
-    let drawing_title = match crate::domains::titleblock::lookup_canonical_tb_field(
+    let drawing_title = match crate::cad_protocol::tb_lookup_slot(
         &fields,
         crate::cad_protocol::CanonicalTbSlot::DrawingTitle,
     ) {
@@ -2077,7 +2096,7 @@ pub(crate) fn extract_title_block_rs(
         }
         other => other,
     };
-    let drawing_no = match crate::domains::titleblock::lookup_canonical_tb_field(
+    let drawing_no = match crate::cad_protocol::tb_lookup_slot(
         &fields,
         crate::cad_protocol::CanonicalTbSlot::DrawingNo,
     ) {
@@ -2096,7 +2115,7 @@ pub(crate) fn extract_title_block_rs(
         }
         None => None,
     };
-    let scale = match crate::domains::titleblock::lookup_canonical_tb_field(
+    let scale = match crate::cad_protocol::tb_lookup_slot(
         &fields,
         crate::cad_protocol::CanonicalTbSlot::Scale,
     ) {
@@ -2115,7 +2134,7 @@ pub(crate) fn extract_title_block_rs(
         }
         None => None,
     };
-    let date = match crate::domains::titleblock::lookup_canonical_tb_field(
+    let date = match crate::cad_protocol::tb_lookup_slot(
         &fields,
         crate::cad_protocol::CanonicalTbSlot::Date,
     ) {
@@ -2137,14 +2156,14 @@ pub(crate) fn extract_title_block_rs(
 
     let mut captured_non_title: HashSet<String> = HashSet::new();
     for (k, v) in &fields {
-        if !crate::domains::titleblock::is_canonical_title_key(k) {
+        if !crate::cad_protocol::tb_is_title_key(k) {
             let comp: String = v.chars().filter(|c| !c.is_whitespace()).collect();
             if !comp.is_empty() {
                 captured_non_title.insert(comp);
             }
         }
     }
-    let use_domain_exclusions = !crate::domains::titleblock::lexicon_ablation_enabled();
+    let use_domain_exclusions = !crate::cad_protocol::tb_ablated();
     let drawing_title_candidate = score_title_block_candidate_unified(
         &tb_grid,
         best_gt,
@@ -2191,7 +2210,26 @@ pub(crate) fn extract_design_notes_rs(
         .filter(|&h| h.is_finite() && h > 1e-6)
         .collect();
     hs.sort_by(|a, b| a.total_cmp(b));
-    let med_th = hs.get(hs.len() / 2).copied().unwrap_or(2.5);
+    let med_th = hs.get(hs.len() / 2).copied().unwrap_or_else(|| {
+        let (mut x0, mut y0, mut x1, mut y1) =
+            (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for t in texts {
+            x0 = x0.min(t.x);
+            y0 = y0.min(t.y);
+            x1 = x1.max(t.x);
+            y1 = y1.max(t.y);
+        }
+        let span = if x0.is_finite() && x1 >= x0 && y1 >= y0 {
+            (x1 - x0).max(y1 - y0)
+        } else {
+            0.0
+        };
+        if span.is_finite() && span > 1e-12 {
+            span * 0.005
+        } else {
+            1e-6
+        }
+    });
     let table_pad = (med_th * 0.4).max(1e-4);
     let in_box = |x: f64, y: f64, b: [f64; 4], pad: f64| -> bool {
         x >= b[0] - pad && x <= b[2] + pad && y >= b[1] - pad && y <= b[3] + pad
@@ -2236,7 +2274,7 @@ pub(crate) fn extract_design_notes_rs(
             || t.starts_with("• ")
     };
     let is_plain_note_heading = |s: &str| -> bool {
-        crate::domains::titleblock::is_plain_note_heading_domain(s)
+        crate::cad_protocol::tb_is_plain_note_heading(s)
     };
     let is_short_heading_led_note = |ls: &[String]| -> bool {
         if ls.len() < 2 {

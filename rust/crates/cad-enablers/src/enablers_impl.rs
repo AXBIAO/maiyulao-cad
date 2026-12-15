@@ -724,6 +724,8 @@ pub struct DocumentEnablersReport {
     pub unmatched_total: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unmatched_samples: Vec<UnmatchedCustomEntitySample>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
 }
 
 /// Decode all vertical custom entities in `doc` (`AEC_*`, `AECC_*`, `DMMAP*`/Map 3D `ObjectData`,
@@ -743,8 +745,10 @@ pub fn decode_document_custom_entities(
     let mut raw_views: Vec<CustomEntityRawView> = Vec::new();
     let mut sources: Vec<&'static str> = Vec::new();
     let mut map3d_sidecars: Vec<Option<Value>> = Vec::new();
+    let mut truncated = false;
     for ent in doc.entities() {
         if raw_views.len() >= max_entities {
+            truncated = true;
             break;
         }
         let h_val = ent.common().handle.value();
@@ -1120,6 +1124,7 @@ pub fn decode_document_custom_entities(
         samples,
         unmatched_total,
         unmatched_samples,
+        truncated,
     }
 }
 

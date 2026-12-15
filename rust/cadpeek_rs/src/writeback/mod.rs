@@ -85,7 +85,7 @@ pub(crate) fn publish_annotation(
         return Err("InputChanged: original drawing changed during annotation".into());
     }
     check_cancelled()?;
-    path.persist(target)
+    crate::cache_version::persist_temp_path_with_umask(path, target)
         .map_err(|e| format!("Annotation replace failed: {}", e.error))
 }
 

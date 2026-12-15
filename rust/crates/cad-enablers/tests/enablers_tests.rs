@@ -694,16 +694,26 @@ fn annotative_multi_scale_visibility_and_annoallvisible_fallback() {
     assert_eq!(ev50.scale_matched.as_deref(), Some("1:50"));
     assert_eq!(ev50.override_location, Some([10.0, 20.0, 0.0]));
 
-    // Unmatched scale "1:200" -> hidden when ANNOALLVISIBLE is off
+    // Unmatched scale "1:200" when ANNOALLVISIBLE is absent -> AutoCAD default 1 (visible + defaulted)
+    let ev200_absent = evaluate_annotative_visibility_and_transform(&doc, &common, "1:200");
+    assert!(ev200_absent.is_annotative);
+    assert!(ev200_absent.visible);
+    assert!(ev200_absent.anno_all_visible_fallback);
+    assert!(ev200_absent.anno_all_visible_defaulted);
+
+    // Explicit ANNOALLVISIBLE=0 -> hidden for unmatched scale "1:200"
+    assert!(doc.set_drawing_variable("ANNOALLVISIBLE", "0"));
     let ev200_off = evaluate_annotative_visibility_and_transform(&doc, &common, "1:200");
     assert!(ev200_off.is_annotative);
     assert!(!ev200_off.visible);
+    assert!(!ev200_off.anno_all_visible_defaulted);
 
-    // Enable ANNOALLVISIBLE=1 -> visible with fallback to default 1:50 representation
+    // Explicit ANNOALLVISIBLE=1 -> visible with fallback to default 1:50 representation (not defaulted)
     assert!(doc.set_drawing_variable("ANNOALLVISIBLE", "1"));
     let ev200_on = evaluate_annotative_visibility_and_transform(&doc, &common, "1:200");
     assert!(ev200_on.visible);
     assert!(ev200_on.anno_all_visible_fallback);
+    assert!(!ev200_on.anno_all_visible_defaulted);
     assert_eq!(ev200_on.override_location, Some([10.0, 20.0, 0.0]));
 }
 

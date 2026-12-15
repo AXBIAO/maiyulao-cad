@@ -704,6 +704,7 @@ pub struct RichSceneIR {
     pub raster_quads: usize,
     pub nonrect_vpclips: usize,
     pub depth_truncated_count: usize,
+    pub cycle_refs_count: usize,
 }
 
 impl RichSceneIR {
@@ -853,7 +854,7 @@ impl RichSceneIR {
             entities,
             cad_kernel::CanonicalDiagnostics {
                 depth_truncated_count: self.depth_truncated_count,
-                cycle_refs_count: 0,
+                cycle_refs_count: self.cycle_refs_count,
                 invalid_entities_skipped: 0,
                 occluded_entities_count: 0,
                 bbox_outliers_excluded: 0,

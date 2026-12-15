@@ -96,7 +96,7 @@ geo-polygonize-core = { version = "=1.3.0", default-features = false }
 petgraph = { version = "0.8.3", default-features = false }
 rustc-hash = "2"
 serde = { version = "1", features = ["derive", "rc"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
 hex = { version = "0.4.3", default-features = false }
 tempfile = { workspace = true }
 tiny-skia = "0.12"

@@ -456,7 +456,9 @@ fn collect_doc_hygiene_counts(
         }
     }
 
-    let shx_reg = crate::shx_font::ShxFontRegistry::for_doc_dir(host_path.parent());
+    let shx_reg = crate::shx_font::ShxFontRegistry::for_doc_dir(
+        crate::decode_ctx::parent_dir_or_dot(host_path),
+    );
     let missing_shx_fonts =
         crate::shx_font::find_missing_shx_fonts_with_registry(doc, &shx_reg);
     DocHygieneCounts {

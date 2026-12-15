@@ -94,6 +94,7 @@ pub fn detect_declared_unit_vote_from_texts<'a>(
     texts: impl IntoIterator<Item = &'a str>,
     has_bbox_filter: bool,
 ) -> DeclaredUnitVote {
+    let ablated = crate::domain_lexicons_disabled();
     static CM_RE: OnceLock<Option<Regex>> = OnceLock::new();
     static MM_RE: OnceLock<Option<Regex>> = OnceLock::new();
     static DM_RE: OnceLock<Option<Regex>> = OnceLock::new();
@@ -127,6 +128,9 @@ pub fn detect_declared_unit_vote_from_texts<'a>(
 
     let has_strong_global_cue = |s: &str| -> bool {
         let up = s.to_ascii_uppercase();
+        if ablated {
+            return up.contains("ALL DIMENSION");
+        }
         NOTE_HEADER_CUES.iter().any(|k| s.contains(k))
             || CONTRAST_CUES.iter().any(|k| s.contains(k))
             || STRONG_GLOBAL_EXTRA.iter().any(|k| s.contains(k))
@@ -134,17 +138,26 @@ pub fn detect_declared_unit_vote_from_texts<'a>(
             || up.contains("ALL DIMENSION")
     };
     let has_global_cue = |s: &str| -> bool {
+        if ablated {
+            return has_strong_global_cue(s);
+        }
         has_strong_global_cue(s)
             || s.contains("图中")
             || (s.contains("尺寸") && PLANAR_SUBJECT_CUES.iter().any(|k| s.contains(k)))
     };
     let has_local_cue = |s: &str| -> bool {
+        if ablated {
+            return false;
+        }
         let up = s.to_ascii_uppercase();
         LOCAL_SCOPE_CUES.iter().any(|k| s.contains(k))
             || up.contains("DETAIL ")
             || up.contains("SECTION ")
     };
     let is_elevation_only_clause = |cl: &str| -> bool {
+        if ablated {
+            return false;
+        }
         let subj_raw = pred_re
             .as_ref()
             .and_then(|r| r.find(cl))

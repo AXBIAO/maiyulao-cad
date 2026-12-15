@@ -887,21 +887,23 @@ fn inspect_with_rows(
                 }
                 EntityType::Dimension(d) => {
                     let base = d.base();
-                    let (wx, wy) = affine_apply(parent_mat, base.text_middle_point.x, base.text_middle_point.y);
-                    if in_clip(wx, wy) {
-                        if let Some(item) = build_dim_item_rs(
-                            doc,
-                            d,
-                            parent_mat,
-                            sc,
-                            do_rot,
-                            cos_a,
-                            sin_a,
-                            ly,
-                            aci,
-                            h_hex,
-                        ) {
-                            out_dims.push(item);
+                    if let Some((mw_x, mw_y)) = crate::dimension_text_middle_wcs(base) {
+                        let (wx, wy) = affine_apply(parent_mat, mw_x, mw_y);
+                        if in_clip(wx, wy) {
+                            if let Some(item) = build_dim_item_rs(
+                                doc,
+                                d,
+                                parent_mat,
+                                sc,
+                                do_rot,
+                                cos_a,
+                                sin_a,
+                                ly,
+                                aci,
+                                h_hex,
+                            ) {
+                                out_dims.push(item);
+                            }
                         }
                     }
                 }
@@ -1071,6 +1073,7 @@ fn inspect_with_rows(
 
     let r2 = |v: f64| (v * 100.0).round() / 100.0;
     let mut blk_stack: Vec<String> = Vec::new();
+    let mut spline_error_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
     let ordered_ents = sort_index.entity_view(br_h, ents.as_slice().into());
     for &e in ordered_ents.iter() {
         crate::cache_version::check_cancelled()?;
@@ -1174,6 +1177,10 @@ fn inspect_with_rows(
             entity_rows_total += 1;
             if retain_rows {
                 entity_rows.push((h_hex_str.clone(), dt.to_string(), ly.clone(), aci, eb.0, eb.1, eb.2, eb.3));
+            }
+        } else if let EntityType::Spline(sp) = e {
+            if let Err(err_code) = crate::curves::trace_spline(sp, |p| p) {
+                *spline_error_counts.entry(err_code).or_insert(0) += 1;
             }
         }
 
@@ -1606,18 +1613,26 @@ fn inspect_with_rows(
                             if !handle_match {
                                 return false;
                             }
-                            let pad = ((oe.bbox[2] - oe.bbox[0])
-                                .max(oe.bbox[3] - oe.bbox[1])
-                                .max(t.height.abs() * 2.0))
-                            .max(1.0);
-                            (t.cx >= oe.bbox[0] - pad
-                                && t.cx <= oe.bbox[2] + pad
-                                && t.cy >= oe.bbox[1] - pad
-                                && t.cy <= oe.bbox[3] + pad)
-                                || (t.x >= oe.bbox[0] - pad
-                                    && t.x <= oe.bbox[2] + pad
-                                    && t.y >= oe.bbox[1] - pad
-                                    && t.y <= oe.bbox[3] + pad)
+                            let oe_span = (oe.bbox[2] - oe.bbox[0])
+                                .abs()
+                                .max((oe.bbox[3] - oe.bbox[1]).abs());
+                            let eps = oe_span.max(t.height.abs()).max(1e-9) * 0.05;
+                            if let Some(vb) = t.visual_bbox {
+                                vb[0] <= oe.bbox[2] + eps
+                                    && vb[2] >= oe.bbox[0] - eps
+                                    && vb[1] <= oe.bbox[3] + eps
+                                    && vb[3] >= oe.bbox[1] - eps
+                            } else {
+                                let pad = oe_span.max(t.height.abs()).max(1e-9) * 0.25;
+                                (t.cx >= oe.bbox[0] - pad
+                                    && t.cx <= oe.bbox[2] + pad
+                                    && t.cy >= oe.bbox[1] - pad
+                                    && t.cy <= oe.bbox[3] + pad)
+                                    || (t.x >= oe.bbox[0] - pad
+                                        && t.x <= oe.bbox[2] + pad
+                                        && t.y >= oe.bbox[1] - pad
+                                        && t.y <= oe.bbox[3] + pad)
+                            }
                         });
                         !is_occ
                     });
@@ -2439,7 +2454,7 @@ fn inspect_with_rows(
         })
         .collect();
 
-    let geodata = tiles::extract_geodata_rs(doc, Some(path));
+    let geodata = tiles::extract_geodata_rs(doc, probe.dxf_has_geodata_marker.then_some(path));
     let diagonal_headers: Vec<advanced_tables::DiagonalHeaderInfo> =
         advanced_tables::detect_all_diagonal_headers_rs(
             doc,
@@ -2559,8 +2574,24 @@ fn inspect_with_rows(
             );
         }
     }
+    if probe.minsert_clamped_count > 0 {
+        warning_counts.insert("minsert_grid_clamped".to_string(), probe.minsert_clamped_count);
+    }
+    for (&err_code, &cnt) in &spline_error_counts {
+        *warning_counts.entry(err_code.to_string()).or_insert(0) += cnt;
+    }
 
     let mut degraded_reasons: Vec<String> = Vec::new();
+    for (&err_code, &cnt) in &spline_error_counts {
+        let tag = if cnt > 1 {
+            format!("{err_code}({cnt})")
+        } else {
+            err_code.to_string()
+        };
+        if !degraded_reasons.iter().any(|r| r == &tag) {
+            degraded_reasons.push(tag);
+        }
+    }
     if grid_tables_skipped_reason.as_deref() == Some("segment_budget_exhausted") {
         degraded_reasons.push("grid_tables_segment_budget_exhausted".into());
     }
@@ -2878,15 +2909,45 @@ pub fn attach_frames_to_inspect_obj(
     fr: &batch_frames::FramesOutput,
 ) {
     obj.insert("multi_frame".into(), serde_json::Value::Bool(fr.frame_count > 1));
-    obj.insert(
-        "frames".into(),
-        serde_json::json!({
-            "frame_count": fr.frame_count,
-            "total_frames_detected": fr.total_frames_detected,
-            "frames_truncated": fr.frames_truncated,
-            "frames": fr.frames,
-        }),
+    let mut frames_map = serde_json::Map::new();
+    frames_map.insert("frame_count".into(), serde_json::json!(fr.frame_count));
+    frames_map.insert(
+        "total_frames_detected".into(),
+        serde_json::json!(fr.total_frames_detected),
     );
+    frames_map.insert(
+        "frames_truncated".into(),
+        serde_json::json!(fr.frames_truncated),
+    );
+    if fr.sub_views_truncated {
+        frames_map.insert("sub_views_truncated".into(), serde_json::json!(true));
+    }
+    if fr.total_sub_views_detected > 0 {
+        frames_map.insert(
+            "total_sub_views_detected".into(),
+            serde_json::json!(fr.total_sub_views_detected),
+        );
+    }
+    if fr.degradation.degraded {
+        frames_map.insert("degraded".into(), serde_json::json!(true));
+        frames_map.insert(
+            "degraded_reasons".into(),
+            serde_json::json!(fr.degradation.degraded_reasons),
+        );
+        obj.insert("degraded".into(), serde_json::json!(true));
+        let entry = obj
+            .entry("degraded_reasons")
+            .or_insert_with(|| serde_json::json!([]));
+        if let Some(arr) = entry.as_array_mut() {
+            for r in &fr.degradation.degraded_reasons {
+                if !arr.iter().any(|v| v.as_str() == Some(r.as_str())) {
+                    arr.push(serde_json::json!(r));
+                }
+            }
+        }
+    }
+    frames_map.insert("frames".into(), serde_json::json!(fr.frames));
+    obj.insert("frames".into(), serde_json::Value::Object(frames_map));
     if !fr.sub_views.is_empty() {
         obj.insert("sub_views".into(), serde_json::json!(fr.sub_views));
     }
@@ -2998,6 +3059,15 @@ pub fn apply_inspect_token_budget(
         ),
     ];
 
+    // Track live native_tables length so frames[].table_indices (which packs
+    // `0..native_len` followed by `native_len + grid_idx`) stays synchronized and
+    // free of dangling indices when native_tables or grid_tables are pruned (#7.3).
+    let mut cur_native_len = obj
+        .get("native_tables")
+        .and_then(|v| v.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
+
     for &(field, trunc_flag, hint_tpl) in steps {
         if cur_len(obj) <= max_bytes {
             break;
@@ -3019,7 +3089,57 @@ pub fn apply_inspect_token_budget(
                 if let Some(arr) = obj.get_mut(field).and_then(|v| v.as_array_mut()) {
                     arr.truncate(target);
                 }
-                if field == "design_notes" {
+                if field == "native_tables" {
+                    let prev_native_len = cur_native_len;
+                    cur_native_len = target;
+                    if let Some(fr_obj) = obj.get_mut("frames").and_then(|v| v.as_object_mut()) {
+                        if let Some(farr) = fr_obj.get_mut("frames").and_then(|v| v.as_array_mut()) {
+                            for f in farr.iter_mut() {
+                                if let Some(idxs) = f
+                                    .as_object_mut()
+                                    .and_then(|fm| fm.get_mut("table_indices"))
+                                    .and_then(|v| v.as_array_mut())
+                                {
+                                    let mut remapped = Vec::with_capacity(idxs.len());
+                                    for v in idxs.iter() {
+                                        if let Some(idx_u64) = v.as_u64() {
+                                            let idx = idx_u64 as usize;
+                                            if idx < prev_native_len {
+                                                if idx < target {
+                                                    remapped.push(serde_json::json!(idx));
+                                                }
+                                            } else {
+                                                let grid_idx = idx - prev_native_len;
+                                                remapped.push(serde_json::json!(target + grid_idx));
+                                            }
+                                        }
+                                    }
+                                    *idxs = remapped;
+                                }
+                            }
+                        }
+                    }
+                } else if field == "grid_tables" {
+                    let native_len = cur_native_len;
+                    if let Some(fr_obj) = obj.get_mut("frames").and_then(|v| v.as_object_mut()) {
+                        if let Some(farr) = fr_obj.get_mut("frames").and_then(|v| v.as_array_mut()) {
+                            for f in farr.iter_mut() {
+                                if let Some(idxs) = f
+                                    .as_object_mut()
+                                    .and_then(|fm| fm.get_mut("table_indices"))
+                                    .and_then(|v| v.as_array_mut())
+                                {
+                                    idxs.retain(|v| {
+                                        v.as_u64().is_some_and(|idx_u64| {
+                                            let idx = idx_u64 as usize;
+                                            idx < native_len || (idx - native_len) < target
+                                        })
+                                    });
+                                }
+                            }
+                        }
+                    }
+                } else if field == "design_notes" {
                     // Synchronize frames[].design_note_indices so zero out-of-bounds indices survive!
                     if let Some(fr_obj) = obj.get_mut("frames").and_then(|v| v.as_object_mut()) {
                         if let Some(farr) = fr_obj.get_mut("frames").and_then(|v| v.as_array_mut()) {
@@ -3070,6 +3190,9 @@ pub fn apply_inspect_token_budget(
         "vertical_classes",
         "annotative_scale",
         "exploded_stroke_text",
+        "upstream_metadata",
+        "vba_scan",
+        "underlays",
         "context_applied",
     ] {
         if cur_len(obj) <= max_bytes {
@@ -3171,6 +3294,9 @@ pub fn apply_inspect_token_budget(
     //  `design_notes`, `budget_tokens`, `budget_pruned`, `retrieval_hints`).
     const PROTECTED_KEYS: &[&str] = &[
         "ok",
+        "multi_layout",
+        "layout_count",
+        "layouts_inspected",
         "active_layout",
         "bbox",
         "sheet_bbox",
@@ -3283,6 +3409,45 @@ pub fn apply_inspect_token_budget(
     }
 }
 
+/// Apply a single total `--budget-tokens` budget across a `--layout all` inspect envelope
+/// (`layouts_inspected` + top-level document enrichments such as `evaluated_fields`,
+/// `dynamic_blocks`, `upstream_metadata`) so CLI and MCP stay structurally identical and bounded.
+pub fn apply_multi_layout_inspect_token_budget(
+    root_inspect: &mut serde_json::Map<String, serde_json::Value>,
+    budget_tokens: usize,
+    file_hint: &str,
+) {
+    if budget_tokens == 0 {
+        return;
+    }
+    let max_bytes = budget_tokens.saturating_mul(4).max(1024);
+    if json_byte_len(root_inspect) <= max_bytes {
+        return;
+    }
+    // 1. Prune top-level bulky enrichments first so layouts keep as much room as possible.
+    apply_inspect_token_budget(root_inspect, budget_tokens, file_hint);
+    if json_byte_len(root_inspect) <= max_bytes {
+        return;
+    }
+    // 2. Fairly split remaining budget across each inspected layout without a 512-token floor.
+    if let Some(arr) = root_inspect
+        .get_mut("layouts_inspected")
+        .and_then(|v| v.as_array_mut())
+    {
+        let n = arr.len().max(1);
+        let per = (budget_tokens / n).max(64);
+        for item in arr.iter_mut() {
+            if let Some(m) = item.as_object_mut() {
+                apply_inspect_token_budget(m, per, file_hint);
+            }
+        }
+    }
+    // 3. Final pass on root to ensure top-level `budget_tokens` reflects the overall constraint.
+    if json_byte_len(root_inspect) > max_bytes {
+        apply_inspect_token_budget(root_inspect, budget_tokens, file_hint);
+    }
+}
+
 pub(crate) fn is_single_numeric_token_char(s: &str) -> bool {
     let mut cs = s.trim().chars();
     let Some(c) = cs.next() else {
@@ -3353,7 +3518,6 @@ pub(crate) fn collect_stitched_with<T>(
             .then_with(|| texts[a].y.total_cmp(&texts[b].y))
             .then_with(|| texts[a].handle.cmp(&texts[b].handle))
     });
-    let r2 = |v: f64| (v * 100.0).round() / 100.0;
     let compatible = |a: usize, b: usize| -> Option<(f64, f64)> {
         let ta = &texts[a];
         let tb = &texts[b];
@@ -3544,7 +3708,7 @@ pub(crate) fn collect_stitched_with<T>(
             etype: "STITCHED_TOKEN".to_string(),
             layer: first.layer.clone(),
             aci: first.aci,
-            height: r2(first.height),
+            height: first.height,
             handle: first.handle.clone(),
             visual_bbox: stitched_vb,
         }, &front));
@@ -3572,13 +3736,24 @@ pub(crate) fn stitch_collinear_numeric_tokens(texts: &mut Vec<TextItem>) {
 }
 
 pub(crate) fn prepare_lossless_texts_rs(mut texts: Vec<TextItem>) -> (Vec<TextItem>, usize) {
+    let mut hs: Vec<f64> = texts
+        .iter()
+        .map(|t| t.height.abs())
+        .filter(|&h| h.is_finite() && h > 1e-12)
+        .collect();
+    hs.sort_by(|a, b| a.total_cmp(b));
+    let cell = hs
+        .get(hs.len() / 2)
+        .copied()
+        .map(|h| (h * 0.25).max(1e-9))
+        .unwrap_or(1e-6);
     let mut existing_set: HashSet<(i64, i64, String)> = HashSet::with_capacity(texts.len());
     for t in &texts {
         let s = t.text.trim();
         if !s.is_empty() {
             existing_set.insert((
-                (t.cx * 10.0).round() as i64,
-                (t.cy * 10.0).round() as i64,
+                (t.cx / cell).round() as i64,
+                (t.cy / cell).round() as i64,
                 s.to_string(),
             ));
         }
@@ -3588,8 +3763,8 @@ pub(crate) fn prepare_lossless_texts_rs(mut texts: Vec<TextItem>) -> (Vec<TextIt
     let mut stitched_added = 0usize;
     for st in added {
         let key = (
-            (st.cx * 10.0).round() as i64,
-            (st.cy * 10.0).round() as i64,
+            (st.cx / cell).round() as i64,
+            (st.cy / cell).round() as i64,
             st.text,
         );
         if existing_set.insert(key) {
@@ -3616,7 +3791,12 @@ pub(crate) fn dedup_and_stitch_texts_rs(mut texts: Vec<TextItem>) -> Vec<TextIte
     let mut dedup_texts: Vec<TextItem> = Vec::with_capacity(texts.len());
     for it in texts {
         let dup = dedup_texts.iter().rev().take(32).any(|d| {
-            let tol = (it.height.abs().max(d.height.abs()) * 0.15).clamp(1e-4, 0.5);
+            let ref_h = it.height.abs().max(d.height.abs());
+            let tol = if ref_h.is_finite() && ref_h > 1e-12 {
+                ref_h * 0.15
+            } else {
+                1e-9
+            };
             (it.x - d.x).abs() < tol && (it.y - d.y).abs() < tol && it.text == d.text
         });
         if !dup {
@@ -3636,11 +3816,26 @@ pub(crate) fn build_text_rows_rs(texts: &[TextItem]) -> Vec<TextRowItem> {
     let mut hs: Vec<f64> = sorted
         .iter()
         .map(|t| t.height.abs())
-        .filter(|&h| h.is_finite() && h > 1e-6)
+        .filter(|&h| h.is_finite() && h > 1e-12)
         .collect();
     hs.sort_by(|a, b| a.total_cmp(b));
-    let med_h = hs.get(hs.len() / 2).copied().unwrap_or(3.0);
-    let y_tol = (med_h * 0.65).max(1e-5);
+    let med_h = hs.get(hs.len() / 2).copied().unwrap_or_else(|| {
+        let (mut min_x, mut max_x, mut min_y, mut max_y) =
+            (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+        for t in &sorted {
+            min_x = min_x.min(t.x);
+            max_x = max_x.max(t.x);
+            min_y = min_y.min(t.y);
+            max_y = max_y.max(t.y);
+        }
+        let span = (max_x - min_x).max(max_y - min_y);
+        if span.is_finite() && span > 1e-12 {
+            span * 0.01
+        } else {
+            1e-6
+        }
+    });
+    let y_tol = (med_h * 0.65).max(1e-12);
     let r2 = |v: f64| (v * 100.0).round() / 100.0;
 
     let mut groups: Vec<(f64, Vec<&TextItem>)> = Vec::new();
@@ -3659,9 +3854,9 @@ pub(crate) fn build_text_rows_rs(texts: &[TextItem]) -> Vec<TextRowItem> {
         let row_h = items
             .iter()
             .map(|t| t.height.abs())
-            .filter(|h| h.is_finite() && *h > 1e-6)
+            .filter(|h| h.is_finite() && *h > 1e-12)
             .fold(med_h, f64::max);
-        let col_break_gap = (row_h * 20.0).max(med_h * 15.0).max(1e-3);
+        let col_break_gap = (row_h * 20.0).max(med_h * 15.0).max(1e-12);
 
         // Split horizontal blocks across wide whitespace gaps so side-by-side frames/views never glue
         let mut start = 0usize;

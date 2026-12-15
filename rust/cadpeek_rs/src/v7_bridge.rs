@@ -192,14 +192,12 @@ pub fn match_active_titleblock_alias(norm_upper: &str) -> Option<(&'static str, 
     })
 }
 
-/// Resolve effective [`RulePack`] for a target drawing or directory:
-/// 1. Auto-discover `<dir>/.maiyulao-context.toml` walking upward via `discover_context_for_drawing`.
-/// 2. If `context_arg` is provided, parse inline JSON (`{...}`) or `.toml`/`.json` file path and merge.
-/// 3. If `save_context == true`, atomically merge & persist `pack.context` into `<target_dir>/.maiyulao-context.toml`.
-pub fn resolve_rule_pack(
+/// Read-only resolution of effective [`RulePack`] (discovers `.maiyulao-context.toml` and
+/// merges optional `--context` without writing anything to disk). Call [`persist_rule_pack_context`]
+/// only after argument validation and command execution succeed.
+pub fn resolve_rule_pack_readonly(
     target_path: &Path,
     context_arg: Option<&str>,
-    save_context: bool,
 ) -> Result<(Option<PathBuf>, RulePack), String> {
     let (mut source_file, mut pack) = match discover_context_for_drawing(target_path)? {
         Some((p, discovered)) => (Some(p), discovered),
@@ -225,19 +223,65 @@ pub fn resolve_rule_pack(
         merge_rule_pack(&mut pack, &overlay);
     }
 
-    if save_context {
-        let target_dir = if target_path.is_dir() {
-            target_path
-        } else {
-            target_path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."))
-        };
-        let saved_path = save_or_merge_context_toml(target_dir, &pack.context)?;
-        source_file = Some(saved_path);
-    }
+    Ok((source_file, pack))
+}
 
+/// Atomically merge & persist `pack.context` into `<target_dir>/.maiyulao-context.toml`.
+pub fn persist_rule_pack_context(target_path: &Path, pack: &RulePack) -> Result<PathBuf, String> {
+    let target_dir = if target_path.is_dir() {
+        target_path
+    } else {
+        target_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+    };
+    save_or_merge_context_toml(target_dir, &pack.context)
+}
+
+/// Persist `pack.context` only after a command has succeeded, and patch `source_file`
+/// inside any `context_applied` payload (both top-level and `inspect.context_applied`)
+/// so the returned JSON accurately reflects the written `.maiyulao-context.toml`.
+pub fn finalize_saved_context_in_json(
+    target_path: &Path,
+    pack: &RulePack,
+    save_context: bool,
+    val: Option<&mut Value>,
+) -> Result<Option<PathBuf>, String> {
+    if !save_context {
+        return Ok(None);
+    }
+    let saved = persist_rule_pack_context(target_path, pack)?;
+    let saved_str = saved.display().to_string();
+    if let Some(root) = val {
+        let patch_ctx = |obj: &mut Map<String, Value>| {
+            if let Some(ca) = obj.get_mut("context_applied").and_then(|v| v.as_object_mut()) {
+                ca.insert("source_file".into(), json!(saved_str));
+            }
+        };
+        if let Some(top_obj) = root.as_object_mut() {
+            patch_ctx(top_obj);
+            if let Some(ins_obj) = top_obj.get_mut("inspect").and_then(|v| v.as_object_mut()) {
+                patch_ctx(ins_obj);
+            }
+        }
+    }
+    Ok(Some(saved))
+}
+
+/// Resolve effective [`RulePack`] for a target drawing or directory:
+/// 1. Auto-discover `<dir>/.maiyulao-context.toml` walking upward via `discover_context_for_drawing`.
+/// 2. If `context_arg` is provided, parse inline JSON (`{...}`) or `.toml`/`.json` file path and merge.
+/// 3. If `save_context == true`, atomically merge & persist `pack.context` into `<target_dir>/.maiyulao-context.toml`.
+pub fn resolve_rule_pack(
+    target_path: &Path,
+    context_arg: Option<&str>,
+    save_context: bool,
+) -> Result<(Option<PathBuf>, RulePack), String> {
+    let (mut source_file, pack) = resolve_rule_pack_readonly(target_path, context_arg)?;
+    if save_context {
+        source_file = Some(persist_rule_pack_context(target_path, &pack)?);
+    }
     Ok((source_file, pack))
 }
 
@@ -286,7 +330,9 @@ pub fn extract_mcp_context_arg(args: &Value) -> Result<Option<String>, String> {
     }
 }
 
-/// Build a compact `"context_applied"` JSON object whenever `pack.context` is non-empty.
+/// Build a compact `"context_applied"` JSON object whenever `pack.context` is non-empty,
+/// explicitly distinguishing runtime-consumed `effective_fields` from persisted-only
+/// `saved_only_fields` so callers are never misled about which context keys affect computation.
 pub fn build_context_applied_json(source_file: Option<&Path>, pack: &RulePack) -> Option<Value> {
     if pack.context.is_empty() {
         return None;
@@ -295,8 +341,29 @@ pub fn build_context_applied_json(source_file: Option<&Path>, pack: &RulePack) -
     if let Some(p) = source_file {
         obj.insert("source_file".into(), json!(p.display().to_string()));
     }
+    let mut effective_fields: Vec<&'static str> = Vec::new();
+    let mut saved_only_fields: Vec<&'static str> = Vec::new();
+    let c = &pack.context;
+    if c.domain.is_some() { effective_fields.push("domain"); }
+    if c.base_unit.is_some() { effective_fields.push("base_unit"); }
+    if c.scale.is_some() { effective_fields.push("scale"); }
+    if c.general_standard.is_some() { effective_fields.push("general_standard"); }
+    if c.projection.is_some() { effective_fields.push("projection"); }
+    if c.closure_policy.is_some() { saved_only_fields.push("closure_policy"); }
+    if c.target_frame.is_some() { saved_only_fields.push("target_frame"); }
+    if !c.layer_style_mapping.is_empty() { saved_only_fields.push("layer_style_mapping"); }
+    if !c.titleblock_slot_map.is_empty() { saved_only_fields.push("titleblock_slot_map"); }
+    if !c.anonymous_block_map.is_empty() { saved_only_fields.push("anonymous_block_map"); }
+    if !c.shx_dirs.is_empty() { saved_only_fields.push("shx_dirs"); }
+    if !c.xref_map.is_empty() { saved_only_fields.push("xref_map"); }
+    if c.encoding.is_some() { saved_only_fields.push("encoding"); }
+    if c.seismic_grade.is_some() { saved_only_fields.push("seismic_grade"); }
     if let Ok(ctx_val) = serde_json::to_value(&pack.context) {
         obj.insert("context".into(), ctx_val);
+    }
+    obj.insert("effective_fields".into(), json!(effective_fields));
+    if !saved_only_fields.is_empty() {
+        obj.insert("saved_only_fields".into(), json!(saved_only_fields));
     }
     Some(Value::Object(obj))
 }
@@ -552,9 +619,9 @@ fn compute_cluster_segment_ratios(
     if n == 0 {
         return (0.0, 0.0);
     }
-    let long_thresh = (0.25 * sheet_diag).max(1e-3);
-    let min_sep = (0.5 * med_h).max(20.0);
-    let max_sep = (8.0 * med_h).max(600.0);
+    let long_thresh = (0.25 * sheet_diag).max(1e-9);
+    let min_sep = (0.5 * med_h).max(1e-9);
+    let max_sep = (8.0 * med_h).max(min_sep * 2.0);
 
     let mut long_count = 0usize;
     let mut lengths = Vec::with_capacity(n);
@@ -858,7 +925,7 @@ fn scene_summary(
         if up.contains("GB/T 1804") || up.contains("GBT1804") || up.contains("ISO 2768") {
             has_general_tolerance_note = true;
         }
-        if crate::domains::aec::is_seismic_grade_note(raw) {
+        if crate::cad_protocol::is_seismic_grade_note_via_hook(raw) {
             has_seismic_grade_note = true;
         }
         if up.contains("C25")
@@ -1128,9 +1195,32 @@ fn scene_summary(
 
     let sheet_diag = sheet_bbox
         .map(|b| (b[2] - b[0]).hypot(b[3] - b[1]))
-        .filter(|d| d.is_finite() && *d > 1e-6)
-        .unwrap_or(1000.0);
-    let eff_med_h = median_text_height.unwrap_or(sheet_diag * 0.005).max(1.0);
+        .filter(|d| d.is_finite() && *d > 1e-12)
+        .unwrap_or_else(|| {
+            let (mut x0, mut y0, mut x1, mut y1) =
+                (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+            for samples in styles.values() {
+                for &(a, b) in &samples.segments {
+                    x0 = x0.min(a[0]).min(b[0]);
+                    y0 = y0.min(a[1]).min(b[1]);
+                    x1 = x1.max(a[0]).max(b[0]);
+                    y1 = y1.max(a[1]).max(b[1]);
+                }
+            }
+            let d = if x0.is_finite() && x1 >= x0 && y1 >= y0 {
+                (x1 - x0).hypot(y1 - y0)
+            } else {
+                0.0
+            };
+            if d.is_finite() && d > 1e-12 {
+                d
+            } else {
+                median_text_height.map(|h| h * 200.0).unwrap_or(1.0)
+            }
+        });
+    let eff_med_h = median_text_height
+        .filter(|&h| h.is_finite() && h > 1e-12)
+        .unwrap_or_else(|| (sheet_diag * 0.005).max(1e-9));
 
     let mut zero_layer_style_histogram: Vec<ZeroLayerStyleCluster> = styles
         .into_iter()
@@ -1812,6 +1902,73 @@ pub(crate) fn directory_graph_summary(graph: ProjectGraph, failed: usize) -> Val
 
 /// Read the unmodified response, then append only the extra fields. Query pages
 /// can contain every entity in the drawing, so never clone them for diagnostics.
+/// Precomputed document-level query enrichment payload cached on [`crate::scene_ir::NormalizedScene`]
+/// so paginated `cad_query` requests never re-parse large drawings after a scene-cache hit.
+#[derive(Clone)]
+pub struct CachedQueryEnrich {
+    pub query_summary: SceneSummaryView,
+    pub dynamic_blocks_json: Option<Value>,
+}
+
+impl CachedQueryEnrich {
+    pub fn from_doc(doc: &CadDocument) -> Self {
+        let query_summary = scene_summary(doc, None, None, Some(VerbKind::Query));
+        let dyn_blocks = extract_all_dynamic_blocks(doc);
+        let dynamic_blocks_json = if dyn_blocks.is_empty() {
+            None
+        } else {
+            serde_json::to_value(&dyn_blocks).ok()
+        };
+        Self {
+            query_summary,
+            dynamic_blocks_json,
+        }
+    }
+}
+
+/// Enrich a `query` JSON payload directly from a scene-cached [`CachedQueryEnrich`]
+/// without reloading or re-walking `CadDocument`.
+pub fn enrich_query_response_from_cache(
+    value: &mut Value,
+    cached: &CachedQueryEnrich,
+    instances: bool,
+    source_file: Option<&Path>,
+    pack: &RulePack,
+) {
+    if !value.is_object() {
+        return;
+    }
+    let mut extra = Map::new();
+    if instances {
+        if let Some(ref dyn_val) = cached.dynamic_blocks_json {
+            extra.insert("dynamic_blocks".into(), dyn_val.clone());
+        }
+    }
+    if let Some(ctx_val) = build_context_applied_json(source_file, pack) {
+        extra.insert("context_applied".into(), ctx_val);
+    }
+    let mut summary = cached.query_summary.clone();
+    if let Some(arr) = value.get("missing_shx_fonts").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                if !s.trim().is_empty() && !summary.missing_shx_fonts.iter().any(|x| x == s) {
+                    summary.missing_shx_fonts.push(s.to_string());
+                }
+            }
+        }
+    }
+    if let Some(envelope) = diagnose_scene_ambiguities_with_pack(VerbKind::Query, &summary, pack)
+        .filter(|env| !env.questions.is_empty())
+    {
+        if let Ok(env_val) = serde_json::to_value(&envelope) {
+            extra.insert("elicitation".into(), env_val);
+        }
+    }
+    if let Some(obj) = value.as_object_mut() {
+        obj.extend(extra);
+    }
+}
+
 pub fn enrich_response(
     value: &mut Value,
     verb: VerbKind,

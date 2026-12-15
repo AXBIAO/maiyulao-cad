@@ -1551,6 +1551,7 @@ const OVERLAY_CHECK_ARGS: &[ArgSpec] = &[
     flg("clash_tol", "--clash-tol", None, ArgType::Number, false, Some("0.0"), &[], "Spatial clash detection tolerance in base CAD units"),
     flg("limit", "--limit", None, ArgType::Integer, false, Some("200"), &[], "Maximum clashes to return"),
     ARG_CONTEXT,
+    ARG_SAVE_CONTEXT,
     ARG_JSON_CLI_ONLY,
 ];
 
@@ -1661,7 +1662,7 @@ pub fn generate_cli_schema_json() -> Value {
         "version": SPEC_VERSION,
         "runtime": "pure-rust-standalone",
         "single_source_of_truth": "cad_plugin_api::command_spec::COMMAND_SPECS",
-        "global_flags": ["--allow-external-xrefs", "--context", "--save-context"],
+        "global_flags": ["--allow-external-xrefs"],
         "commands": commands,
         "legacy_aliases": LEGACY_CLI_ALIASES,
         "agent_invariants": AGENT_INVARIANTS,
@@ -1679,7 +1680,7 @@ pub fn generate_command_cli_schema_json(command_name: &str) -> Result<Value, Str
         .map(CommandSpec::to_cli_detail_json)
         .ok_or_else(|| {
             format!(
-                "Unknown command '{command_name}' for schema. Run `maiyulao-cad schema` to list all commands."
+                "InvalidArgs: unknown command '{command_name}' for schema. Run `maiyulao-cad schema` to list all commands."
             )
         })
 }

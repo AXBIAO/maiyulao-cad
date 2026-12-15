@@ -16,7 +16,7 @@ use crate::render::load_cached_doc;
 use crate::scene_ir::{contour_signed_area as poly_signed_area, polygon_centroid, polyline_perimeter};
 use crate::{
     build_layer_states, check_block_expand, compute_block_bboxes, detect_ucs_deg,
-    entity_is_visible, ocs_to_wcs_xy, resolve_active_layout, rot_xy, BlockExpandGuard,
+    entity_is_visible, resolve_active_layout, rot_xy, BlockExpandGuard,
     DrawingScaleContext, MAX_BLOCK_DEPTH,
 };
 use acadrust::{CadDocument, EntityType};
@@ -27,7 +27,6 @@ use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{RTree, AABB};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
-use std::f64::consts::TAU;
 use std::path::Path;
 
 #[derive(Debug, Clone, Serialize)]
@@ -56,6 +55,10 @@ pub struct DoorOpeningItem {
     pub xy: [f64; 2],
 }
 
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct VirtualRoomsReport {
     pub unit_to_mm: f64,
@@ -68,6 +71,12 @@ pub struct VirtualRoomsReport {
     pub virtual_rooms_total_area_m2: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub door_openings: Vec<DoorOpeningItem>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub segments_filtered: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub door_openings_truncated: bool,
+    #[serde(flatten)]
+    pub degradation: cad_kernel::DegradationMeta,
 }
 
 fn r2(v: f64) -> f64 {
@@ -264,26 +273,36 @@ fn is_column_or_shaft_layer(layer: &str) -> bool {
 }
 
 fn is_opening_name(name: &str) -> bool {
-    let up = name.to_ascii_uppercase();
-    if up.contains("DOOR")
-        || up.contains("WIN")
-        || up.contains("MEN")
-        || up.contains("CHUANG")
-        || up.contains("OPENING")
-        || name.contains('门')
-        || name.contains('窗')
-    {
+    if name.contains('门') || name.contains('窗') {
         return true;
     }
-    // Common Chinese door/window codes like M0921, M1021, FM1221, C1518
-    let b = up.as_bytes();
-    if b.len() >= 4 && b.len() <= 8 {
-        let starts_mc = (b[0] == b'M' || b[0] == b'C') && b[1].is_ascii_digit();
-        let starts_fm = b.len() >= 5
-            && (up.starts_with("FM") || up.starts_with("LM") || up.starts_with("TC"))
-            && b[2].is_ascii_digit();
-        if starts_mc || starts_fm {
+    let up = name.to_ascii_uppercase();
+    // Require token boundaries so ordinary words like `APARTMENT`, `BASEMENT`, `ELEMENT`,
+    // `DIMENSION`, `DRAWING`, or `VIEWING` never match `MEN` or `WIN` (#8.8).
+    for tok in up
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+    {
+        if matches!(
+            tok,
+            "DOOR" | "DOORS" | "WIN" | "WINDOW" | "WINDOWS" | "MEN" | "CHUANG" | "OPENING"
+                | "OPENINGS" | "GATE" | "SHUTTER"
+        ) || tok.starts_with("DOOR")
+            || tok.starts_with("WINDOW")
+            || tok.starts_with("OPENING")
+        {
             return true;
+        }
+        // Common Chinese door/window codes like M0921, M1021, FM1221, C1518
+        let b = tok.as_bytes();
+        if b.len() >= 4 && b.len() <= 8 {
+            let starts_mc = (b[0] == b'M' || b[0] == b'C') && b[1].is_ascii_digit();
+            let starts_fm = b.len() >= 5
+                && (tok.starts_with("FM") || tok.starts_with("LM") || tok.starts_with("TC"))
+                && b[2].is_ascii_digit();
+            if starts_mc || starts_fm {
+                return true;
+            }
         }
     }
     false
@@ -438,51 +457,15 @@ fn infer_unit_to_mm(
     }
 }
 
-fn text_visual_anchor_wcs(t: &acadrust::entities::Text) -> (f64, f64) {
-    use acadrust::entities::{TextHorizontalAlignment, TextVerticalAlignment};
-    let ap_valid = t.alignment_point.filter(|ap| {
-        ap.x.abs() > 1e-6
-            || ap.y.abs() > 1e-6
-            || (t.insertion_point.x.abs() <= 1e-6 && t.insertion_point.y.abs() <= 1e-6)
-    });
-    let pt = match t.horizontal_alignment {
-        TextHorizontalAlignment::Center
-        | TextHorizontalAlignment::Middle
-        | TextHorizontalAlignment::Right => ap_valid.unwrap_or(t.insertion_point),
-        TextHorizontalAlignment::Aligned | TextHorizontalAlignment::Fit => {
-            if let Some(ap) = ap_valid {
-                acadrust::Vector3::new(
-                    0.5 * (t.insertion_point.x + ap.x),
-                    0.5 * (t.insertion_point.y + ap.y),
-                    t.insertion_point.z,
-                )
-            } else {
-                t.insertion_point
-            }
-        }
-        _ => {
-            if matches!(
-                t.vertical_alignment,
-                TextVerticalAlignment::Top | TextVerticalAlignment::Middle
-            ) {
-                ap_valid.unwrap_or(t.insertion_point)
-            } else {
-                t.insertion_point
-            }
-        }
-    };
-    ocs_to_wcs_xy(t.normal, pt.x, pt.y, pt.z)
-}
-
 /// Union-find for vertex snapping.
 /// Delegate planar noding + minimal bounded CCW face extraction to the single kernel
-/// engine (`scene_ir::extract_minimal_faces_with_tag`), eliminating duplicate DCEL logic.
+/// engine (`scene_ir::extract_minimal_faces_with_tag_checked`), eliminating duplicate DCEL logic.
 fn extract_planar_minimal_faces(
     segs_world: &[([f64; 2], [f64; 2], bool)],
     snap_tol: f64,
     min_seg_len: f64,
-) -> Vec<(Vec<[f64; 2]>, usize)> {
-    crate::scene_ir::extract_minimal_faces_with_tag(segs_world, snap_tol, min_seg_len)
+) -> (Vec<(Vec<[f64; 2]>, usize)>, Option<String>) {
+    crate::scene_ir::extract_minimal_faces_with_tag_checked(segs_world, snap_tol, min_seg_len)
 }
 
 fn format_room_axis_location(
@@ -547,6 +530,18 @@ pub(super) fn extract_rooms_on_layers(
     auto_rotate: bool,
     axis_grid: Option<&AxisGrid>,
     selected: &std::collections::HashSet<String>,
+) -> Result<VirtualRoomsReport, String> {
+    extract_rooms_on_layers_with_tarch(doc, file_str, layout_arg, auto_rotate, axis_grid, selected, None)
+}
+
+pub(super) fn extract_rooms_on_layers_with_tarch(
+    doc: &CadDocument,
+    file_str: &str,
+    layout_arg: &str,
+    auto_rotate: bool,
+    axis_grid: Option<&AxisGrid>,
+    selected: &std::collections::HashSet<String>,
+    predecoded_tarch: Option<&crate::domains::tarch::TarchDecodeReport>,
 ) -> Result<VirtualRoomsReport, String> {
     let layer_states = build_layer_states(doc);
     let (raw_layout, _br_h, ents, _) = resolve_active_layout(doc, layout_arg, &layer_states)?;
@@ -799,15 +794,11 @@ pub(super) fn extract_rooms_on_layers(
                 }
             }
             EntityType::Arc(arc) => {
-                let r = arc.radius.abs() * scale_mag;
-                let sweep = (arc.end_angle - arc.start_angle).rem_euclid(TAU);
-                let sweep_deg = sweep.to_degrees();
-                if is_wall_ly && sweep > 0. {
-                    let end = |angle: f64| [arc.center.x + arc.radius * angle.cos(),
-                                             arc.center.y + arc.radius * angle.sin()];
-                    let vertices = [(end(arc.start_angle), (sweep * 0.25).tan()), (end(arc.end_angle), 0.)];
-                    let points = crate::curves::project_bulge_poly(
-                        vertices.into_iter(), false, arc.center.z, arc.normal, steps, |p| Some([p.x,p.y]));
+                let w_arc = crate::wcs_view::arc_wcs(arc);
+                let r = w_arc.radius * scale_mag;
+                let sweep_deg = w_arc.sweep_rad.to_degrees();
+                if is_wall_ly && w_arc.sweep_rad > 0.0 {
+                    let points = crate::wcs_view::project_arc_poly_wcs(arc, steps);
                     all_segs.extend(points.windows(2).map(|pair| RawSeg {
                         a: xform(pair[0][0], pair[0][1]),
                         b: xform(pair[1][0], pair[1][1]),
@@ -816,24 +807,18 @@ pub(super) fn extract_rooms_on_layers(
                     return;
                 }
                 if r >= g_min * 0.4 && r <= g_max * 1.25 && (25.0..=190.0).contains(&sweep_deg) {
-                    let (cx, cy) =
-                        ocs_to_wcs_xy(arc.normal, arc.center.x, arc.center.y, arc.center.z);
-                    let sx = cx + arc.radius * arc.start_angle.cos();
-                    let sy = cy + arc.radius * arc.start_angle.sin();
-                    let ex = cx + arc.radius * arc.end_angle.cos();
-                    let ey = cy + arc.radius * arc.end_angle.sin();
                     door_arcs.push(DoorArc {
-                        center: xform(cx, cy),
+                        center: xform(w_arc.center[0], w_arc.center[1]),
                         radius: r,
-                        start_pt: xform(sx, sy),
-                        end_pt: xform(ex, ey),
+                        start_pt: xform(w_arc.start_pt[0], w_arc.start_pt[1]),
+                        end_pt: xform(w_arc.end_pt[0], w_arc.end_pt[1]),
                     });
                 }
             }
             EntityType::Text(t) => {
                 let txt = decode_ctx.decode_text(&t.value, "").trim().to_string();
                 if !txt.is_empty() {
-                    let (ax, ay) = text_visual_anchor_wcs(t);
+                    let [ax, ay] = crate::wcs_view::text_visual_anchor_wcs(t);
                     room_texts.push(RoomText {
                         text: txt,
                         xy: xform(ax, ay),
@@ -843,9 +828,10 @@ pub(super) fn extract_rooms_on_layers(
             EntityType::MText(m) => {
                 let txt = decode_ctx.strip_mtext(&m.value, "").trim().to_string();
                 if !txt.is_empty() {
+                    let [mx, my] = crate::wcs_view::mtext_anchor_wcs(m);
                     room_texts.push(RoomText {
                         text: txt,
-                        xy: xform(m.insertion_point.x, m.insertion_point.y),
+                        xy: xform(mx, my),
                     });
                 }
             }
@@ -860,20 +846,10 @@ pub(super) fn extract_rooms_on_layers(
                         && (selected.is_empty() || selected.contains(&att_layer.to_ascii_lowercase())) {
                         let txt = decode_ctx.extract_attrib_text(doc, att, "").trim().to_string();
                         if !txt.is_empty() {
-                            let use_ap = (att.horizontal_alignment
-                                != acadrust::entities::HorizontalAlignment::Left
-                                || att.vertical_alignment
-                                    != acadrust::entities::VerticalAlignment::Baseline)
-                                && (att.alignment_point.x.abs() > 1e-6
-                                    || att.alignment_point.y.abs() > 1e-6);
-                            let pt = if use_ap {
-                                att.alignment_point
-                            } else {
-                                att.insertion_point
-                            };
+                            let [ax, ay] = crate::wcs_view::attrib_anchor_wcs_2d(att);
                             room_texts.push(RoomText {
                                 text: txt,
-                                xy: xform(pt.x, pt.y),
+                                xy: xform(ax, ay),
                             });
                         }
                     }
@@ -969,8 +945,15 @@ pub(super) fn extract_rooms_on_layers(
         );
     }
 
-    // Also incorporate native TArch walls/openings if decoded
-    let tarch = decode_tarch_entities(doc);
+    // Also incorporate native TArch walls/openings if decoded (reusing caller's predecoded report when provided)
+    let owned_tarch;
+    let tarch = match predecoded_tarch {
+        Some(t) => t,
+        None => {
+            owned_tarch = decode_tarch_entities(doc);
+            &owned_tarch
+        }
+    };
     let xf_pt = |p: [f64; 2]| -> [f64; 2] {
         if do_rot {
             let (rx, ry) = rot_xy(p[0], p[1], cos_a, sin_a);
@@ -1024,17 +1007,34 @@ pub(super) fn extract_rooms_on_layers(
         }
     }
 
-    // If huge drawing with explicit wall layers, focus on explicit wall layers to keep runtime crisp.
+    // If huge drawing with explicit wall layers, focus on explicit wall layers to keep runtime crisp,
+    // and always record dropped segments in `degradation` so callers can distinguish truncation (#7.13).
+    let mut degradation = cad_kernel::DegradationMeta::default();
+    let total_raw_segs = all_segs.len();
     let explicit_wall_count = all_segs.iter().filter(|s| s.is_wall_layer).count();
-    let cand_segs: Vec<RawSeg> = if explicit_wall_count >= 4 && all_segs.len() > 4000 {
-        all_segs.into_iter().filter(|s| s.is_wall_layer).collect()
-    } else if all_segs.len() > 16_000 {
+    let mut segments_filtered = 0usize;
+    let cand_segs: Vec<RawSeg> = if explicit_wall_count >= 4 && total_raw_segs > 4000 {
+        let kept: Vec<RawSeg> = all_segs.into_iter().filter(|s| s.is_wall_layer).collect();
+        segments_filtered = total_raw_segs.saturating_sub(kept.len());
+        if segments_filtered > 0 {
+            degradation.push(format!(
+                "virtual_rooms_wall_layer_filter_applied(kept={},dropped={})",
+                kept.len(),
+                segments_filtered
+            ));
+        }
+        kept
+    } else if total_raw_segs > 16_000 {
         // Keep longest 16,000 segments to bound worst-case complexity
         let mut indexed: Vec<(f64, RawSeg)> = all_segs
             .into_iter()
             .map(|s| ((s.b[0] - s.a[0]).hypot(s.b[1] - s.a[1]), s))
             .collect();
         indexed.sort_by(|a, b| b.0.total_cmp(&a.0));
+        segments_filtered = total_raw_segs.saturating_sub(16_000);
+        degradation.push(format!(
+            "virtual_rooms_segment_cap_applied(kept=16000,dropped={segments_filtered})"
+        ));
         indexed.into_iter().take(16_000).map(|(_, s)| s).collect()
     } else {
         all_segs
@@ -1050,6 +1050,9 @@ pub(super) fn extract_rooms_on_layers(
             virtual_rooms: Vec::new(),
             virtual_rooms_total_area_m2: None,
             door_openings: Vec::new(),
+            segments_filtered,
+            door_openings_truncated: false,
+            degradation,
         });
     }
 
@@ -1219,7 +1222,14 @@ pub(super) fn extract_rooms_on_layers(
             })
             .collect();
         door_openings.sort_by(|a, b| a.clear_width_mm.total_cmp(&b.clear_width_mm));
-        door_openings.truncate(256);
+        let total_doors = door_openings.len();
+        let door_openings_truncated = total_doors > 256;
+        if door_openings_truncated {
+            degradation.push(format!(
+                "virtual_rooms_door_openings_truncated(kept=256,total={total_doors})"
+            ));
+            door_openings.truncate(256);
+        }
         return Ok(VirtualRoomsReport {
             unit_to_mm,
             unit_inferred,
@@ -1229,6 +1239,9 @@ pub(super) fn extract_rooms_on_layers(
             virtual_rooms: Vec::new(),
             virtual_rooms_total_area_m2: None,
             door_openings,
+            segments_filtered,
+            door_openings_truncated,
+            degradation,
         });
     }
 
@@ -1651,7 +1664,11 @@ pub(super) fn extract_rooms_on_layers(
     if col_segs.len() >= 3 {
         let col_graph: Vec<([f64; 2], [f64; 2], bool)> =
             col_segs.iter().map(|&(a, b)| (a, b, false)).collect();
-        for (pts, _) in extract_planar_minimal_faces(&col_graph, snap_tol, min_seg_len) {
+        let (col_faces, col_abort) = extract_planar_minimal_faces(&col_graph, snap_tol, min_seg_len);
+        if let Some(reason) = col_abort {
+            degradation.push(format!("virtual_rooms_column_faces_aborted({reason})"));
+        }
+        for (pts, _) in col_faces {
             let area = poly_signed_area(&pts).abs();
             if area >= min_island_area_cad && area <= max_island_area_cad {
                 island_polys.push((pts, true));
@@ -1665,7 +1682,12 @@ pub(super) fn extract_rooms_on_layers(
         .map(|(_, s)| (s.a, s.b, false))
         .collect();
     if unconf_line_graph.len() >= 3 {
-        for (pts, _) in extract_planar_minimal_faces(&unconf_line_graph, snap_tol, min_seg_len) {
+        let (unconf_faces, unconf_abort) =
+            extract_planar_minimal_faces(&unconf_line_graph, snap_tol, min_seg_len);
+        if let Some(reason) = unconf_abort {
+            degradation.push(format!("virtual_rooms_island_faces_aborted({reason})"));
+        }
+        for (pts, _) in unconf_faces {
             let area = poly_signed_area(&pts).abs();
             if area >= min_island_area_cad && area <= max_island_area_cad {
                 let bb = poly_bbox(&pts);
@@ -1702,7 +1724,10 @@ pub(super) fn extract_rooms_on_layers(
         graph_segs.push((a, b, true));
     }
 
-    let raw_faces = extract_planar_minimal_faces(&graph_segs, snap_tol, min_seg_len);
+    let (raw_faces, face_abort) = extract_planar_minimal_faces(&graph_segs, snap_tol, min_seg_len);
+    if let Some(reason) = face_abort {
+        degradation.push(format!("virtual_rooms_face_extraction_aborted({reason})"));
+    }
 
     struct CandFace {
         pts: Vec<[f64; 2]>,
@@ -2104,7 +2129,14 @@ pub(super) fn extract_rooms_on_layers(
         }
     }
     door_openings.sort_by(|a, b| a.clear_width_mm.total_cmp(&b.clear_width_mm));
-    door_openings.truncate(256);
+    let total_doors = door_openings.len();
+    let door_openings_truncated = total_doors > 256;
+    if door_openings_truncated {
+        degradation.push(format!(
+            "virtual_rooms_door_openings_truncated(kept=256,total={total_doors})"
+        ));
+        door_openings.truncate(256);
+    }
 
     Ok(VirtualRoomsReport {
         unit_to_mm,
@@ -2115,6 +2147,9 @@ pub(super) fn extract_rooms_on_layers(
         virtual_rooms,
         virtual_rooms_total_area_m2: total_m2,
         door_openings,
+        segments_filtered,
+        door_openings_truncated,
+        degradation,
     })
 }
 
@@ -2288,6 +2323,8 @@ mod tests {
             arc_axes: vec![],
             intersections: vec![],
             span_bbox: None,
+            inferred_from_bubbles: false,
+            degradation: cad_kernel::DegradationMeta::new(),
         };
         let rep3 = extract_virtual_rooms_from_doc(&doc, "room_ax.dxf", "Model", false, Some(&grid)).unwrap();
         assert_eq!(rep3.virtual_rooms[0].axis_location.as_deref(), Some("1-2轴 × A-B轴"));

@@ -6,7 +6,7 @@
 //! recursive XREFs, nested XCLIP, non-rectangular VPCLIP, complex linetypes, `explode()`,
 //! SHX fonts, and real attached `RasterImage`s.
 
-use crate::ctb::{parse_ctb_file, CtbMap};
+use crate::ctb::CtbMap;
 use crate::render::{
     cached_shx_registry, load_cached_doc, PaletteLut, PixelProjector, RasterCanvas, ThemeMode,
 };
@@ -351,8 +351,9 @@ fn build_geodata_info(raw: RawGeoFields, source: &'static str) -> GeoDataInfo {
     }
 }
 
-fn scan_dxf_geodata_reader<R: BufRead>(reader: R) -> Option<RawGeoFields> {
-    let mut lines = reader.lines();
+fn scan_dxf_geodata_reader<R: BufRead>(mut reader: R) -> Option<RawGeoFields> {
+    let mut code_buf = Vec::with_capacity(64);
+    let mut val_buf = Vec::with_capacity(256);
     let mut in_geodata = false;
     let mut found = false;
     let mut version: i32 = 2;
@@ -362,12 +363,18 @@ fn scan_dxf_geodata_reader<R: BufRead>(reader: R) -> Option<RawGeoFields> {
         ..Default::default()
     };
 
-    while let Some(Ok(code_line)) = lines.next() {
-        let code = code_line.trim();
-        let Some(Ok(val_line)) = lines.next() else {
+    loop {
+        code_buf.clear();
+        if reader.read_until(b'\n', &mut code_buf).unwrap_or(0) == 0 {
             break;
-        };
-        let val = val_line.trim_end_matches(&['\r', '\n'][..]);
+        }
+        val_buf.clear();
+        if reader.read_until(b'\n', &mut val_buf).unwrap_or(0) == 0 {
+            break;
+        }
+        let code = std::str::from_utf8(&code_buf).unwrap_or("").trim();
+        let val_cow = String::from_utf8_lossy(&val_buf);
+        let val = val_cow.trim_end_matches(&['\r', '\n'][..]);
         if code == "0" {
             if in_geodata {
                 break;
@@ -423,6 +430,7 @@ fn scan_dxf_geodata_reader<R: BufRead>(reader: R) -> Option<RawGeoFields> {
 }
 
 fn scan_dxf_geodata_file(path: &Path) -> Option<RawGeoFields> {
+    use std::io::{Seek, SeekFrom};
     let mut f = File::open(path).ok()?;
     let mut head = [0u8; 6];
     let n = f.read(&mut head).ok()?;
@@ -430,14 +438,14 @@ fn scan_dxf_geodata_file(path: &Path) -> Option<RawGeoFields> {
     if n >= 4 && &head[..4] == b"AC10" {
         return None;
     }
-    drop(f);
-    let file = File::open(path).ok()?;
-    scan_dxf_geodata_reader(BufReader::new(file))
+    f.seek(SeekFrom::Start(0)).ok()?;
+    scan_dxf_geodata_reader(BufReader::with_capacity(64 * 1024, f))
 }
 
-/// Extract `AcDbGeoData` metadata natively from `CadDocument` (`ObjectType::GeoData`),
-/// falling back to a direct ASCII DXF group-code scan on `raw_path` when needed.
-pub fn extract_geodata_rs(doc: &CadDocument, raw_path: Option<&Path>) -> Option<GeoDataInfo> {
+fn extract_geodata_with_georss(
+    doc: &CadDocument,
+    raw_path: Option<&Path>,
+) -> (Option<GeoDataInfo>, Option<(f64, f64)>) {
     let mut best_obj: Option<(&acadrust::objects::GeoData, usize)> = None;
     for obj in crate::iter_objects_deterministic(doc) {
         if let ObjectType::GeoData(g) = obj {
@@ -460,7 +468,8 @@ pub fn extract_geodata_rs(doc: &CadDocument, raw_path: Option<&Path>) -> Option<
             g.coordinate_system_datum.clone()
         };
         if score > 0 || !def.is_empty() {
-            return Some(build_geodata_info(
+            let georss_pt = parse_georss_point(&g.geo_rss_tag);
+            let info = build_geodata_info(
                 RawGeoFields {
                     coordinate_type: g.coordinate_type,
                     design_point: [g.design_point.x, g.design_point.y, g.design_point.z],
@@ -471,17 +480,25 @@ pub fn extract_geodata_rs(doc: &CadDocument, raw_path: Option<&Path>) -> Option<
                     geo_rss_tag: g.geo_rss_tag.clone(),
                 },
                 "acadrust_geodata",
-            ));
+            );
+            return (Some(info), georss_pt);
         }
     }
 
     if let Some(p) = raw_path {
         if let Some(raw) = scan_dxf_geodata_file(p) {
-            return Some(build_geodata_info(raw, "dxf_raw_scan"));
+            let georss_pt = parse_georss_point(&raw.geo_rss_tag);
+            return (Some(build_geodata_info(raw, "dxf_raw_scan")), georss_pt);
         }
     }
 
-    None
+    (None, None)
+}
+
+/// Extract `AcDbGeoData` metadata natively from `CadDocument` (`ObjectType::GeoData`),
+/// falling back to a direct ASCII DXF group-code scan on `raw_path` when needed.
+pub fn extract_geodata_rs(doc: &CadDocument, raw_path: Option<&Path>) -> Option<GeoDataInfo> {
+    extract_geodata_with_georss(doc, raw_path).0
 }
 
 // ---------------------------------------------------------------------------
@@ -1199,7 +1216,19 @@ enum GeoMappingMode {
 struct CadGeoMapper {
     mode: GeoMappingMode,
     epsg: Option<u32>,
+    epsg_source: &'static str,
     gcp_fit: Option<GcpFitInfo>,
+    degraded_reasons: Vec<String>,
+}
+
+fn datum_transform_degraded_reason(epsg: u32) -> Option<String> {
+    if matches!(epsg, 2349..=2390 | 4610) {
+        Some(format!("datum_transform_unavailable_xian80_epsg_{epsg}_used_without_helmert"))
+    } else if matches!(epsg, 2422..=2442 | 4214) {
+        Some(format!("datum_transform_unavailable_beijing54_epsg_{epsg}_used_without_helmert"))
+    } else {
+        None
+    }
 }
 
 impl CadGeoMapper {
@@ -1216,13 +1245,16 @@ impl CadGeoMapper {
             return Ok(Some(Self {
                 mode,
                 epsg: Some(3857),
+                epsg_source: "gcp",
                 gcp_fit: Some(fit),
+                degraded_reasons: Vec::new(),
             }));
         }
         if let Some(ep) = epsg_override {
             if resolve_crs_kind(ep, Some(raw_cad_bbox.0)).is_none() {
                 return Err(format!("UnsupportedEPSG: EPSG:{ep} is not supported in pure-Rust projection table"));
             }
+            let degraded_reasons: Vec<String> = datum_transform_degraded_reason(ep).into_iter().collect();
             if let Some(gd) = geodata {
                 if gd.reference_point[0] != 0.0 || gd.reference_point[1] != 0.0 {
                     let len = gd.north_direction[0].hypot(gd.north_direction[1]).max(1e-9);
@@ -1237,14 +1269,18 @@ impl CadGeoMapper {
                             is_geo_deg: matches!(ep, 4326 | 4490 | 4269 | 4258),
                         },
                         epsg: Some(ep),
+                        epsg_source: "override",
                         gcp_fit: None,
+                        degraded_reasons,
                     }));
                 }
             }
             return Ok(Some(Self {
                 mode: GeoMappingMode::DirectCrs { epsg: ep },
                 epsg: Some(ep),
+                epsg_source: "override",
                 gcp_fit: None,
+                degraded_reasons,
             }));
         }
 
@@ -1252,6 +1288,8 @@ impl CadGeoMapper {
             if let Some(ep) = gd.epsg {
                 if resolve_crs_kind(ep, Some(gd.reference_point[0])).is_some() {
                     let len = gd.north_direction[0].hypot(gd.north_direction[1]).max(1e-9);
+                    let degraded_reasons: Vec<String> =
+                        datum_transform_degraded_reason(ep).into_iter().collect();
                     return Ok(Some(Self {
                         mode: GeoMappingMode::GeoDataCrs {
                             epsg: ep,
@@ -1263,7 +1301,9 @@ impl CadGeoMapper {
                             is_geo_deg: gd.is_geographic_deg,
                         },
                         epsg: Some(ep),
+                        epsg_source: "geodata",
                         gcp_fit: None,
+                        degraded_reasons,
                     }));
                 }
             }
@@ -1279,7 +1319,9 @@ impl CadGeoMapper {
                         scale: gd.scale_factor,
                     },
                     epsg: None,
+                    epsg_source: "geodata_georss",
                     gcp_fit: None,
+                    degraded_reasons: Vec::new(),
                 }));
             }
         }
@@ -1290,7 +1332,9 @@ impl CadGeoMapper {
             return Ok(Some(Self {
                 mode: GeoMappingMode::DirectCrs { epsg: 4490 },
                 epsg: Some(4490),
+                epsg_source: "heuristic_deg_bbox",
                 gcp_fit: None,
+                degraded_reasons: vec!["epsg_inferred_from_deg_bbox_heuristic".to_string()],
             }));
         }
 
@@ -1562,7 +1606,7 @@ pub struct TilePyramidOutcome {
     pub ok: bool,
     pub out_dir: String,
     pub tilemap_path: String,
-    pub index_html_path: String,
+    pub index_html_path: Option<String>,
     pub mode: String,
     pub layout: String,
     pub theme: String,
@@ -1570,15 +1614,23 @@ pub struct TilePyramidOutcome {
     pub tile_size: u32,
     pub min_zoom: u32,
     pub max_zoom: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_max_zoom: Option<u32>,
     pub tile_count: usize,
     pub skipped_empty_tiles: usize,
     pub capped_by_max_tiles: bool,
+    #[serde(default)]
+    pub truncated: bool,
     pub bounds: [f64; 4],
     pub cad_bbox: [f64; 4],
     pub wgs84_bbox: Option<[f64; 4]>,
     pub mercator_bbox: Option<[f64; 4]>,
     pub epsg: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epsg_source: Option<String>,
     pub geodata: Option<GeoDataInfo>,
+    #[serde(flatten)]
+    pub degradation: cad_kernel::DegradationMeta,
     pub indexed_entities: usize,
     pub indexed_labels: usize,
     pub elapsed_ms: u64,
@@ -1588,6 +1640,10 @@ pub struct TilePyramidOutcome {
     pub geojson_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub feature_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dropped_features: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated_segment_features: Option<usize>,
 }
 
 fn escape_html_text(s: &str) -> String {
@@ -1613,8 +1669,27 @@ fn escape_script_json(s: &str) -> String {
         .replace('\u{2029}', "\\u2029")
 }
 
+const LEAFLET_1_9_4_CSS_SRI: &str = "sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=";
+const LEAFLET_1_9_4_JS_SRI: &str = "sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=";
+
+/// Produce a portable copy of `TilePyramidOutcome` for writing into published files
+/// (`tilemap.json`, `index.html` `TILE_META`) without leaking caller host absolute paths.
+fn portable_tile_outcome(outcome: &TilePyramidOutcome) -> TilePyramidOutcome {
+    let mut copy = outcome.clone();
+    copy.out_dir = ".".to_string();
+    copy.tilemap_path = "tilemap.json".to_string();
+    if copy.index_html_path.is_some() {
+        copy.index_html_path = Some("index.html".to_string());
+    }
+    if copy.geojson_path.is_some() {
+        copy.geojson_path = Some("features.geojson".to_string());
+    }
+    copy
+}
+
 fn build_leaflet_html(outcome: &TilePyramidOutcome) -> String {
-    let meta_json_raw = serde_json::to_string(outcome).unwrap_or_else(|_| "{}".to_string());
+    let portable = portable_tile_outcome(outcome);
+    let meta_json_raw = serde_json::to_string(&portable).unwrap_or_else(|_| "{}".to_string());
     let meta_json = escape_script_json(&meta_json_raw);
     let title = escape_html_text(&format!("CAD Tile Pyramid ({}) — maiyulao-cad", outcome.mode));
     format!(
@@ -1624,7 +1699,7 @@ fn build_leaflet_html(outcome: &TilePyramidOutcome) -> String {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>{title}</title>
-<link id="leaflet-css" rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="">
+<link id="leaflet-css" rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="{css_sri}" crossorigin="">
 <style>
   html, body, #map {{ margin: 0; padding: 0; width: 100%; height: 100%; background: #14181f; font-family: system-ui, -apple-system, sans-serif; }}
   .hud {{ position: fixed; z-index: 1000; background: rgba(20, 24, 31, 0.88); color: #eef2f7; padding: 8px 12px; border-radius: 8px; font-size: 12px; border: 1px solid rgba(255,255,255,0.12); backdrop-filter: blur(6px); }}
@@ -1815,6 +1890,7 @@ const TILE_META = {meta_json};
 
   const s = document.createElement('script');
   s.src = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js';
+  s.integrity = '{js_sri}';
   s.crossOrigin = '';
   s.onload = initLeaflet;
   s.onerror = initOfflineFallback;
@@ -1824,7 +1900,9 @@ const TILE_META = {meta_json};
 </body>
 </html>
 "#,
-        min_z = outcome.min_zoom
+        min_z = outcome.min_zoom,
+        css_sri = LEAFLET_1_9_4_CSS_SRI,
+        js_sri = LEAFLET_1_9_4_JS_SRI,
     )
 }
 
@@ -1941,6 +2019,12 @@ pub fn generate_tiles_rs(
     )
 }
 
+struct GeoJsonExportStats {
+    feature_count: usize,
+    dropped_features: usize,
+    truncated_segment_features: usize,
+}
+
 fn export_ir_to_geojson(
     ir: &RichSceneIR,
     mapper: Option<&CadGeoMapper>,
@@ -1948,7 +2032,7 @@ fn export_ir_to_geojson(
     cos_a: f64,
     sin_a: f64,
     out_path: &Path,
-) -> Result<usize, String> {
+) -> Result<GeoJsonExportStats, String> {
     const MAX_GEOJSON_FEATURES: usize = 100_000;
     let r7 = |v: f64| (v * 10_000_000.0).round() / 10_000_000.0;
     let r4 = |v: f64| (v * 10_000.0).round() / 10_000.0;
@@ -2023,6 +2107,8 @@ fn export_ir_to_geojson(
         .map_err(|e| format!("write {} failed: {e}", out_path.display()))?;
 
     let mut count = 0usize;
+    let mut dropped_features = 0usize;
+    let mut truncated_segment_features = 0usize;
     let mut seen_label_groups: HashSet<u32> = HashSet::new();
     let mut write_feat = |count: &mut usize, feat: &GeoFeature<'_>| -> Result<(), String> {
         if *count > 0 {
@@ -2035,8 +2121,21 @@ fn export_ir_to_geojson(
         Ok(())
     };
 
-    for prim in &ir.primitives {
+    for (prim_idx, prim) in ir.primitives.iter().enumerate() {
         if count >= MAX_GEOJSON_FEATURES {
+            dropped_features = ir.primitives[prim_idx..]
+                .iter()
+                .filter(|p| {
+                    matches!(
+                        p,
+                        RichPrimitive::StrokePolyline { .. }
+                            | RichPrimitive::Circle { .. }
+                            | RichPrimitive::StrokeSegments(_)
+                            | RichPrimitive::FilledContours { .. }
+                            | RichPrimitive::PointMarker { .. }
+                    ) || matches!(p, RichPrimitive::PositionedText(pt) if pt.is_label)
+                })
+                .count();
             break;
         }
         match prim {
@@ -2130,6 +2229,9 @@ fn export_ir_to_geojson(
                     segments, style, ..
                 } = seg_data.as_ref();
                 let layer = layer_of(*style);
+                if segments.len() > 2048 {
+                    truncated_segment_features += 1;
+                }
                 let mut lines: Vec<[[f64; 2]; 2]> = Vec::with_capacity(segments.len().min(512));
                 for &(p0, p1) in segments.iter().take(2048) {
                     if let (Some(a), Some(b)) = (to_xy(p0[0], p0[1]), to_xy(p1[0], p1[1])) {
@@ -2252,9 +2354,13 @@ fn export_ir_to_geojson(
     bw.flush()
         .map_err(|e| format!("flush {} failed: {e}", out_path.display()))?;
     drop(bw);
-    tmp.persist(out_path)
+    crate::cache_version::persist_named_temp_with_umask(tmp, out_path)
         .map_err(|e| format!("finalize {} failed: {}", out_path.display(), e.error))?;
-    Ok(count)
+    Ok(GeoJsonExportStats {
+        feature_count: count,
+        dropped_features,
+        truncated_segment_features,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2361,18 +2467,10 @@ pub fn generate_tiles_with_opts_and_layers_rs(
     let max_z = max_zoom.max(min_z).min(22);
 
     let path = Path::new(path_str);
-    let (doc, _probe, _hit) = load_cached_doc(path)?;
+    let (doc, probe, _hit) = load_cached_doc(path)?;
 
-    let geodata = extract_geodata_rs(&doc, Some(path));
-    let georss_pt = geodata
-        .as_ref()
-        .and_then(|_| {
-            crate::iter_objects_deterministic(&doc).into_iter().find_map(|o| match o {
-                ObjectType::GeoData(g) => parse_georss_point(&g.geo_rss_tag),
-                _ => None,
-            })
-        })
-        .or_else(|| scan_dxf_geodata_file(path).and_then(|r| parse_georss_point(&r.geo_rss_tag)));
+    let (geodata, georss_pt) =
+        extract_geodata_with_georss(&doc, probe.dxf_has_geodata_marker.then_some(path));
 
     // Unrotated prepared layout first so geographic-degree detection works cleanly
     let raw_prepared = PreparedLayout::prepare(&doc, path, layout_arg, false, true)?;
@@ -2444,7 +2542,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
         let out_root = Path::new(out_dir);
         fs::create_dir_all(out_root).map_err(|e| format!("mkdir {out_dir} failed: {e}"))?;
         let gj_path = out_root.join("features.geojson");
-        let feature_count =
+        let gj_stats =
             export_ir_to_geojson(&ir, mapper.as_ref(), do_rot, cos_a, sin_a, &gj_path)?;
         let (bounds_out, wgs84_out, mercator_out) = if let Some(ref m) = mapper {
             let mbox = m.bbox_cad_to_mercator(cad_box);
@@ -2459,12 +2557,31 @@ pub fn generate_tiles_with_opts_and_layers_rs(
             ([cad_box.0, cad_box.1, cad_box.2, cad_box.3], None, None)
         };
         let tilemap_path = out_root.join("tilemap.json");
-        let index_html_path = out_root.join("index.html");
+        let mut degradation = cad_kernel::DegradationMeta::from_reasons(
+            mapper
+                .as_ref()
+                .map(|m| m.degraded_reasons.clone())
+                .unwrap_or_default(),
+        );
+        let gj_truncated =
+            gj_stats.dropped_features > 0 || gj_stats.truncated_segment_features > 0;
+        if gj_stats.dropped_features > 0 {
+            degradation.push(format!(
+                "geojson_feature_limit_reached(kept={},dropped={})",
+                gj_stats.feature_count, gj_stats.dropped_features
+            ));
+        }
+        if gj_stats.truncated_segment_features > 0 {
+            degradation.push(format!(
+                "geojson_segments_truncated({})",
+                gj_stats.truncated_segment_features
+            ));
+        }
         let outcome = TilePyramidOutcome {
             ok: true,
             out_dir: out_dir.to_string(),
             tilemap_path: tilemap_path.to_string_lossy().into_owned(),
-            index_html_path: index_html_path.to_string_lossy().into_owned(),
+            index_html_path: None,
             mode: "geojson".to_string(),
             layout: ir.active_layout.clone(),
             theme: theme.to_string(),
@@ -2472,23 +2589,32 @@ pub fn generate_tiles_with_opts_and_layers_rs(
             tile_size,
             min_zoom: min_z,
             max_zoom: max_z,
+            requested_max_zoom: None,
             tile_count: 0,
             skipped_empty_tiles: 0,
             capped_by_max_tiles: false,
+            truncated: gj_truncated,
             bounds: bounds_out,
             cad_bbox: [cad_box.0, cad_box.1, cad_box.2, cad_box.3],
             wgs84_bbox: wgs84_out,
             mercator_bbox: mercator_out,
             epsg: mapper.as_ref().and_then(|m| m.epsg),
+            epsg_source: mapper.as_ref().map(|m| m.epsg_source.to_string()),
             geodata,
+            degradation,
             indexed_entities: ir.primitives.len(),
             indexed_labels: 0,
             elapsed_ms: t0.elapsed().as_millis() as u64,
             gcp_fit: mapper.as_ref().and_then(|m| m.gcp_fit.clone()),
             geojson_path: Some(gj_path.to_string_lossy().into_owned()),
-            feature_count: Some(feature_count),
+            feature_count: Some(gj_stats.feature_count),
+            dropped_features: (gj_stats.dropped_features > 0)
+                .then_some(gj_stats.dropped_features),
+            truncated_segment_features: (gj_stats.truncated_segment_features > 0)
+                .then_some(gj_stats.truncated_segment_features),
         };
-        let json_text = serde_json::to_string_pretty(&outcome)
+        let portable = portable_tile_outcome(&outcome);
+        let json_text = serde_json::to_string_pretty(&portable)
             .map_err(|e| format!("serialize tilemap.json failed: {e}"))?;
         crate::cache_version::check_cancelled()?;
         fs::write(&tilemap_path, json_text)
@@ -2496,10 +2622,22 @@ pub fn generate_tiles_with_opts_and_layers_rs(
         return Ok(outcome);
     }
 
+    crate::error_classify::validate_theme(theme)?;
     let theme_mode = ThemeMode::parse(theme);
-    let ctb_map: Option<CtbMap> = ctb_path
-        .map(|cp| parse_ctb_file(Path::new(cp)))
-        .filter(|m| !m.is_empty());
+    let mut tile_degraded_reasons: Vec<String> = mapper
+        .as_ref()
+        .map(|m| m.degraded_reasons.clone())
+        .unwrap_or_default();
+    let ctb_map: Option<CtbMap> = match ctb_path.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(cp) => match crate::ctb::parse_ctb_file_checked(Path::new(cp)) {
+            Ok(m) => Some(m),
+            Err(err) => {
+                tile_degraded_reasons.push(format!("ctb_unreadable({cp}: {err})"));
+                None
+            }
+        },
+        None => None,
+    };
     let lut = PaletteLut::new_with_ctb(theme_mode, ctb_map.as_ref());
 
     // Collect visible text labels from RichSceneIR and build spatial RTree
@@ -2596,6 +2734,8 @@ pub fn generate_tiles_with_opts_and_layers_rs(
     let rtree = RTree::bulk_load(rtree_items);
 
     // Enumerate intersecting tile candidates across min_z..=max_z
+    let mut zoom_grid_capped = false;
+    let mut max_candidate_zoom: Option<u32> = None;
     let (mode_str, bounds_out, cad_out_box, wgs84_out, mercator_out, candidates) =
         if let Some(ref m) = mapper {
             let mbox = m.bbox_cad_to_mercator(cad_box);
@@ -2608,8 +2748,10 @@ pub fn generate_tiles_with_opts_and_layers_rs(
                 let nx = (tx1.saturating_sub(tx0) + 1) as u64;
                 let ny = (ty1.saturating_sub(ty0) + 1) as u64;
                 if nx * ny > 250_000 {
+                    zoom_grid_capped = true;
                     break;
                 }
+                max_candidate_zoom = Some(z);
                 for tx in tx0..=tx1 {
                     for ty in ty0..=ty1 {
                         cands.push((z, tx, ty, tile_bounds_mercator(z, tx, ty)));
@@ -2637,8 +2779,10 @@ pub fn generate_tiles_with_opts_and_layers_rs(
                 let grid = 1u32 << z.min(14);
                 let tile_span = sq_span / (grid as f64);
                 if (grid as u64) * (grid as u64) > 250_000 {
+                    zoom_grid_capped = true;
                     break;
                 }
+                max_candidate_zoom = Some(z);
                 for tx in 0..grid {
                     for ty in 0..grid {
                         let bx0 = sq_xmin + (tx as f64) * tile_span;
@@ -2658,6 +2802,12 @@ pub fn generate_tiles_with_opts_and_layers_rs(
                 cands,
             )
         };
+
+    if candidates.is_empty() && zoom_grid_capped {
+        return Err(format!(
+            "InvalidArgs: min_zoom={min_z} exceeds maximum generatable zoom level (per-level grid budget 250000 tiles)"
+        ));
+    }
 
     let (jobs, skipped_empty_tiles, capped_by_max_tiles) =
         cull_tiles_with_rtree(&rtree, candidates, 0.06, MAX_TILES_HARD_CAP);
@@ -2899,36 +3049,58 @@ pub fn generate_tiles_with_opts_and_layers_rs(
     let index_html_path = out_root.join("index.html");
     let elapsed_ms = t0.elapsed().as_millis() as u64;
 
+    let effective_max_zoom = tiles_index
+        .iter()
+        .map(|t| t.z)
+        .max()
+        .or(max_candidate_zoom)
+        .unwrap_or(min_z);
+    let tile_truncated = zoom_grid_capped || capped_by_max_tiles;
+    if zoom_grid_capped {
+        tile_degraded_reasons.push(format!(
+            "tile_zoom_grid_budget_capped(requested_max_zoom={max_z},effective_max_zoom={effective_max_zoom})"
+        ));
+    }
+    if capped_by_max_tiles {
+        tile_degraded_reasons.push(format!("tile_max_tiles_capped({MAX_TILES_HARD_CAP})"));
+    }
     let outcome = TilePyramidOutcome {
         ok: true,
         out_dir: out_dir.to_string(),
         tilemap_path: tilemap_path.to_string_lossy().into_owned(),
-        index_html_path: index_html_path.to_string_lossy().into_owned(),
+        index_html_path: Some(index_html_path.to_string_lossy().into_owned()),
         mode: mode_str,
         layout: ir.active_layout.clone(),
         theme: theme.to_string(),
         format: fmt.to_string(),
         tile_size,
         min_zoom: min_z,
-        max_zoom: max_z,
+        max_zoom: effective_max_zoom,
+        requested_max_zoom: (effective_max_zoom != max_z).then_some(max_z),
         tile_count,
         skipped_empty_tiles: skipped_empty_tiles + skipped_after_render,
         capped_by_max_tiles,
+        truncated: tile_truncated,
         bounds: bounds_out,
         cad_bbox: cad_out_box,
         wgs84_bbox: wgs84_out,
         mercator_bbox: mercator_out,
         epsg: mapper.as_ref().and_then(|m| m.epsg),
+        epsg_source: mapper.as_ref().map(|m| m.epsg_source.to_string()),
         geodata,
+        degradation: cad_kernel::DegradationMeta::from_reasons(tile_degraded_reasons),
         indexed_entities,
         indexed_labels: label_points.len(),
         elapsed_ms,
         gcp_fit: mapper.as_ref().and_then(|m| m.gcp_fit.clone()),
         geojson_path: None,
         feature_count: None,
+        dropped_features: None,
+        truncated_segment_features: None,
     };
 
-    let mut tilemap_val = serde_json::to_value(&outcome)
+    let portable = portable_tile_outcome(&outcome);
+    let mut tilemap_val = serde_json::to_value(&portable)
         .map_err(|e| format!("serialize tilemap.json failed: {e}"))?;
     if let Some(obj) = tilemap_val.as_object_mut() {
         obj.insert(

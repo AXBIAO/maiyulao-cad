@@ -10,12 +10,10 @@ use crate::batch_frames::{
     search_dir_or_catalog_rs, split_frames_export_rs, split_frames_export_with_shx_rs,
 };
 use crate::domains::{
-    aec, attach_axis_locations_to_json, enrich_audit_json_with_domain_filtered, mcad,
+    attach_axis_locations_to_json, attach_axis_locations_with_grid,
+    enrich_audit_json_with_domain_filtered_returning_grid,
 };
-use crate::health_annotate::{
-    annotate_review_dxf_with_strict_opts, audit_with_health, compute_health_rs,
-    ReviewAnnotation,
-};
+use crate::health_annotate::{audit_with_health, ReviewAnnotation};
 use crate::pdf_export::export_pdf_impl_with_layers;
 use crate::render::{
     compute_robust_bbox_for_doc, render_file_with_labels, resolve_raster_out_path,
@@ -27,7 +25,6 @@ use crate::scene_ir::{
 use crate::svg_labels::export_svg_with_font;
 use crate::symbol_match::match_symbol_file_rs;
 use crate::tiles::{generate_tiles_with_opts_and_layers_rs, parse_gcp_arg, GcpPoint};
-use crate::topology::diff_impl_opts_with_theme;
 use crate::v7_bridge;
 use crate::{
     attach_frames_to_inspect_obj, format_inspect_obj_value, inspect_for_output_scoped,
@@ -464,7 +461,11 @@ fn handle_request(req: &Value, profile: &str) -> Option<String> {
         return Some(jsonrpc_error(Value::Null, -32600, "Invalid Request: invalid id"));
     }
     let Some(method) = obj.get("method").and_then(|v| v.as_str()) else {
-        return id_opt.map(|id| jsonrpc_error(id.clone(), -32600, "Invalid Request: missing 'method'"));
+        return Some(jsonrpc_error(
+            id_opt.cloned().unwrap_or(Value::Null),
+            -32600,
+            "Invalid Request: missing 'method'",
+        ));
     };
 
     if method.starts_with("notifications/") || id_opt.is_none() {
@@ -558,6 +559,34 @@ fn check_call(params: Option<&Value>) -> Result<(&str, Option<&Value>), &'static
     Ok((tool_name, p.get("arguments")))
 }
 
+fn is_known_mcp_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "cad_inspect"
+            | "cad_query"
+            | "cad_match_symbol"
+            | "cad_axes"
+            | "cad_cross_check"
+            | "cad_overlay_check"
+            | "cad_pmi"
+            | "cad_measure"
+            | "cad_render"
+            | "cad_audit"
+            | "cad_diff"
+            | "cad_annotate"
+            | "cad_search"
+            | "cad_stats"
+            | "cad_loops"
+            | "cad_crop"
+            | "cad_svg"
+            | "cad_pdf"
+            | "cad_frames"
+            | "cad_health"
+            | "cad_tile"
+            | "cad_batch"
+    )
+}
+
 fn handle_tools_call(
     id: &Value, params: Option<&Value>, budget: &std::sync::Arc<output::Budget>,
 ) -> Option<(String, Option<output::Permit>)> {
@@ -565,6 +594,12 @@ fn handle_tools_call(
         Ok(call) => call,
         Err(message) => return Some((jsonrpc_error(id.clone(), -32602, message), None)),
     };
+    if !is_known_mcp_tool(tool_name) {
+        return Some((
+            jsonrpc_error(id.clone(), -32602, &format!("UnknownTool: '{tool_name}'")),
+            None,
+        ));
+    }
     let empty_args = Value::Object(serde_json::Map::new());
     let args = args.unwrap_or(&empty_args);
 
@@ -589,7 +624,90 @@ fn handle_tools_call(
     output::encode(budget, id, res).map(|(body, permit)| (body, Some(permit)))
 }
 
+fn validate_arg_type(key: &str, val: &Value, arg_type: cad_plugin_api::ArgType) -> Result<(), String> {
+    use cad_plugin_api::ArgType;
+    if val.is_null() {
+        return Ok(());
+    }
+    let ok = match arg_type {
+        ArgType::Boolean => val.is_boolean(),
+        ArgType::Integer => val.as_u64().is_some(),
+        ArgType::Number => val.as_f64().is_some_and(|n| n.is_finite()),
+        ArgType::String | ArgType::Path => val.is_string(),
+        ArgType::PathArray => {
+            val.is_string()
+                || val
+                    .as_array()
+                    .is_some_and(|arr| arr.iter().all(|item| item.is_string()))
+        }
+        ArgType::Csv | ArgType::StringArray => {
+            val.is_string()
+                || val
+                    .as_array()
+                    .is_some_and(|arr| arr.iter().all(|item| item.is_string() || item.is_array()))
+        }
+        ArgType::Bbox => val.is_string() || val.is_array(),
+        ArgType::JsonOrPath => val.is_string() || val.is_object(),
+        ArgType::ObjectArray => val.is_array() || val.is_object(),
+    };
+    if !ok {
+        return Err(format!(
+            "InvalidArgs: argument '{key}' expects {}, got {}",
+            arg_type.cli_type_name(),
+            val
+        ));
+    }
+    Ok(())
+}
+
+fn validate_mcp_args_against_spec(tool_name: &str, args: &Value) -> Result<(), String> {
+    use cad_plugin_api::ArgType;
+    let Some(obj) = args.as_object() else {
+        return Err("InvalidArgs: tool arguments must be a JSON object".to_string());
+    };
+    if let Some(v) = obj.get("allow_external_xrefs") {
+        validate_arg_type("allow_external_xrefs", v, ArgType::Boolean)?;
+    }
+    for (k, ty) in [
+        ("line_faces", ArgType::Boolean),
+        ("mixed_faces", ArgType::Boolean),
+        ("include_vertices", ArgType::Boolean),
+        ("no_vertices", ArgType::Boolean),
+        ("max_anomalies", ArgType::Integer),
+        ("export_dir", ArgType::Path),
+        ("export_pdf", ArgType::Path),
+        ("out_dir", ArgType::Path),
+        ("sample_bbox", ArgType::Bbox),
+        ("block_name", ArgType::String),
+        ("block_filter", ArgType::String),
+        ("layers", ArgType::Csv),
+        ("types", ArgType::Csv),
+        ("entity_types", ArgType::Csv),
+        ("entity_type", ArgType::Csv),
+        ("pattern", ArgType::String),
+    ] {
+        if let Some(v) = obj.get(k) {
+            validate_arg_type(k, v, ty)?;
+        }
+    }
+    if let Some(spec) = cad_plugin_api::find_command_spec(tool_name) {
+        for arg in spec.args {
+            let key = arg.effective_mcp_name();
+            if let Some(v) = obj.get(key) {
+                validate_arg_type(key, v, arg.arg_type)?;
+            }
+            if arg.name != key {
+                if let Some(v) = obj.get(arg.name) {
+                    validate_arg_type(arg.name, v, arg.arg_type)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn dispatch_tool(name: &str, args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
+    validate_mcp_args_against_spec(name, args)?;
     let allow_ext = opt_bool(args, "allow_external_xrefs", false);
     let _xref_guard = crate::fidelity_ext::enter_allow_external_xrefs(allow_ext);
     match name {
@@ -663,6 +781,36 @@ fn opt_f64(args: &Value, key: &str, default: f64) -> f64 {
         .and_then(|v| v.as_f64())
         .filter(|n| n.is_finite())
         .unwrap_or(default)
+}
+
+/// Extract an array of file paths WITHOUT splitting array elements on commas
+/// (so filenames like `"Plan, Rev A.dwg"` remain intact).
+fn opt_path_list(args: &Value, key: &str) -> Result<Vec<String>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| format!("InvalidArgs: '{key}' array elements must be strings"))?
+                    .trim();
+                if !s.is_empty() {
+                    out.push(s.to_string());
+                }
+            }
+            Ok(out)
+        }
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() {
+                Ok(Vec::new())
+            } else {
+                Ok(vec![t.to_string()])
+            }
+        }
+        Some(other) => Err(format!("InvalidArgs: '{key}' must be an array of file paths, got {other}")),
+    }
 }
 
 fn opt_string_list(args: &Value, key: &str) -> Vec<String> {
@@ -795,52 +943,36 @@ fn resolve_bbox_or_norm_cached_opts(
 }
 
 fn classify_mcp_error(msg: &str) -> &'static str {
-    if let Some((code, _)) = crate::scene_ir::source::reference_error(msg) {
-        return code;
-    }
-    let low = msg.to_ascii_lowercase();
-    if msg.contains("UnknownTool:") {
-        "UNKNOWN_TOOL"
-    } else if msg.contains("InvalidArgs:") {
-        "INVALID_ARGS"
-    } else if msg.contains("FileNotFound")
-        || low.contains("does not exist")
-        || low.contains("no such file")
-        || low.contains("not found:")
-    {
-        "FILE_NOT_FOUND"
-    } else if msg.contains("InvalidBBox") {
-        "INVALID_BBOX"
-    } else if msg.contains("EmptyFile")
-        || low.contains("empty drawing")
-        || low.contains("no drawable bounding box")
-        || low.contains("no layouts found")
-    {
-        "EMPTY_DRAWING"
-    } else if msg.contains("Unsupported extension")
-        || msg.contains("UnsupportedTileFormat")
-        || msg.contains("UnsupportedEPSG")
-        || low.contains("unsupported")
-    {
-        "UNSUPPORTED_FORMAT"
-    } else if msg.contains("ExpansionBudgetExceeded") || msg.contains("ResourceLimitExceeded") {
-        "RESOURCE_LIMIT"
-    } else if msg.contains("acadrust panicked") {
-        "UPSTREAM_PANIC"
-    } else if msg.contains("DwgReadError")
-        || msg.contains("DxfReadError")
-        || msg.contains("Invalid regex")
-        || low.contains("parse")
-    {
-        "PARSE_ERROR"
-    } else {
-        "RUNTIME_ERROR"
-    }
+    crate::error_classify::classify_error_message(msg).code
 }
 
 // ---------------------------------------------------------------------------
 // 15 Consolidated High-Cohesion MCP Tool Implementations
 // ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn inspect_single_layout_base_mcp_value(
+    file: &str,
+    cached: &crate::CachedCadDoc,
+    layout: &str,
+    single_layout: bool,
+    no_rotate: bool,
+    fields: Option<&str>,
+    full: bool,
+    max_texts: usize,
+    include_entities: bool,
+    include_occluded: bool,
+) -> Result<(Value, usize), String> {
+    let (res, frames) = inspect_for_output_scoped(
+        file, cached, layout, !no_rotate, include_occluded, fields, include_entities, single_layout,
+    )?;
+    let texts_len = res.texts.len();
+    let mut val = format_inspect_obj_value(&res, fields, full, max_texts, include_entities);
+    if let (Some(fr), Some(obj)) = (frames.as_ref(), val.as_object_mut()) {
+        attach_frames_to_inspect_obj(obj, fr);
+    }
+    Ok((val, texts_len))
+}
 
 #[allow(clippy::too_many_arguments)]
 fn inspect_single_layout_mcp_value(
@@ -859,13 +991,18 @@ fn inspect_single_layout_mcp_value(
     source_file: Option<&Path>,
     pack: &cad_plugin_api::RulePack,
 ) -> Result<Value, String> {
-    let (res, frames) = inspect_for_output_scoped(
-        file, cached, layout, !no_rotate, include_occluded, fields, include_entities, single_layout,
+    let (mut val, texts_len) = inspect_single_layout_base_mcp_value(
+        file,
+        cached,
+        layout,
+        single_layout,
+        no_rotate,
+        fields,
+        full,
+        max_texts,
+        include_entities,
+        include_occluded,
     )?;
-    let mut val = format_inspect_obj_value(&res, fields, full, max_texts, include_entities);
-    if let (Some(fr), Some(obj)) = (frames.as_ref(), val.as_object_mut()) {
-        attach_frames_to_inspect_obj(obj, fr);
-    }
     let fields_set = v7_bridge::parse_fields_set(fields);
     {
         let snap = v7_bridge::summary_inputs(&val);
@@ -873,7 +1010,7 @@ fn inspect_single_layout_mcp_value(
             v7_bridge::attach_inspect_native_enrichments_with_opts(
                 obj,
                 &cached.doc,
-                res.texts.len(),
+                texts_len,
                 fields_set.as_ref(),
                 Some(Path::new(file)),
                 sheet_set.map(Path::new),
@@ -930,7 +1067,7 @@ fn tool_cad_inspect(args: &Value) -> Result<Value, String> {
     let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
     let save_context = opt_bool(args, "save_context", false);
     let (source_file, pack) =
-        v7_bridge::resolve_rule_pack(Path::new(file), context_arg.as_deref(), save_context)?;
+        v7_bridge::resolve_rule_pack_readonly(Path::new(file), context_arg.as_deref())?;
     let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
 
     if v7_bridge::is_dst_path(Path::new(file)) {
@@ -940,6 +1077,7 @@ fn tool_cad_inspect(args: &Value) -> Result<Value, String> {
                 obj.insert("context_applied".into(), ctx_v);
             }
         }
+        v7_bridge::finalize_saved_context_in_json(Path::new(file), &pack, save_context, Some(&mut val))?;
         return Ok(val);
     }
 
@@ -956,8 +1094,10 @@ fn tool_cad_inspect(args: &Value) -> Result<Value, String> {
             .get("max_files")
             .and_then(|v| v.as_u64())
             .map(|n| n as usize);
-        let batch_res =
+        let t0 = std::time::Instant::now();
+        let mut batch_res =
             crate::batch_frames::inspect_directory_rs(file, out_dir, recursive, layout, !no_rotate, max_files)?;
+        batch_res.elapsed_ms = Some(t0.elapsed().as_millis() as u64);
         let mut val = serde_json::to_value(&batch_res)
             .map_err(|e| format!("Failed serializing batch catalog result: {e}"))?;
         if let Some(ctx_v) = v7_bridge::build_context_applied_json(source_file.as_deref(), &pack) {
@@ -965,6 +1105,7 @@ fn tool_cad_inspect(args: &Value) -> Result<Value, String> {
                 obj.insert("context_applied".into(), ctx_v);
             }
         }
+        v7_bridge::finalize_saved_context_in_json(Path::new(file), &pack, save_context, Some(&mut val))?;
         return Ok(val);
     }
 
@@ -972,8 +1113,9 @@ fn tool_cad_inspect(args: &Value) -> Result<Value, String> {
     if layout.eq_ignore_ascii_case("all") {
         let layout_names = crate::list_target_layouts_for_all(&cached.doc, &crate::build_layer_states(&cached.doc));
         let mut layouts_inspected = Vec::with_capacity(layout_names.len());
-        for lay in &layout_names {
-            let v = inspect_single_layout_mcp_value(
+        let mut primary_texts_len = 0usize;
+        for (idx, lay) in layout_names.iter().enumerate() {
+            let (v, tlen) = inspect_single_layout_base_mcp_value(
                 file,
                 &cached,
                 lay,
@@ -984,23 +1126,58 @@ fn tool_cad_inspect(args: &Value) -> Result<Value, String> {
                 max_texts,
                 include_entities,
                 include_occluded,
-                budget_tokens,
-                sheet_set,
-                source_file.as_deref(),
-                &pack,
             )?;
+            if idx == 0 {
+                primary_texts_len = tlen;
+            }
             layouts_inspected.push(v);
         }
-        return Ok(json!({
+        let mut top_val = json!({
             "ok": true,
             "multi_layout": true,
             "active_layout": "all",
             "layout_count": layouts_inspected.len(),
             "layouts_inspected": layouts_inspected,
-        }));
+        });
+        let fields_set = v7_bridge::parse_fields_set(fields);
+        {
+            let snap = top_val
+                .get("layouts_inspected")
+                .and_then(|a| a.as_array())
+                .and_then(|a| a.first())
+                .map(v7_bridge::summary_inputs)
+                .unwrap_or_else(|| v7_bridge::summary_inputs(&top_val));
+            if let Some(top_obj) = top_val.as_object_mut() {
+                v7_bridge::attach_inspect_native_enrichments_with_opts(
+                    top_obj,
+                    &cached.doc,
+                    primary_texts_len,
+                    fields_set.as_ref(),
+                    Some(Path::new(file)),
+                    sheet_set.map(Path::new),
+                );
+                v7_bridge::attach_elicitation_and_context(
+                    top_obj,
+                    VerbKind::Inspect,
+                    &cached.doc,
+                    Some(&snap),
+                    None,
+                    source_file.as_deref(),
+                    &pack,
+                    fields_set.as_ref(),
+                );
+            }
+        }
+        if let Some(bt) = budget_tokens {
+            if let Some(top_obj) = top_val.as_object_mut() {
+                crate::apply_multi_layout_inspect_token_budget(top_obj, bt, file);
+            }
+        }
+        v7_bridge::finalize_saved_context_in_json(Path::new(file), &pack, save_context, Some(&mut top_val))?;
+        return Ok(top_val);
     }
 
-    inspect_single_layout_mcp_value(
+    let mut val = inspect_single_layout_mcp_value(
         file,
         &cached,
         layout,
@@ -1015,7 +1192,9 @@ fn tool_cad_inspect(args: &Value) -> Result<Value, String> {
         sheet_set,
         source_file.as_deref(),
         &pack,
-    )
+    )?;
+    v7_bridge::finalize_saved_context_in_json(Path::new(file), &pack, save_context, Some(&mut val))?;
+    Ok(val)
 }
 
 fn tool_cad_search(args: &Value) -> Result<Value, String> {
@@ -1091,7 +1270,7 @@ fn query_with_context(args: &Value, file: &str) -> Result<Value, String> {
     let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
     let save_context = opt_bool(args, "save_context", false);
     let (source_file, pack) =
-        v7_bridge::resolve_rule_pack(Path::new(file), context_arg.as_deref(), save_context)?;
+        v7_bridge::resolve_rule_pack_readonly(Path::new(file), context_arg.as_deref())?;
     let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
     let has_like = args.get("like_bbox").is_some_and(|v| !v.is_null())
         || args.get("sample_bbox").is_some_and(|v| !v.is_null());
@@ -1136,14 +1315,24 @@ fn query_with_context(args: &Value, file: &str) -> Result<Value, String> {
     }
     if !Path::new(file).is_dir() {
         if with_axes {
-            attach_axis_locations_to_json(&mut val, file, layout, !no_rotate)?;
+            crate::domains::attach_axis_locations_for_layout_or_all(&mut val, file, layout, !no_rotate);
         }
-        if let Ok(cached) = load_cad_doc_cached(file) {
+        let cached_enrich = if !layout.eq_ignore_ascii_case("all") {
+            crate::scene_ir::peek_cached_query_enrich(file, layout, !no_rotate)
+        } else {
+            None
+        };
+        if let Some(ref qe) = cached_enrich {
+            v7_bridge::enrich_query_response_from_cache(
+                &mut val, qe, has_instances, source_file.as_deref(), &pack,
+            );
+        } else if let Ok(cached) = load_cad_doc_cached(file) {
             v7_bridge::enrich_response(
                 &mut val, VerbKind::Query, &cached.doc, has_instances, source_file.as_deref(), &pack,
             );
         }
     }
+    v7_bridge::finalize_saved_context_in_json(Path::new(file), &pack, save_context, Some(&mut val))?;
     Ok(val)
 }
 
@@ -1182,13 +1371,14 @@ fn tool_cad_query_inner(args: &Value) -> Result<Value, String> {
                 );
             }
             let cat_dir = resolve_catalog_dir_for_query(file);
-            let out = search_dir_or_catalog_rs(
+            let out = crate::batch_frames::search_dir_or_catalog_paged_rs(
                 &cat_dir,
                 pattern,
                 is_regex,
                 layout,
                 !no_rotate,
-                eff_limit.max(1),
+                offset,
+                eff_limit,
             )?;
             return serde_json::to_value(&out)
                 .map_err(|e| format!("Failed serializing catalog search result: {e}"));
@@ -1347,18 +1537,21 @@ fn run_stats_or_instances_tool(
         }));
     }
 
-    let norm_layout: String = if !instances && layout.eq_ignore_ascii_case("auto") {
-        let cached = load_cad_doc_cached(file)?;
-        let ls = crate::build_layer_states(&cached.doc);
-        crate::resolve_measure_layout_with_reason(&cached.doc, layout, &ls)?.0
-    } else {
-        layout.to_string()
-    };
+    let (norm_layout, layout_selection_reason): (String, Option<String>) =
+        if layout.eq_ignore_ascii_case("auto") {
+            let cached = load_cad_doc_cached(file)?;
+            let ls = crate::build_layer_states(&cached.doc);
+            let (resolved, reason, _) =
+                crate::resolve_measure_layout_with_reason(&cached.doc, layout, &ls)?;
+            (resolved, Some(reason))
+        } else {
+            (layout.to_string(), None)
+        };
     let bbox = resolve_bbox_or_norm_cached_opts(args, file, &norm_layout, !no_rotate, true)?;
 
     if instances {
         let bb = bbox.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-        let scene = load_or_build_scene_with_rotate(file, layout, !no_rotate)?;
+        let scene = load_or_build_scene_with_rotate(file, &norm_layout, !no_rotate)?;
         let res = block_instance_view(
             &scene,
             block_filter,
@@ -1367,8 +1560,12 @@ fn run_stats_or_instances_tool(
             offset,
             limit,
         );
-        return serde_json::to_value(&res)
-            .map_err(|e| format!("Failed serializing stats instances: {e}"));
+        let mut val = serde_json::to_value(&res)
+            .map_err(|e| format!("Failed serializing stats instances: {e}"))?;
+        if let (Some(reason), Some(obj)) = (layout_selection_reason, val.as_object_mut()) {
+            obj.insert("layout_selection_reason".into(), json!(reason));
+        }
+        return Ok(val);
     }
 
     let res = crate::stats_impl_with_all_opts(
@@ -1499,12 +1696,12 @@ fn measure_with_context(args: &Value, file: &str) -> Result<Value, String> {
     let mixed_faces = opt_bool(args, "mixed_faces", false);
     if (line_faces || mixed_faces) && (opt_bool(args, "instances", false)
         || opt_str(args, "layout").is_some_and(|s| s.eq_ignore_ascii_case("all"))) {
-        return Err("face reports require a single layout without instances".into());
+        return Err("InvalidArgs: face reports require a single layout without instances".into());
     }
     let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
     let save_context = opt_bool(args, "save_context", false);
     let (source_file, pack) =
-        v7_bridge::resolve_rule_pack(Path::new(file), context_arg.as_deref(), save_context)?;
+        v7_bridge::resolve_rule_pack_readonly(Path::new(file), context_arg.as_deref())?;
     let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
     let explicit_unit = opt_str(args, "unit");
     let explicit_scale = args.get("scale").and_then(|v| v.as_f64());
@@ -1560,6 +1757,7 @@ fn measure_with_context(args: &Value, file: &str) -> Result<Value, String> {
             val["mixed_faces"] = mixed_faces::report(&scene, &layers, bbox, &opts)?;
         }
     }
+    v7_bridge::finalize_saved_context_in_json(Path::new(file), &pack, save_context, Some(&mut val))?;
     Ok(val)
 }
 
@@ -1802,7 +2000,7 @@ fn tool_cad_render(args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
     let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
     let save_context = opt_bool(args, "save_context", false);
     let (source_file, pack) =
-        v7_bridge::resolve_rule_pack(Path::new(file), context_arg.as_deref(), save_context)?;
+        v7_bridge::resolve_rule_pack_readonly(Path::new(file), context_arg.as_deref())?;
     let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
 
     let (mut val, img_bytes) = if opt_bool(args, "preview", false) {
@@ -1817,8 +2015,46 @@ fn tool_cad_render(args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
             .or_else(|| opt_str(args, "out_dir"))
             .ok_or_else(|| "InvalidArgs: missing required string argument 'out'".to_string())?;
         (run_tile_tool_with_out(args, out_dir)?, None)
-    } else if opt_str(args, "export_cad_dir").is_some() {
-        (tool_cad_frames(args)?, None)
+    } else if let Some(export_cad_dir) = opt_str(args, "export_cad_dir") {
+        let layout = opt_str(args, "layout").unwrap_or("auto");
+        let no_rotate = opt_bool(args, "no_rotate", false);
+        let split_frames = opt_bool(args, "split_frames", false);
+        let out = opt_str(args, "out");
+        let out_is_pdf = out
+            .and_then(|p| Path::new(p).extension().and_then(|e| e.to_str()))
+            .map(|e| e.eq_ignore_ascii_case("pdf"))
+            .unwrap_or(false);
+        let exp_dir = opt_str(args, "export_dir")
+            .or_else(|| if split_frames && !out_is_pdf { out } else { None });
+        let exp_pdf = opt_str(args, "export_pdf")
+            .or_else(|| if out_is_pdf { out } else { None });
+        let cad_format = opt_str(args, "cad_format").unwrap_or("dwg");
+        let theme = opt_str(args, "theme").unwrap_or("color");
+        let max_px = opt_u32(args, "max_px", 1200).clamp(8, 4096);
+        let max_kb = opt_usize(args, "max_kb", 100);
+        let ctb = opt_str(args, "ctb");
+        let font = opt_str(args, "font");
+        let grid = opt_bool(args, "grid", false);
+        let res = export_frames_unified_with_cad_rs(
+            file,
+            layout,
+            !no_rotate,
+            exp_dir,
+            exp_pdf,
+            Some(export_cad_dir),
+            cad_format,
+            theme,
+            max_px,
+            max_kb,
+            ctb,
+            font,
+            grid,
+        )?;
+        (
+            serde_json::to_value(&res)
+                .map_err(|e| format!("Failed serializing split-frames CAD: {e}"))?,
+            None,
+        )
     } else {
         let out = req_str(args, "out")?;
         let ext = Path::new(out)
@@ -1876,6 +2112,7 @@ fn tool_cad_render(args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
             &mut val, VerbKind::Render, &cached.doc, false, source_file.as_deref(), &pack,
         );
     }
+    v7_bridge::finalize_saved_context_in_json(Path::new(file), &pack, save_context, Some(&mut val))?;
     Ok((val, img_bytes))
 }
 
@@ -1928,7 +2165,9 @@ fn tool_cad_batch(args: &Value) -> Result<Value, String> {
     let is_regex = opt_bool(args, "regex", false);
     let limit = opt_usize(args, "limit", 50).max(1);
 
-    let batch_res = batch_catalog_rs(input_dir, out_dir, recursive, layout, !no_rotate, max_files)?;
+    let t0 = std::time::Instant::now();
+    let mut batch_res = batch_catalog_rs(input_dir, out_dir, recursive, layout, !no_rotate, max_files)?;
+    batch_res.elapsed_ms = Some(t0.elapsed().as_millis() as u64);
     if let Some(q) = query {
         let search_res = search_catalog_rs(out_dir, q, is_regex, limit)?;
         Ok(json!({
@@ -1947,10 +2186,11 @@ fn tool_cad_audit(args: &Value) -> Result<Value, String> {
     let layout = opt_str(args, "layout").unwrap_or("auto");
     if opt_bool(args, "line_faces", false) && (layout.eq_ignore_ascii_case("all")
         || Path::new(file).is_dir() || v7_bridge::is_dst_path(Path::new(file))) {
-        return Err("line_faces requires one drawing and a single layout".into());
+        return Err("InvalidArgs: line_faces requires one drawing and a single layout".into());
     }
     let no_rotate = opt_bool(args, "no_rotate", false);
     let raw_domain = opt_str(args, "domain").unwrap_or("core");
+    crate::error_classify::validate_domain(raw_domain)?;
     let with_axes = opt_bool(args, "with_axes", false);
     let max_anomalies = opt_usize(args, "max_anomalies", DEFAULT_AUDIT_MAX_ANOMALIES).max(1);
     let gap_tol = args.get("gap_tol").and_then(|v| v.as_f64());
@@ -1961,7 +2201,7 @@ fn tool_cad_audit(args: &Value) -> Result<Value, String> {
     let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
     let save_context = opt_bool(args, "save_context", false);
     let (source_file, pack) =
-        v7_bridge::resolve_rule_pack(Path::new(file), context_arg.as_deref(), save_context)?;
+        v7_bridge::resolve_rule_pack_readonly(Path::new(file), context_arg.as_deref())?;
     let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
 
     if Path::new(file).is_dir() || v7_bridge::is_dst_path(Path::new(file)) {
@@ -1971,6 +2211,7 @@ fn tool_cad_audit(args: &Value) -> Result<Value, String> {
                 obj.insert("context_applied".into(), ctx_v);
             }
         }
+        v7_bridge::finalize_saved_context_in_json(Path::new(file), &pack, save_context, Some(&mut val))?;
         return Ok(val);
     }
 
@@ -1996,6 +2237,7 @@ fn tool_cad_audit(args: &Value) -> Result<Value, String> {
             total_anomalies += res.dim_anomalies.len();
             let mut val = serde_json::to_value(&res)
                 .map_err(|e| format!("Failed serializing audit result: {e}"))?;
+            let mut aec_grid = None;
             if let Some(obj) = val.as_object_mut() {
                 let (dim_anomalies_total, dim_anomalies_truncated) =
                     truncate_json_array(obj.get_mut("dim_anomalies"), max_anomalies);
@@ -2006,12 +2248,16 @@ fn tool_cad_audit(args: &Value) -> Result<Value, String> {
                 );
                 obj.insert("domain".into(), json!(domain));
                 obj.insert("health".into(), health_val);
-                enrich_audit_json_with_domain_filtered(
+                aec_grid = enrich_audit_json_with_domain_filtered_returning_grid(
                     obj, file, lay, !no_rotate, domain, bbox_filter, &layers,
                 )?;
             }
             if with_axes {
-                attach_axis_locations_to_json(&mut val, file, lay, !no_rotate)?;
+                if let Some(ref grid) = aec_grid {
+                    attach_axis_locations_with_grid(&mut val, grid);
+                } else {
+                    attach_axis_locations_to_json(&mut val, file, lay, !no_rotate)?;
+                }
             }
             layouts_data.push(val);
         }
@@ -2049,6 +2295,7 @@ fn tool_cad_audit(args: &Value) -> Result<Value, String> {
                 );
             }
         }
+        v7_bridge::finalize_saved_context_in_json(Path::new(file), &pack, save_context, Some(&mut out_val))?;
         return Ok(out_val);
     }
 
@@ -2070,6 +2317,7 @@ fn tool_cad_audit(args: &Value) -> Result<Value, String> {
 
     let mut val = serde_json::to_value(&res)
         .map_err(|e| format!("Failed serializing audit result: {e}"))?;
+    let mut aec_grid = None;
     if let Some(obj) = val.as_object_mut() {
         let (dim_anomalies_total, dim_anomalies_truncated) =
             truncate_json_array(obj.get_mut("dim_anomalies"), max_anomalies);
@@ -2080,7 +2328,7 @@ fn tool_cad_audit(args: &Value) -> Result<Value, String> {
         );
         obj.insert("domain".into(), json!(domain));
         obj.insert("health".into(), health_val);
-        enrich_audit_json_with_domain_filtered(
+        aec_grid = enrich_audit_json_with_domain_filtered_returning_grid(
             obj,
             file,
             eff_audit_layout,
@@ -2112,7 +2360,11 @@ fn tool_cad_audit(args: &Value) -> Result<Value, String> {
         );
     }
     if with_axes {
-        attach_axis_locations_to_json(&mut val, file, eff_audit_layout, !no_rotate)?;
+        if let Some(ref grid) = aec_grid {
+            attach_axis_locations_with_grid(&mut val, grid);
+        } else {
+            attach_axis_locations_to_json(&mut val, file, eff_audit_layout, !no_rotate)?;
+        }
     }
     if opt_bool(args, "line_faces", false) {
         let scene = crate::scene_ir::load_or_build_scene_with_rotate(file, eff_audit_layout, !no_rotate)?;
@@ -2120,6 +2372,7 @@ fn tool_cad_audit(args: &Value) -> Result<Value, String> {
             &scene, &layers, bbox_filter, &Default::default(),
         )?;
     }
+    v7_bridge::finalize_saved_context_in_json(Path::new(file), &pack, save_context, Some(&mut val))?;
     Ok(val)
 }
 
@@ -2127,48 +2380,36 @@ fn tool_cad_axes(args: &Value) -> Result<Value, String> {
     let file = req_str(args, "file")?;
     let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
     let save_context = opt_bool(args, "save_context", false);
-    let (source_file, pack) =
-        v7_bridge::resolve_rule_pack(Path::new(file), context_arg.as_deref(), save_context)?;
-    let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
-    let grid = aec::extract_axis_grid_rs(file, layout, !no_rotate)?;
-    let mut val =
-        serde_json::to_value(&grid).map_err(|e| format!("Failed serializing axis grid: {e}"))?;
-    if let Some(pt) = args.get("locate").filter(|v| !v.is_null()) {
-        let xy_opt = if let Some(s) = pt.as_str() {
-            let parts: Vec<f64> = s
-                .split(|c: char| c == ',' || c.is_whitespace())
-                .filter(|x| !x.is_empty())
-                .filter_map(|x| x.parse::<f64>().ok())
-                .collect();
-            (parts.len() == 2).then(|| (parts[0], parts[1]))
+    let locate = if let Some(pt) = args.get("locate").filter(|v| !v.is_null()) {
+        if let Some(s) = pt.as_str() {
+            Some(crate::command_dispatch::parse_xy_str(s)?)
         } else if let Some(arr) = pt.as_array() {
             if arr.len() == 2 {
                 match (arr[0].as_f64(), arr[1].as_f64()) {
-                    (Some(x), Some(y)) => Some((x, y)),
-                    _ => None,
+                    (Some(x), Some(y)) if x.is_finite() && y.is_finite() => Some((x, y)),
+                    _ => return Err("InvalidPoint: expected finite [x, y] numbers".to_string()),
                 }
             } else {
-                None
+                return Err("InvalidPoint: expected [x, y] array of length 2".to_string());
             }
         } else {
-            None
-        };
-        if let Some((x, y)) = xy_opt {
-            if let Some(loc) = grid.locate_point(x, y) {
-                if let Some(obj) = val.as_object_mut() {
-                    obj.insert("located".into(), serde_json::to_value(&loc).unwrap_or(json!(null)));
-                }
-            }
+            return Err("InvalidPoint: expected 'x,y' string or [x, y] array".to_string());
         }
-    }
-    if let (Some(obj), Some(ctx_val)) = (
-        val.as_object_mut(),
-        v7_bridge::build_context_applied_json(source_file.as_deref(), &pack),
-    ) {
-        obj.insert("context_applied".into(), ctx_val);
-    }
+    } else {
+        None
+    };
+    let (_, _, val) = crate::command_dispatch::execute_axes(crate::command_dispatch::AxesRequest {
+        file,
+        layout,
+        auto_rotate: !no_rotate,
+        locate,
+        ctx: crate::command_dispatch::ContextOpts {
+            context: context_arg.as_deref(),
+            save_context,
+        },
+    })?;
     Ok(val)
 }
 
@@ -2176,56 +2417,47 @@ fn tool_cad_cross_check(args: &Value) -> Result<Value, String> {
     let file = req_str(args, "file")?;
     let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
     let save_context = opt_bool(args, "save_context", false);
-    let (source_file, pack) =
-        v7_bridge::resolve_rule_pack(Path::new(file), context_arg.as_deref(), save_context)?;
-    let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
-    let rep = aec::cross_check_schedule_rs(file, layout, !no_rotate)?;
-    let mut val = serde_json::to_value(&rep)
-        .map_err(|e| format!("Failed serializing cross_check result: {e}"))?;
-    if let (Some(obj), Some(ctx_val)) = (
-        val.as_object_mut(),
-        v7_bridge::build_context_applied_json(source_file.as_deref(), &pack),
-    ) {
-        obj.insert("context_applied".into(), ctx_val);
-    }
+    let (_, val) = crate::command_dispatch::execute_cross_check(
+        crate::command_dispatch::CrossCheckRequest {
+            file,
+            layout,
+            auto_rotate: !no_rotate,
+            ctx: crate::command_dispatch::ContextOpts {
+                context: context_arg.as_deref(),
+                save_context,
+            },
+        },
+    )?;
     Ok(val)
 }
 
 fn tool_cad_overlay_check(args: &Value) -> Result<Value, String> {
-    let files = opt_string_list(args, "files");
-    if files.len() < 2 {
-        return Err("InvalidArgs: 'files' must contain at least 2 CAD paths".to_string());
-    }
+    let files = opt_path_list(args, "files")?;
     let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
     let save_context = opt_bool(args, "save_context", false);
-    let (source_file, pack) =
-        v7_bridge::resolve_rule_pack(Path::new(&files[0]), context_arg.as_deref(), save_context)?;
-    let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
     let base_layers = opt_string_list(args, "base_layers");
     let other_layers = opt_string_list(args, "other_layers");
     let clash_tol = opt_f64(args, "clash_tol", 0.0);
     let limit = opt_usize(args, "limit", 200);
-    let rep = aec::overlay_check_rs(
-        &files,
-        layout,
-        !no_rotate,
-        &base_layers,
-        &other_layers,
-        clash_tol,
-        limit,
+    let (_, val) = crate::command_dispatch::execute_overlay_check(
+        crate::command_dispatch::OverlayCheckRequest {
+            files: &files,
+            layout,
+            auto_rotate: !no_rotate,
+            base_layers: &base_layers,
+            other_layers: &other_layers,
+            clash_tol,
+            limit,
+            ctx: crate::command_dispatch::ContextOpts {
+                context: context_arg.as_deref(),
+                save_context,
+            },
+        },
     )?;
-    let mut val = serde_json::to_value(&rep)
-        .map_err(|e| format!("Failed serializing overlay_check result: {e}"))?;
-    if let (Some(obj), Some(ctx_val)) = (
-        val.as_object_mut(),
-        v7_bridge::build_context_applied_json(source_file.as_deref(), &pack),
-    ) {
-        obj.insert("context_applied".into(), ctx_val);
-    }
     Ok(val)
 }
 
@@ -2233,20 +2465,17 @@ fn tool_cad_pmi(args: &Value) -> Result<Value, String> {
     let file = req_str(args, "file")?;
     let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
     let save_context = opt_bool(args, "save_context", false);
-    let (source_file, pack) =
-        v7_bridge::resolve_rule_pack(Path::new(file), context_arg.as_deref(), save_context)?;
-    let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
-    let rep = mcad::extract_pmi_rs(file, layout, !no_rotate)?;
-    let mut val =
-        serde_json::to_value(&rep).map_err(|e| format!("Failed serializing pmi result: {e}"))?;
-    if let (Some(obj), Some(ctx_val)) = (
-        val.as_object_mut(),
-        v7_bridge::build_context_applied_json(source_file.as_deref(), &pack),
-    ) {
-        obj.insert("context_applied".into(), ctx_val);
-    }
+    let (_, val) = crate::command_dispatch::execute_pmi(crate::command_dispatch::PmiRequest {
+        file,
+        layout,
+        auto_rotate: !no_rotate,
+        ctx: crate::command_dispatch::ContextOpts {
+            context: context_arg.as_deref(),
+            save_context,
+        },
+    })?;
     Ok(val)
 }
 
@@ -2255,48 +2484,32 @@ fn tool_cad_diff(args: &Value) -> Result<Value, String> {
     let file_b = req_str(args, "file_b")?;
     let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
     let save_context = opt_bool(args, "save_context", false);
-    let (source_file, pack) =
-        v7_bridge::resolve_rule_pack(Path::new(file_b), context_arg.as_deref(), save_context)?;
-    let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
-    let tol = args
-        .get("tol")
-        .and_then(|v| v.as_f64())
-        .filter(|v| v.is_finite() && *v > 0.0);
+    let tol = args.get("tol").and_then(|v| v.as_f64());
     let auto_align = opt_bool(args, "auto_align", false);
     let with_axes = opt_bool(args, "with_axes", false);
     let out = opt_str(args, "out");
-    let out_is_pdf = out
-        .and_then(|p| Path::new(p).extension().and_then(|e| e.to_str()))
-        .map(|e| e.eq_ignore_ascii_case("pdf"))
-        .unwrap_or(false);
-    let jpg = opt_str(args, "jpg").or_else(|| if !out_is_pdf { out } else { None });
-    let pdf = opt_str(args, "pdf").or_else(|| if out_is_pdf { out } else { None });
+    let jpg = opt_str(args, "jpg");
+    let pdf = opt_str(args, "pdf");
     let theme = opt_str(args, "theme").unwrap_or("color");
-
-    let res = diff_impl_opts_with_theme(
+    let (_, val) = crate::command_dispatch::execute_diff(crate::command_dispatch::DiffRequest {
         file_a,
         file_b,
         layout,
-        !no_rotate,
+        auto_rotate: !no_rotate,
         tol,
+        auto_align,
+        with_axes,
+        out,
         pdf,
         jpg,
-        auto_align,
         theme,
-    )?;
-    let mut val =
-        serde_json::to_value(&res).map_err(|e| format!("Failed serializing diff result: {e}"))?;
-    if with_axes {
-        attach_axis_locations_to_json(&mut val, file_b, layout, !no_rotate)?;
-    }
-    if let (Some(obj), Some(ctx_val)) = (
-        val.as_object_mut(),
-        v7_bridge::build_context_applied_json(source_file.as_deref(), &pack),
-    ) {
-        obj.insert("context_applied".into(), ctx_val);
-    }
+        ctx: crate::command_dispatch::ContextOpts {
+            context: context_arg.as_deref(),
+            save_context,
+        },
+    })?;
     Ok(val)
 }
 
@@ -2369,8 +2582,12 @@ fn tool_cad_health(args: &Value) -> Result<Value, String> {
     let file = req_str(args, "file")?;
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
-    let res = compute_health_rs(file, layout, !no_rotate)?;
-    serde_json::to_value(&res).map_err(|e| format!("Failed serializing health result: {e}"))
+    let (_, val) = crate::command_dispatch::execute_health(crate::command_dispatch::HealthRequest {
+        file,
+        layout,
+        auto_rotate: !no_rotate,
+    })?;
+    Ok(val)
 }
 
 fn parse_annotations_value(val: &Value) -> Result<Vec<ReviewAnnotation>, String> {
@@ -2404,9 +2621,6 @@ fn tool_cad_annotate(args: &Value) -> Result<Value, String> {
     }
     let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
     let save_context = opt_bool(args, "save_context", false);
-    let (source_file, pack) =
-        v7_bridge::resolve_rule_pack(Path::new(file), context_arg.as_deref(), save_context)?;
-    let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
     let include_audit = opt_bool(args, "include_audit", false);
@@ -2433,25 +2647,23 @@ fn tool_cad_annotate(args: &Value) -> Result<Value, String> {
         all_notes.extend(parse_annotations_value(&parsed)?);
     }
 
-    let res = annotate_review_dxf_with_strict_opts(
-        file,
-        out,
-        &all_notes,
-        include_audit,
-        layer,
-        layout,
-        !no_rotate,
-        allow_lossy_dwg,
-        strict_lossless,
+    let (_, val) = crate::command_dispatch::execute_annotate(
+        crate::command_dispatch::AnnotateRequest {
+            file,
+            out,
+            notes: &all_notes,
+            include_audit,
+            layer,
+            layout,
+            auto_rotate: !no_rotate,
+            allow_lossy_dwg,
+            strict_lossless,
+            ctx: crate::command_dispatch::ContextOpts {
+                context: context_arg.as_deref(),
+                save_context,
+            },
+        },
     )?;
-    let mut val = serde_json::to_value(&res)
-        .map_err(|e| format!("Failed serializing annotate result: {e}"))?;
-    if let (Some(obj), Some(ctx_val)) = (
-        val.as_object_mut(),
-        v7_bridge::build_context_applied_json(source_file.as_deref(), &pack),
-    ) {
-        obj.insert("context_applied".into(), ctx_val);
-    }
     Ok(val)
 }
 

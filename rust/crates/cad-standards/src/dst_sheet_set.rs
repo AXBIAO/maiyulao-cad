@@ -32,6 +32,8 @@ pub struct SubsetNode {
     pub description: String,
     pub subsets: Vec<SubsetNode>,
     pub sheets: Vec<SheetNode>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub subsets_truncated: bool,
 }
 
 /// Complete decrypted `.dst` Sheet Set tree.
@@ -46,6 +48,8 @@ pub struct SheetSetTree {
     pub custom_properties: BTreeMap<String, String>,
     pub subsets: Vec<SubsetNode>,
     pub sheets: Vec<SheetNode>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub subsets_truncated: bool,
 }
 
 impl SheetSetTree {
@@ -110,9 +114,14 @@ pub fn sheet_set_database_to_tree(db: &SheetSetDatabase) -> SheetSetTree {
 
     let mut subsets = Vec::new();
     let mut sheets = Vec::new();
+    let mut subsets_truncated = false;
     for child in &root_set.children {
         match ComponentKind::of(child) {
-            Some(ComponentKind::Subset) => subsets.push(build_subset(db, child)),
+            Some(ComponentKind::Subset) => {
+                let sub = build_subset(db, child);
+                subsets_truncated |= sub.subsets_truncated;
+                subsets.push(sub);
+            }
             Some(ComponentKind::Sheet) => sheets.push(build_sheet(db, child)),
             _ => {}
         }
@@ -134,6 +143,7 @@ pub fn sheet_set_database_to_tree(db: &SheetSetDatabase) -> SheetSetTree {
         custom_properties: custom_props,
         subsets,
         sheets,
+        subsets_truncated,
     }
 }
 
@@ -145,16 +155,25 @@ fn build_subset_rec(db: &SheetSetDatabase, el: &Element, depth: usize) -> Subset
     const MAX_DST_DEPTH: usize = 64;
     let mut subsets = Vec::new();
     let mut sheets = Vec::new();
+    let mut subsets_truncated = false;
     if depth < MAX_DST_DEPTH {
         for child in &el.children {
             match ComponentKind::of(child) {
                 Some(ComponentKind::Subset) => {
-                    subsets.push(build_subset_rec(db, child, depth + 1))
+                    let sub = build_subset_rec(db, child, depth + 1);
+                    subsets_truncated |= sub.subsets_truncated;
+                    subsets.push(sub);
                 }
                 Some(ComponentKind::Sheet) => sheets.push(build_sheet(db, child)),
                 _ => {}
             }
         }
+    } else if el
+        .children
+        .iter()
+        .any(|c| matches!(ComponentKind::of(c), Some(ComponentKind::Subset | ComponentKind::Sheet)))
+    {
+        subsets_truncated = true;
     }
     SubsetNode {
         id: el.id().to_string(),
@@ -162,6 +181,7 @@ fn build_subset_rec(db: &SheetSetDatabase, el: &Element, depth: usize) -> Subset
         description: el.prop("Desc").unwrap_or("").to_string(),
         subsets,
         sheets,
+        subsets_truncated,
     }
 }
 

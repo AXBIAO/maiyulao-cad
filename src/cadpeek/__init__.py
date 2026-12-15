@@ -162,6 +162,7 @@ def annotate_drawing(
     input_path: str | Path, out_path: str | Path, *, notes: list[dict[str, Any]] | None = None,
     include_audit_anomalies: bool = False, layer_name: str | None = None,
     layout: str = "auto", auto_rotate: bool = True,
+    allow_lossy_dwg: bool = False, strict_lossless: bool = False,
 ) -> dict[str, Any]:
     """Write revision clouds and text annotations into a new DWG/DXF copy."""
     return _call_json(
@@ -169,6 +170,7 @@ def annotate_drawing(
         notes_json=json.dumps(notes or [], ensure_ascii=False),
         include_audit_anomalies=include_audit_anomalies, layer_name=layer_name,
         layout=layout, auto_rotate=auto_rotate,
+        allow_lossy_dwg=allow_lossy_dwg, strict_lossless=strict_lossless,
     )
 
 

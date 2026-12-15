@@ -223,6 +223,49 @@ impl KeyLocks {
     }
 }
 
+/// Apply standard umask-derived permissions (or preserve existing target permissions on overwrite)
+/// before atomically persisting a `tempfile::TempPath` (which `tempfile` creates as `0600` on Unix).
+#[cfg(unix)]
+fn apply_publish_permissions(tmp_path: &Path, target: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = fs::metadata(target)
+        .ok()
+        .map(|m| m.permissions().mode() & 0o777)
+        .unwrap_or_else(|| 0o666 & !process_umask_unix());
+    let _ = fs::set_permissions(tmp_path, fs::Permissions::from_mode(mode));
+}
+
+#[cfg(unix)]
+fn process_umask_unix() -> u32 {
+    #[cfg(target_os = "linux")]
+    if let Ok(status) = fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("Umask:") {
+                if let Ok(mask) = u32::from_str_radix(rest.trim(), 8) {
+                    return mask & 0o777;
+                }
+            }
+        }
+    }
+    0o022
+}
+
+pub(crate) fn persist_temp_path_with_umask(
+    tmp: tempfile::TempPath,
+    target: &Path,
+) -> Result<(), tempfile::PathPersistError> {
+    #[cfg(unix)]
+    apply_publish_permissions(tmp.as_ref(), target);
+    tmp.persist(target)
+}
+
+pub(crate) fn persist_named_temp_with_umask(
+    tmp: tempfile::NamedTempFile,
+    target: &Path,
+) -> Result<(), tempfile::PathPersistError> {
+    persist_temp_path_with_umask(tmp.into_temp_path(), target)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

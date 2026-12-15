@@ -9,10 +9,10 @@
 //! - Multi-page `--layout all` & multi-frame batch PDF export with PDF Outline bookmarks
 //! - Optional `.ctb` plot-style color & lineweight overrides + CAD coordinate ruler
 
-use crate::ctb::{parse_ctb_file, CtbMap};
+use crate::ctb::CtbMap;
 use crate::lazy_font::LazyFont;
 use crate::render::{
-    load_cached_doc, load_font_with_source, merge_missing_glyphs,
+    load_cached_doc, merge_missing_glyphs,
     resolve_linetype_dash_vector, scan_ir_missing_glyphs, scalloped_revcloud_pts,
     MissingGlyphsReport, PaletteLut, ThemeMode,
 };
@@ -67,6 +67,10 @@ pub struct PdfPageInfo {
     pub text_drawn: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub missing_glyphs: Option<MissingGlyphsReport>,
+    #[serde(skip)]
+    pub(crate) cycle_refs_count: usize,
+    #[serde(skip)]
+    pub(crate) depth_truncated_count: usize,
 }
 
 #[derive(Serialize, Clone)]
@@ -79,6 +83,8 @@ pub struct PdfExportOutcome {
     pub doc_cache_hit: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub missing_glyphs: Option<MissingGlyphsReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_source: Option<String>,
     #[serde(default)]
     pub degraded: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1519,6 +1525,8 @@ fn render_prepared_into_pdf_doc<'a>(
         drawn_primitives: drawn,
         text_drawn,
         missing_glyphs,
+        cycle_refs_count: ir.cycle_refs_count,
+        depth_truncated_count: ir.depth_truncated_count,
     })
 }
 
@@ -1582,6 +1590,13 @@ pub fn export_pdf_impl_with_layers(
     coord_grid: bool,
     layers: Option<&[String]>,
 ) -> Result<PdfExportOutcome, String> {
+    crate::error_classify::validate_theme(theme_str)?;
+    if layout_arg.eq_ignore_ascii_case("all") && bbox_opt.is_some() {
+        return Err(
+            "InvalidArgs: --bbox cannot be combined with --layout all (each layout has distinct coordinate extents)"
+                .to_string(),
+        );
+    }
     let layer_filter = layers.and_then(|ls| {
         let s: std::collections::HashSet<String> = ls
             .iter()
@@ -1598,13 +1613,22 @@ pub fn export_pdf_impl_with_layers(
     )?;
     let mut degraded_reasons: Vec<String> = Vec::new();
     let xref_status = crate::fidelity_ext::collect_xref_status_rs(&doc, path);
-    crate::append_doc_degraded_reasons(&mut degraded_reasons, &probe, &xref_status);
     let theme = parse_theme(theme_str);
-    let ctb = match ctb_path {
-        Some(p) if !p.trim().is_empty() => Some(parse_ctb_file(Path::new(p))),
-        _ => None,
+    let ctb = match ctb_path.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => match crate::ctb::parse_ctb_file_checked(Path::new(p)) {
+            Ok(m) => Some(m),
+            Err(err) => {
+                degraded_reasons.push(format!("ctb_unreadable({p}: {err})"));
+                None
+            }
+        },
+        None => None,
     };
-    let font_scan_pair = load_font_with_source(font_path);
+    let (font_scan_pair, font_warn) = crate::render::load_font_with_source_checked(font_path);
+    if let Some(w) = font_warn {
+        degraded_reasons.push(w);
+    }
+    let font_source = font_scan_pair.as_ref().map(|(_, s)| s.clone());
     let font = font_scan_pair.as_ref().and_then(|(f, _)| f.pdf_font());
     let font_scan = font_scan_pair
         .as_ref()
@@ -1692,6 +1716,17 @@ pub fn export_pdf_impl_with_layers(
     }
 
     attach_page_outlines(&mut pdf_doc, &pages);
+    let cycle_total: usize = pages.iter().map(|p| p.cycle_refs_count).sum();
+    let depth_total: usize = pages.iter().map(|p| p.depth_truncated_count).sum();
+    crate::append_render_doc_degraded_reasons(
+        &mut degraded_reasons,
+        &doc,
+        &probe,
+        &xref_status,
+        None,
+        cycle_total,
+        depth_total,
+    );
     let size_kb = publication::finish(pdf_doc, path, Path::new(out_path_str), pages.len(), &pdf_layers, &doc, &mut degraded_reasons)?;
     let total_pages = pages.len();
     let missing_glyphs = merge_missing_glyphs(
@@ -1706,6 +1741,7 @@ pub fn export_pdf_impl_with_layers(
         size_kb,
         doc_cache_hit: doc_hit,
         missing_glyphs,
+        font_source,
         degraded,
         degraded_reasons,
     })
@@ -1735,7 +1771,6 @@ pub fn export_pdf_frames(
     )?;
     let mut degraded_reasons: Vec<String> = Vec::new();
     let xref_status = crate::fidelity_ext::collect_xref_status_rs(&doc, path);
-    crate::append_doc_degraded_reasons(&mut degraded_reasons, &probe, &xref_status);
     let layer_states = build_layer_states(&doc);
     let (raw_layout, br_h, ents, _summaries) =
         resolve_active_layout(&doc, layout_arg, &layer_states)?;
@@ -1750,11 +1785,21 @@ pub fn export_pdf_frames(
         false,
     );
     let theme = parse_theme(theme_str);
-    let ctb = match ctb_path {
-        Some(p) if !p.trim().is_empty() => Some(parse_ctb_file(Path::new(p))),
-        _ => None,
+    let ctb = match ctb_path.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => match crate::ctb::parse_ctb_file_checked(Path::new(p)) {
+            Ok(m) => Some(m),
+            Err(err) => {
+                degraded_reasons.push(format!("ctb_unreadable({p}: {err})"));
+                None
+            }
+        },
+        None => None,
     };
-    let font_scan_pair = load_font_with_source(font_path);
+    let (font_scan_pair, font_warn) = crate::render::load_font_with_source_checked(font_path);
+    if let Some(w) = font_warn {
+        degraded_reasons.push(w);
+    }
+    let font_source = font_scan_pair.as_ref().map(|(_, s)| s.clone());
     let font = font_scan_pair.as_ref().and_then(|(f, _)| f.pdf_font());
     let font_scan = font_scan_pair
         .as_ref()
@@ -1798,6 +1843,17 @@ pub fn export_pdf_frames(
     }
 
     attach_page_outlines(&mut pdf_doc, &pages);
+    let cycle_total: usize = pages.iter().map(|p| p.cycle_refs_count).sum();
+    let depth_total: usize = pages.iter().map(|p| p.depth_truncated_count).sum();
+    crate::append_render_doc_degraded_reasons(
+        &mut degraded_reasons,
+        &doc,
+        &probe,
+        &xref_status,
+        None,
+        cycle_total,
+        depth_total,
+    );
     let size_kb = publication::finish(pdf_doc, path, Path::new(out_path_str), pages.len(), &pdf_layers, &doc, &mut degraded_reasons)?;
     let total_pages = pages.len();
     let missing_glyphs = merge_missing_glyphs(
@@ -1812,6 +1868,7 @@ pub fn export_pdf_frames(
         size_kb,
         doc_cache_hit: doc_hit,
         missing_glyphs,
+        font_source,
         degraded,
         degraded_reasons,
     })
@@ -1832,10 +1889,13 @@ pub fn export_diff_redline_pdf(
     let (doc, probe, doc_hit) = load_cached_doc(path)?;
     let mut degraded_reasons: Vec<String> = Vec::new();
     let xref_status = crate::fidelity_ext::collect_xref_status_rs(&doc, path);
-    crate::append_doc_degraded_reasons(&mut degraded_reasons, &probe, &xref_status);
     let prepared = PreparedLayout::prepare(&doc, path, layout_arg, auto_rotate, true)?;
     let theme = parse_theme(theme_str);
-    let font_scan_pair = load_font_with_source(font_path);
+    let (font_scan_pair, font_warn) = crate::render::load_font_with_source_checked(font_path);
+    if let Some(w) = font_warn {
+        degraded_reasons.push(w);
+    }
+    let font_source = font_scan_pair.as_ref().map(|(_, s)| s.clone());
     let font = font_scan_pair.as_ref().and_then(|(f, _)| f.pdf_font());
     let font_scan = font_scan_pair
         .as_ref()
@@ -1872,6 +1932,15 @@ pub fn export_diff_redline_pdf(
         None,
         &mut pdf_layers,
     )?;
+    crate::append_render_doc_degraded_reasons(
+        &mut degraded_reasons,
+        &doc,
+        &probe,
+        &xref_status,
+        None,
+        info.cycle_refs_count,
+        info.depth_truncated_count,
+    );
     let size_kb = publication::finish(pdf_doc, path, Path::new(out_path_str), 1, &pdf_layers, &doc, &mut degraded_reasons)?;
     let missing_glyphs = info.missing_glyphs.clone();
     let degraded = !degraded_reasons.is_empty();
@@ -1883,6 +1952,7 @@ pub fn export_diff_redline_pdf(
         size_kb,
         doc_cache_hit: doc_hit,
         missing_glyphs,
+        font_source,
         degraded,
         degraded_reasons,
     })

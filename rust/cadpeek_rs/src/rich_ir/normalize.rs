@@ -648,11 +648,18 @@ pub(crate) fn should_skip_proxy_stub_text(
 }
 
 pub(crate) fn cap_proxy_text_height(th: f64, scale_est: f64, bbox_h: Option<f64>) -> f64 {
-    let max_h = match bbox_h {
-        Some(bh) if bh.is_finite() => (bh * 0.25).max(0.5),
-        _ => f64::INFINITY,
+    let raw = if th.is_finite() && th.abs() > 1e-12 {
+        th.abs() * scale_est
+    } else {
+        match bbox_h {
+            Some(bh) if bh.is_finite() && bh > 1e-12 => bh * 0.15,
+            _ => 0.0,
+        }
     };
-    (th.abs().max(0.5) * scale_est).min(max_h)
+    match bbox_h {
+        Some(bh) if bh.is_finite() && bh > 1e-12 => raw.min(bh * 0.25),
+        _ => raw,
+    }
 }
 
 fn resolve_entity_color(
@@ -773,6 +780,7 @@ struct RichBuildCtx<'a> {
     raster_quads: usize,
     nonrect_vpclips: usize,
     depth_truncated_count: usize,
+    cycle_refs_count: usize,
     /// Cumulative non-solid HATCH pattern segments emitted across the entire sheet (OOM cap).
     hatch_segments_total: usize,
     /// Cumulative decoded raster RGBA bytes cached in `raster_cache` (OOM cap).
@@ -1577,7 +1585,10 @@ impl<'a> RichBuildCtx<'a> {
                 self.depth_truncated_count += 1;
                 return skip_block("block_depth");
             }
-            crate::BlockExpandGuard::CycleDetected => return skip_block("block_cycle"),
+            crate::BlockExpandGuard::CycleDetected => {
+                self.cycle_refs_count += 1;
+                return skip_block("block_cycle");
+            }
             crate::BlockExpandGuard::EmptyName => return skip_block("empty_block_name"),
         }
         let br_opt = self.doc.block_records.get(bname);
@@ -2434,12 +2445,12 @@ impl<'a> RichBuildCtx<'a> {
             }
             EntityType::Leader(ld) => {
                 if ld.vertices.len() >= 2 {
+                    // DXF LEADER group 10/20/30 vertices are WCS (consistent with scene_ir.rs).
                     let wpts: Vec<[f64; 2]> = ld
                         .vertices
                         .iter()
                         .map(|v| {
-                            let (ox, oy) = crate::ocs_to_wcs_xy(ld.normal, v.x, v.y, v.z);
-                            let (wx, wy) = mat.apply(ox, oy);
+                            let (wx, wy) = mat.apply(v.x, v.y);
                             [wx, wy]
                         })
                         .collect();
@@ -2596,34 +2607,44 @@ impl<'a> RichBuildCtx<'a> {
                         let eff = crate::effective_dim(self.doc, d, mat_scale);
                         let shown = eff.shown_text;
                         if !shown.is_empty() {
-                            let (wx, wy) =
-                                mat.apply(base.text_middle_point.x, base.text_middle_point.y);
-                            let trot = effective_text_rot(base.text_rotation, base.normal.z, &mat);
-                            let dim_h = if self.doc.header.text_height > 0.0 {
-                                self.doc.header.text_height
-                            } else {
-                                2.5
-                            };
-                            self.primitives.push(RichPrimitive::PositionedText(Box::new(crate::rich_ir::PositionedTextData {
-                                text: shown,
-                                anchor_world: [wx, wy],
-                                height_world: dim_h * mat_scale,
-                                width_factor: 0.8,
-                                rotation_rad: trot,
-                                align_x: 0.5,
-                                align_y: 0.5,
-                                underlined: false,
-                                primary_font: String::new(),
-                                big_font: String::new(),
-                                etype: "DIMENSION",
-                                handle: handle_hex(),
-                                is_label: true,
-                                label_group: None,
-                                group_full_text: None,
-                                group_anchor_world: None,
-                                style: style_id,
-                                clip_id,
-                            })));
+                            if let Some((mw_x, mw_y)) = crate::dimension_text_middle_wcs(base) {
+                                let (wx, wy) = mat.apply(mw_x, mw_y);
+                                let trot = effective_text_rot(base.text_rotation, base.normal.z, &mat);
+                                let dim_h = if self.doc.header.text_height.is_finite()
+                                    && self.doc.header.text_height > 1e-12
+                                {
+                                    self.doc.header.text_height
+                                } else {
+                                    let m = d.measurement().abs();
+                                    if m.is_finite() && m > 1e-12 {
+                                        m * 0.06
+                                    } else {
+                                        0.0
+                                    }
+                                };
+                                if dim_h > 1e-12 {
+                                    self.primitives.push(RichPrimitive::PositionedText(Box::new(crate::rich_ir::PositionedTextData {
+                                        text: shown,
+                                        anchor_world: [wx, wy],
+                                        height_world: dim_h * mat_scale,
+                                        width_factor: 0.8,
+                                        rotation_rad: trot,
+                                        align_x: 0.5,
+                                        align_y: 0.5,
+                                        underlined: false,
+                                        primary_font: String::new(),
+                                        big_font: String::new(),
+                                        etype: "DIMENSION",
+                                        handle: handle_hex(),
+                                        is_label: true,
+                                        label_group: None,
+                                        group_full_text: None,
+                                        group_anchor_world: None,
+                                        style: style_id,
+                                        clip_id,
+                                    })));
+                                }
+                            }
                         }
                     }
                 }
@@ -2692,8 +2713,8 @@ impl<'a> RichBuildCtx<'a> {
                             };
                             let ctxt = resolve_table_cell_text(self.doc, cell);
                             if !ctxt.is_empty() {
-                                let cw = (rx1 - rx0).abs().max(1.0);
-                                let rh = (ry_top - ry_bot).abs().max(1.0);
+                                let cw = (rx1 - rx0).abs().max(1e-9);
+                                let rh = (ry_top - ry_bot).abs().max(1e-9);
                                 let cx = 0.5 * (rx0 + rx1);
                                 let cy = 0.5 * (ry_top + ry_bot);
                                 let wf = 0.80f64;
@@ -3814,7 +3835,7 @@ impl<'a> RichBuildCtx<'a> {
                         self.primitives.push(RichPrimitive::PositionedText(Box::new(crate::rich_ir::PositionedTextData {
                             text: shp.shape_name.trim().to_string(),
                             anchor_world: [wx, wy],
-                            height_world: (sz * mat_scale * 0.7).max(0.1),
+                            height_world: (sz * mat_scale * 0.7).max(1e-9),
                             width_factor: 0.85,
                             rotation_rad: effective_text_rot(shp.rotation, shp.normal.z, &mat),
                             align_x: 0.5,
@@ -3971,6 +3992,7 @@ fn normalize_layout<'a>(
         raster_quads: 0,
         nonrect_vpclips: 0,
         depth_truncated_count: 0,
+        cycle_refs_count: 0,
         hatch_segments_total: 0,
         raster_decoded_bytes: 0,
     };
@@ -4255,6 +4277,7 @@ fn normalize_layout<'a>(
         raster_quads: ctx.raster_quads,
         nonrect_vpclips: ctx.nonrect_vpclips,
         depth_truncated_count: ctx.depth_truncated_count,
+        cycle_refs_count: ctx.cycle_refs_count,
     }
 }
 

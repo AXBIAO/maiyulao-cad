@@ -743,6 +743,9 @@ fn trace_knots(
 
 fn validate_knots(degree: i32, knots: &[f64], controls: &[Vector3], weights: &[f64]) -> CurveResult<usize> {
     let n = controls.len();
+    if degree > MAX_DEGREE as i32 {
+        return Err("spline_degree_exceeds_limit");
+    }
     let d = degree as usize;
     if !(1..=MAX_DEGREE).contains(&d)
         || d >= n

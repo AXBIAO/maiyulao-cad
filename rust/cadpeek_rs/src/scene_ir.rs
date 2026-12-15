@@ -1115,6 +1115,8 @@ pub struct DrawingUnits {
     /// (PaperSpace `Layout.PlotSettings.paper_units`).
     #[serde(default)]
     pub units_source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub units_unavailable_reason: Option<String>,
 }
 
 /// Resolve an AutoCAD `$INSUNITS` code (`0..=24`) to exact scale factors (`None` when unitless/unknown).
@@ -1130,6 +1132,7 @@ pub fn drawing_units_from_code(code: i16) -> DrawingUnits {
         to_meters,
         to_mm: to_meters.map(|m| m * 1000.0),
         units_source: "insunits".to_string(),
+        units_unavailable_reason: None,
     }
 }
 
@@ -1149,6 +1152,7 @@ pub fn resolve_space_units(doc: &CadDocument, raw_layout: &str) -> DrawingUnits 
         let mut units = drawing_units_from_code(0);
         units.name = "Unknown".to_owned();
         units.units_source = "missing_plot_settings".to_owned();
+        units.units_unavailable_reason = Some("missing_plot_settings".to_owned());
         return units;
     };
     let mut units = drawing_units_from_code(match paper {
@@ -1158,10 +1162,15 @@ pub fn resolve_space_units(doc: &CadDocument, raw_layout: &str) -> DrawingUnits 
     });
     if paper == 2 {
         units.name = "Pixels".to_owned();
+        units.units_source = "plot_settings".to_owned();
+        units.units_unavailable_reason = Some("plot_paper_units_pixels".to_owned());
     } else if !matches!(paper, 0 | 1) {
         units.name = format!("Unknown({paper})");
+        units.units_source = "invalid_plot_paper_units".to_owned();
+        units.units_unavailable_reason = Some(format!("invalid_plot_paper_units({paper})"));
+    } else {
+        units.units_source = "plot_settings".to_owned();
     }
-    units.units_source = "plot_settings".to_owned();
     units
 }
 
@@ -2193,6 +2202,7 @@ pub struct NormalizedScene {
     projection_errors: Vec<String>,
     /// World-space dimension protocol samples for dimensional-homogeneity `m_per_cad` resolution.
     pub dim_samples: Vec<crate::DimScaleSample>,
+    query_enrich: Option<Arc<crate::v7_bridge::CachedQueryEnrich>>,
     cached_all_loops: OnceLock<LeasedAllLoops>,
     cached_canonical: OnceLock<LeasedCanonical>,
     unavailable_canonical: OnceLock<Box<cad_kernel::CanonicalScene>>,
@@ -2208,6 +2218,10 @@ impl NormalizedScene {
                 reasons.push(reason.clone());
             }
         }
+    }
+
+    pub(crate) fn query_enrich(&self) -> Option<&Arc<crate::v7_bridge::CachedQueryEnrich>> {
+        self.query_enrich.as_ref()
     }
 
     /// Project this [`NormalizedScene`] into the domain-agnostic [`cad_kernel::CanonicalScene`]
@@ -2727,6 +2741,7 @@ pub(crate) fn load_scene_snapshot(
             &mut scene.doc_reasons, &cached.probe, blocked,
             scene.active_layout.eq_ignore_ascii_case("Model"),
         );
+        scene.query_enrich = Some(Arc::new(crate::v7_bridge::CachedQueryEnrich::from_doc(&cached.doc)));
         drop(cached);
         crate::cache_version::check_cancelled()?;
         if !deps.is_current(&key.policy) || !version.unchanged(path) {
@@ -2762,6 +2777,45 @@ pub(crate) fn load_scene_snapshot(
 /// Load (or hit [`SCENE_CACHE`]) with `auto_rotate = true`.
 pub fn load_or_build_scene(path_str: &str, layout: &str) -> Result<Arc<NormalizedScene>, String> {
     load_or_build_scene_with_rotate(path_str, layout, true)
+}
+
+/// Non-building lookup of the cached query-enrichment payload from [`SCENE_CACHE`].
+/// Used by paginated `cad_query` and CLI `query` responses to avoid falling back to
+/// `load_cad_doc_cached` (which would re-parse large drawings excluded from the document cache).
+pub fn peek_cached_query_enrich(
+    path_str: &str,
+    layout: &str,
+    auto_rotate: bool,
+) -> Option<Arc<crate::v7_bridge::CachedQueryEnrich>> {
+    let host = scene_host_path(Path::new(path_str));
+    let path = host.as_path();
+    let key = SceneKey {
+        path: path.to_string_lossy().into_owned(),
+        layout: if layout.trim().is_empty() { "auto" } else { layout }.to_owned(),
+        auto_rotate,
+        policy: crate::fidelity_ext::current_xref_sandbox_policy(path),
+    };
+    let cache = SCENE_CACHE.get()?;
+    let lru = lock_scene_cache(cache);
+    lru.entries
+        .iter()
+        .find(|s| s.key == key)
+        .and_then(|s| s.scene.query_enrich().cloned())
+}
+
+/// Non-building lookup matching any cached scene slot for `path_str` (used by CLI query
+/// finalization when layout/rotation was resolved upstream).
+pub fn peek_cached_query_enrich_for_file(
+    path_str: &str,
+) -> Option<Arc<crate::v7_bridge::CachedQueryEnrich>> {
+    let host = scene_host_path(Path::new(path_str));
+    let target = host.to_string_lossy();
+    let cache = SCENE_CACHE.get()?;
+    let lru = lock_scene_cache(cache);
+    lru.entries
+        .iter()
+        .find(|s| s.key.path == target)
+        .and_then(|s| s.scene.query_enrich().cloned())
 }
 
 /// Compute a unified snapshot token for `path` covering the host drawing, all recursively
@@ -5145,6 +5199,24 @@ fn stitch_collinear_scene_text_tokens(entities: &mut Vec<SceneEntity>) {
     // A handle alone cannot identify the owner of a synthetic token: another
     // XREF or another placement can supply exactly the same handle and glyphs.
     type Scope<'a> = (usize, &'a str, &'a [String]);
+    let mut text_heights: Vec<f64> = entities
+        .iter()
+        .filter(|e| e.text.is_some())
+        .map(|e| {
+            if e.height.is_finite() && e.height.abs() > 1e-12 {
+                e.height.abs()
+            } else {
+                (e.bbox[3] - e.bbox[1]).abs()
+            }
+        })
+        .filter(|&h| h.is_finite() && h > 1e-12)
+        .collect();
+    text_heights.sort_by(|a, b| a.total_cmp(b));
+    let dedup_cell = text_heights
+        .get(text_heights.len() / 2)
+        .copied()
+        .map(|h| (h * 0.25).max(1e-12))
+        .unwrap_or(1e-9);
     let mut groups: BTreeMap<Scope<'_>, (Vec<usize>, Vec<crate::TextItem>)> = BTreeMap::new();
     let mut existing = HashSet::new();
     for (index, ent) in entities.iter().enumerate() {
@@ -5158,15 +5230,20 @@ fn stitch_collinear_scene_text_tokens(entities: &mut Vec<SceneEntity>) {
         let cx = 0.5 * (ent.bbox[0] + ent.bbox[2]);
         let cy = 0.5 * (ent.bbox[1] + ent.bbox[3]);
         let scope = (ent.source_document_id, ent.space.as_str(), ent.insert_handle_path.as_ref());
-        existing.insert((scope, (cx * 10.0).round() as i64, (cy * 10.0).round() as i64, t));
+        existing.insert((
+            scope,
+            (cx / dedup_cell).round() as i64,
+            (cy / dedup_cell).round() as i64,
+            t,
+        ));
         if crate::is_stitchable_text_etype(&ent.etype) && crate::is_single_numeric_token_char(t) {
-            let h = if ent.height.is_finite() && ent.height.abs() > 1e-6 {
+            let h = if ent.height.is_finite() && ent.height.abs() > 1e-12 {
                 ent.height.abs()
             } else {
                 (ent.bbox[3] - ent.bbox[1])
                     .abs()
                     .max((ent.bbox[2] - ent.bbox[0]).abs())
-                    .max(1e-3)
+                    .max(1e-12)
             };
             let ax = ent.points.first().map(|p| p[0]).unwrap_or(cx);
             let ay = ent.points.first().map(|p| p[1]).unwrap_or(cy);
@@ -5196,8 +5273,8 @@ fn stitch_collinear_scene_text_tokens(entities: &mut Vec<SceneEntity>) {
         crate::collect_stitched_with(&items, |st, chain| {
             let key = (
                 scope,
-                (st.cx * 10.0).round() as i64,
-                (st.cy * 10.0).round() as i64,
+                (st.cx / dedup_cell).round() as i64,
+                (st.cy / dedup_cell).round() as i64,
                 st.text.as_str(),
             );
             if existing.contains(&key) {
@@ -5212,7 +5289,7 @@ fn stitch_collinear_scene_text_tokens(entities: &mut Vec<SceneEntity>) {
                     sub_id: e.sub_id.clone(),
                 }
             }).collect();
-            let h = st.height.abs().max(1e-3);
+            let h = st.height.abs().max(1e-12);
             let half_w = (st.text.len() as f64) * h * 0.35;
             let bbox = [st.cx - half_w, st.cy - h * 0.5, st.cx + half_w, st.cy + h * 0.5];
             derived.push(SceneEntity {
@@ -5703,6 +5780,7 @@ fn build_scene_with_diagnostics(
         occluded_entities_count,
         calibrated_scale,
         dim_samples,
+        query_enrich: None,
         cached_all_loops: OnceLock::new(),
         cached_canonical: OnceLock::new(),
         unavailable_canonical: OnceLock::new(),
@@ -6743,8 +6821,8 @@ pub fn query_layouts_paged(
     if !diagnostics.is_empty() {
         page["layout_diagnostics"] = Value::Array(diagnostics);
     }
+    page["degraded"] = json!(!reasons.is_empty());
     if !reasons.is_empty() {
-        page["degraded"] = json!(true);
         page["degraded_reasons"] = json!(reasons);
     }
     if text_filter.is_some() {
@@ -6894,6 +6972,11 @@ fn query_input_reasons(scene: &NormalizedScene) -> Vec<String> {
     }
     if scene.truncated && scene.cycle_refs_count == 0 && scene.depth_truncated_count == 0 {
         reasons.push("scene_entity_limit_truncated".to_string());
+    }
+    if let Some(ref r) = scene.units.units_unavailable_reason {
+        if r.starts_with("invalid_plot_paper_units") {
+            reasons.push(r.clone());
+        }
     }
     reasons.extend_from_slice(&scene.doc_reasons);
     reasons
@@ -8870,14 +8953,14 @@ pub(crate) fn extract_cycles_from_point_segments_deterministic(
 
 /// Shared kernel minimal bounded CCW face extractor for tagged planar segment graphs
 /// (used by `domains::aec_rooms` to eliminate duplicate planar noding & half-edge DCEL code).
-/// Each segment is `(a_world, b_world, is_tagged)`; returns `(ccw_world_ring, tagged_edge_count)`.
-pub(crate) fn extract_minimal_faces_with_tag(
+/// Each segment is `(a_world, b_world, is_tagged)`; returns `((ccw_world_ring, tagged_edge_count), abort_or_truncation_reason)`.
+pub(crate) fn extract_minimal_faces_with_tag_checked(
     segs_world: &[([f64; 2], [f64; 2], bool)],
     snap_tol: f64,
     min_seg_len: f64,
-) -> Vec<(Vec<[f64; 2]>, usize)> {
+) -> (Vec<(Vec<[f64; 2]>, usize)>, Option<String>) {
     if segs_world.len() < 3 {
-        return Vec::new();
+        return (Vec::new(), None);
     }
     let (mut ox, mut oy) = (0.0_f64, 0.0_f64);
     let mut cnt = 0usize;
@@ -8889,7 +8972,7 @@ pub(crate) fn extract_minimal_faces_with_tag(
         }
     }
     if cnt == 0 {
-        return Vec::new();
+        return (Vec::new(), None);
     }
     ox /= cnt as f64;
     oy /= cnt as f64;
@@ -8912,9 +8995,9 @@ pub(crate) fn extract_minimal_faces_with_tag(
         })
         .collect();
     if wrapped.len() < 3 {
-        return Vec::new();
+        return (Vec::new(), None);
     }
-    let (cycles, _trunc, _budget) = extract_cycles_from_open_segments_local_with_limits(
+    let (cycles, trunc, budget) = extract_cycles_from_open_segments_local_with_limits(
         &wrapped,
         snap_tol.max(eps_len),
         eps_len,
@@ -8925,13 +9008,24 @@ pub(crate) fn extract_minimal_faces_with_tag(
         FacePolicy { minimal: true, ..Default::default() },
         None,
     );
-    cycles
+    let reason = budget.or_else(|| trunc.then(|| "loop_cycle_step_limit_reached".to_string()));
+    let faces = cycles
         .into_iter()
         .map(|c| {
             let world_pts = c.pts.into_iter().map(|[x, y]| [x + ox, y + oy]).collect();
             (world_pts, c.tagged_edge_count)
         })
-        .collect()
+        .collect();
+    (faces, reason)
+}
+
+#[allow(dead_code)]
+pub(crate) fn extract_minimal_faces_with_tag(
+    segs_world: &[([f64; 2], [f64; 2], bool)],
+    snap_tol: f64,
+    min_seg_len: f64,
+) -> Vec<(Vec<[f64; 2]>, usize)> {
+    extract_minimal_faces_with_tag_checked(segs_world, snap_tol, min_seg_len).0
 }
 
 /// Candidate contour signature (cyclic shift + orientation CW/CCW invariant,
@@ -10601,6 +10695,11 @@ struct CollectedSceneAreaInputs<'a> {
 
 fn collect_scene_input_degradations(scene: &NormalizedScene) -> Vec<String> {
     let mut reasons = scene.spline_errors.clone();
+    if let Some(ref r) = scene.units.units_unavailable_reason {
+        if r.starts_with("invalid_plot_paper_units") {
+            reasons.push(r.clone());
+        }
+    }
     if scene.missing_xrefs_count > 0 {
         reasons.push(
             crate::DegradedReasonKind::MissingXrefs.format_with_count(scene.missing_xrefs_count),
@@ -13461,11 +13560,8 @@ pub fn extract_closed_loops_rs_with_all_opts(
     gap_tol: Option<f64>,
     include_occluded: bool,
 ) -> Result<ClosedLoopsResult, String> {
-    if let Some(gt) = gap_tol {
-        if !gt.is_finite() || gt < 0.0 {
-            return Err(format!("InvalidGapTol: --gap-tol must be finite and >= 0 (got {gt})"));
-        }
-    }
+    let gap_tol = crate::error_classify::validate_gap_tol(gap_tol)?;
+    let min_area = crate::error_classify::validate_finite_nonneg("--min-area", Some(min_area))?.unwrap_or(0.0);
     let explicit_to_m = crate::parse_explicit_unit_to_meters(unit_arg)?;
     let s_mult = match scale_arg {
         Some(s) if s.is_finite() && s > 0.0 => s,

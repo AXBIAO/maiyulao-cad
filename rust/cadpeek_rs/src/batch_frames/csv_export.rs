@@ -111,7 +111,7 @@ pub fn write_stats_csv(dir: &Path, stats: &StatsOutput) -> Result<(), String> {
     crate::cache_version::check_cancelled()?;
     // Each rename is atomic. The two names cannot be replaced as one transaction.
     for (name, tmp) in staged {
-        tmp.persist(dir.join(name))
+        crate::cache_version::persist_temp_path_with_umask(tmp, &dir.join(name))
             .map_err(|e| format!("Failed publishing {name}: {}", e.error))?;
     }
     Ok(())

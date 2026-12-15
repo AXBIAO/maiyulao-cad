@@ -1226,7 +1226,11 @@ impl ShxFontRegistry {
     /// `doc_dir` (plus case-insensitive `fonts/` and `shx/` subdirectories) without needing
     /// `CADPEEK_SHX_DIR` (`V6-20`).
     pub fn for_doc_dir(doc_dir: Option<&Path>) -> Arc<Self> {
-        let Some(dir) = doc_dir.filter(|d| d.is_dir()) else {
+        let normalized = match doc_dir {
+            Some(d) if d.as_os_str().is_empty() => Some(Path::new(".")),
+            other => other,
+        };
+        let Some(dir) = normalized.filter(|d| d.is_dir()) else {
             return Self::global_snapshot();
         };
         let mut local_dirs: Vec<PathBuf> = Vec::new();

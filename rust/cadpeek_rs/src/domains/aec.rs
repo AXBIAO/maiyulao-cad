@@ -232,6 +232,10 @@ pub struct AxisGrid {
     pub arc_axes: Vec<ArcAxisLine>,
     pub intersections: Vec<AxisIntersection>,
     pub span_bbox: Option<[f64; 4]>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inferred_from_bubbles: bool,
+    #[serde(flatten)]
+    pub degradation: cad_kernel::DegradationMeta,
 }
 
 fn r2(v: f64) -> f64 {
@@ -854,11 +858,17 @@ pub fn extract_axis_grid_from_ir(
         }
     }
 
-    // Fallback when bubbles exist aligned in a row/column even if dashed axis lines were short/exploded
-    if raw_v.is_empty() && bubbles.len() >= 2 {
-        // Group bubbles sharing similar Y (within 2*r) -> vertical X-axes
+    // Fallback when bubbles exist aligned in a row/column even if dashed axis lines were short/exploded:
+    // ONLY enable for bubbles on an axis/grid layer (never ordinary detail/equipment callout circles).
+    let mut inferred_from_bubbles = false;
+    let axis_layer_bubbles: Vec<&AxisBubble> = bubbles
+        .iter()
+        .filter(|b| is_axis_layer_or_linetype(&b.layer, ""))
+        .collect();
+    if raw_v.is_empty() && axis_layer_bubbles.len() >= 2 {
+        // Group axis-layer bubbles sharing similar Y (within 2*r) -> vertical X-axes
         let mut by_row: Vec<Vec<&AxisBubble>> = Vec::new();
-        for bub in &bubbles {
+        for &bub in &axis_layer_bubbles {
             if let Some(grp) = by_row
                 .iter_mut()
                 .find(|g| (g[0].center[1] - bub.center[1]).abs() <= bub.radius * 2.0)
@@ -869,6 +879,7 @@ pub fn extract_axis_grid_from_ir(
             }
         }
         if let Some(best_row) = by_row.into_iter().filter(|g| g.len() >= 2).max_by_key(|g| g.len()) {
+            inferred_from_bubbles = true;
             for b in best_row {
                 raw_v.push((
                     b.center[0],
@@ -881,10 +892,10 @@ pub fn extract_axis_grid_from_ir(
             }
         }
     }
-    if raw_h.is_empty() && bubbles.len() >= 2 {
-        // Group bubbles sharing similar X (within 2*r) -> horizontal Y-axes
+    if raw_h.is_empty() && axis_layer_bubbles.len() >= 2 {
+        // Group axis-layer bubbles sharing similar X (within 2*r) -> horizontal Y-axes
         let mut by_col: Vec<Vec<&AxisBubble>> = Vec::new();
-        for bub in &bubbles {
+        for &bub in &axis_layer_bubbles {
             if let Some(grp) = by_col
                 .iter_mut()
                 .find(|g| (g[0].center[0] - bub.center[0]).abs() <= bub.radius * 2.0)
@@ -895,6 +906,7 @@ pub fn extract_axis_grid_from_ir(
             }
         }
         if let Some(best_col) = by_col.into_iter().filter(|g| g.len() >= 2).max_by_key(|g| g.len()) {
+            inferred_from_bubbles = true;
             for b in best_col {
                 raw_h.push((
                     b.center[1],
@@ -971,6 +983,10 @@ pub fn extract_axis_grid_from_ir(
         None
     };
 
+    let mut degradation = cad_kernel::DegradationMeta::new();
+    if inferred_from_bubbles {
+        degradation.push("axis_lines_inferred_from_bubbles");
+    }
     AxisGrid {
         ok: true,
         layout: ir.active_layout.clone(),
@@ -980,10 +996,103 @@ pub fn extract_axis_grid_from_ir(
         arc_axes,
         intersections,
         span_bbox,
+        inferred_from_bubbles,
+        degradation,
     }
 }
 
 impl AxisGrid {
+    /// Rebuild `intersections` and `span_bbox` deterministically from the currently retained
+    /// axis lists (used after `--bbox` / `--layer` filtering so derived grid metadata never stays stale).
+    pub fn rebuild_intersections_and_span(&mut self) {
+        self.intersections.clear();
+        for xa in &self.x_axes {
+            for ya in &self.y_axes {
+                if self.intersections.len() >= 2500 {
+                    break;
+                }
+                self.intersections.push(AxisIntersection {
+                    x_label: xa.label.clone(),
+                    y_label: ya.label.clone(),
+                    xy: [xa.coord, ya.coord],
+                });
+            }
+        }
+        for i in 0..self.oblique_axes.len() {
+            if self.intersections.len() >= 2500 {
+                break;
+            }
+            let ob = &self.oblique_axes[i];
+            let a1 = [ob.p0[0], ob.p0[1]];
+            let a2 = [ob.p1[0], ob.p1[1]];
+            let dxa = a2[0] - a1[0];
+            let dya = a2[1] - a1[1];
+            for ob2 in self.oblique_axes.iter().skip(i + 1) {
+                if self.intersections.len() >= 2500 {
+                    break;
+                }
+                let b1 = [ob2.p0[0], ob2.p0[1]];
+                let b2 = [ob2.p1[0], ob2.p1[1]];
+                let dxb = b2[0] - b1[0];
+                let dyb = b2[1] - b1[1];
+                let denom = dxa * dyb - dya * dxb;
+                if denom.abs() <= 1e-6 {
+                    continue;
+                }
+                let t = ((b1[0] - a1[0]) * dyb - (b1[1] - a1[1]) * dxb) / denom;
+                let u = ((b1[0] - a1[0]) * dya - (b1[1] - a1[1]) * dxa) / denom;
+                if (-0.1..=1.1).contains(&t) && (-0.1..=1.1).contains(&u) {
+                    self.intersections.push(AxisIntersection {
+                        x_label: ob.label.clone(),
+                        y_label: ob2.label.clone(),
+                        xy: [r2(a1[0] + t * dxa), r2(a1[1] + t * dya)],
+                    });
+                }
+            }
+        }
+        self.span_bbox = if !self.x_axes.is_empty() && !self.y_axes.is_empty() {
+            let mut x0 = f64::INFINITY;
+            let mut x1 = f64::NEG_INFINITY;
+            for xa in &self.x_axes {
+                x0 = x0.min(xa.coord);
+                x1 = x1.max(xa.coord);
+            }
+            let mut y0 = f64::INFINITY;
+            let mut y1 = f64::NEG_INFINITY;
+            for ya in &self.y_axes {
+                y0 = y0.min(ya.coord);
+                y1 = y1.max(ya.coord);
+            }
+            Some([x0, y0, x1, y1])
+        } else if !self.oblique_axes.is_empty() || !self.arc_axes.is_empty() {
+            let mut x0 = f64::INFINITY;
+            let mut y0 = f64::INFINITY;
+            let mut x1 = f64::NEG_INFINITY;
+            let mut y1 = f64::NEG_INFINITY;
+            for ob in &self.oblique_axes {
+                for p in [ob.p0, ob.p1] {
+                    x0 = x0.min(p[0]);
+                    y0 = y0.min(p[1]);
+                    x1 = x1.max(p[0]);
+                    y1 = y1.max(p[1]);
+                }
+            }
+            for aa in &self.arc_axes {
+                x0 = x0.min(aa.center[0] - aa.radius);
+                y0 = y0.min(aa.center[1] - aa.radius);
+                x1 = x1.max(aa.center[0] + aa.radius);
+                y1 = y1.max(aa.center[1] + aa.radius);
+            }
+            if x0.is_finite() && y0.is_finite() {
+                Some([r2(x0), r2(y0), r2(x1), r2(y1)])
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+    }
+
     pub fn has_grid(&self) -> bool {
         !self.x_axes.is_empty()
             || !self.y_axes.is_empty()
@@ -1087,10 +1196,20 @@ pub fn extract_axis_grid_rs(
     layout_arg: &str,
     auto_rotate: bool,
 ) -> Result<AxisGrid, String> {
-    crate::rule_telemetry::record_hit("aec.extract_axis_grid");
     let path = Path::new(path_str);
     let (doc, _probe, _hit) = load_cached_doc(path)?;
-    let prepared = PreparedLayout::prepare(&doc, path, layout_arg, auto_rotate, true)?;
+    extract_axis_grid_with_doc(&doc, path, layout_arg, auto_rotate, None)
+}
+
+pub(crate) fn extract_axis_grid_with_doc(
+    doc: &acadrust::CadDocument,
+    path: &Path,
+    layout_arg: &str,
+    auto_rotate: bool,
+    predecoded_tarch: Option<&crate::domains::tarch::TarchDecodeReport>,
+) -> Result<AxisGrid, String> {
+    crate::rule_telemetry::record_hit("aec.extract_axis_grid");
+    let prepared = PreparedLayout::prepare(doc, path, layout_arg, auto_rotate, true)?;
     let span = prepared
         .smart_bbox
         .map(|b| (b.2 - b.0).abs().max((b.3 - b.1).abs()))
@@ -1108,10 +1227,17 @@ pub fn extract_axis_grid_rs(
         shx_dir: None,
         layer_filter: None,
     };
-    let ir = build_rich_scene_ir_prepared(&doc, path, &prepared, &opts);
+    let ir = build_rich_scene_ir_prepared(doc, path, &prepared, &opts);
     let do_rot = prepared.ucs_deg.abs() > 1.0;
     let rad = -prepared.ucs_deg.to_radians();
-    let tarch = decode_tarch_entities(&doc);
+    let owned_tarch;
+    let tarch = match predecoded_tarch {
+        Some(t) => t,
+        None => {
+            owned_tarch = decode_tarch_entities(doc);
+            &owned_tarch
+        }
+    };
     let tarch_axes: Vec<([f64; 2], [f64; 2], Option<String>, String)> = tarch
         .entities
         .iter()
@@ -1385,9 +1511,26 @@ pub fn cross_check_schedule_rs(
     layout_arg: &str,
     auto_rotate: bool,
 ) -> Result<CrossCheckReport, String> {
+    cross_check_schedule_with_context(path_str, layout_arg, auto_rotate, None, None)
+}
+
+pub(crate) fn cross_check_schedule_with_context(
+    path_str: &str,
+    layout_arg: &str,
+    auto_rotate: bool,
+    precomputed_axis_grid: Option<&AxisGrid>,
+    predecoded_tarch: Option<&crate::domains::tarch::TarchDecodeReport>,
+) -> Result<CrossCheckReport, String> {
     crate::rule_telemetry::record_hit("aec.cross_check_schedule");
     let inspect = inspect_impl(path_str, layout_arg, auto_rotate)?;
-    let axis_grid = extract_axis_grid_rs(path_str, layout_arg, auto_rotate).ok();
+    let owned_grid;
+    let axis_grid: Option<&AxisGrid> = match precomputed_axis_grid {
+        Some(g) => Some(g),
+        None => {
+            owned_grid = extract_axis_grid_rs(path_str, layout_arg, auto_rotate).ok();
+            owned_grid.as_ref()
+        }
+    };
     let instances = list_block_instances_rs_opts(
         path_str,
         layout_arg,
@@ -1398,9 +1541,16 @@ pub fn cross_check_schedule_rs(
         0,
     )
     .ok();
-    let tarch = load_cached_doc(Path::new(path_str))
-        .ok()
-        .map(|(doc, _, _)| decode_tarch_entities(&doc));
+    let owned_tarch;
+    let tarch: Option<&crate::domains::tarch::TarchDecodeReport> = match predecoded_tarch {
+        Some(t) => Some(t),
+        None => {
+            owned_tarch = load_cached_doc(Path::new(path_str))
+                .ok()
+                .map(|(doc, _, _)| decode_tarch_entities(&doc));
+            owned_tarch.as_ref()
+        }
+    };
 
     let mut schedule_bboxes: Vec<[f64; 4]> = Vec::new();
     let mut parsed_items: Vec<(String, usize, String)> = Vec::new();
@@ -1503,9 +1653,41 @@ pub fn cross_check_schedule_rs(
                 }
             }
         }
-        // 3. Plan TEXT / MTEXT tags outside schedule tables
+        // 3. Plan TEXT / MTEXT tags outside schedule tables.
+        // For pure-numeric short codes (1..=4 digits, #8.5), require exact whole-text match
+        // (never match `"1"` inside `"1. ALL DIMENSIONS IN MM"`) and exclude axis-grid bubbles.
+        let is_short_numeric_code = key.len() <= 4 && key.chars().all(|c| c.is_ascii_digit());
+        let axis_bubble_pts: Vec<[f64; 2]> = if is_short_numeric_code {
+            axis_grid
+                .as_ref()
+                .map(|g| {
+                    let mut pts = Vec::new();
+                    for ax in g.x_axes.iter().chain(g.y_axes.iter()) {
+                        if normalize_axis_label(&ax.label).eq_ignore_ascii_case(&key) {
+                            pts.extend(ax.bubble_centers.iter().copied());
+                        }
+                    }
+                    pts
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         for t in &inspect.texts {
-            if token_matches_code(&t.text, &key) {
+            if is_short_numeric_code {
+                let trimmed = t.text.trim();
+                if !trimmed.eq_ignore_ascii_case(&key) {
+                    continue;
+                }
+                let bubble_tol = (dedup_tol * 4.0).max(t.height.abs() * 3.0).max(1e-3);
+                let is_axis_bubble = axis_bubble_pts
+                    .iter()
+                    .any(|bp| (bp[0] - t.cx).hypot(bp[1] - t.cy) <= bubble_tol);
+                if is_axis_bubble {
+                    continue;
+                }
+                push_dedup("text", t.cx, t.cy);
+            } else if token_matches_code(&t.text, &key) {
                 push_dedup("text", t.cx, t.cy);
             }
         }
@@ -1556,10 +1738,12 @@ pub struct OverlayAlignmentEntry {
     pub layout: String,
     pub aligned: bool,
     pub matched_intersections: usize,
-    pub scale: f64,
-    pub rotation_deg: f64,
-    pub translation: [f64; 2],
-    pub rms_error: f64,
+    pub scale: Option<f64>,
+    pub rotation_deg: Option<f64>,
+    pub translation: Option<[f64; 2]>,
+    pub rms_error: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alignment_unavailable_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1582,6 +1766,8 @@ pub struct OverlayCheckReport {
     pub total_clashes: usize,
     pub clashes_truncated: bool,
     pub clashes: Vec<OverlayClashItem>,
+    #[serde(flatten)]
+    pub degradation: cad_kernel::DegradationMeta,
 }
 
 fn fit_helmert_2d(pairs: &[([f64; 2], [f64; 2])]) -> Option<(f64, f64, f64, f64, f64)> {
@@ -1737,6 +1923,7 @@ pub fn overlay_check_rs(
 
     let mut alignments = Vec::new();
     let mut clashes = Vec::new();
+    let mut degraded_reasons = Vec::new();
     let mut total_clashes = 0usize;
     let max_clashes = if limit == 0 { 500 } else { limit.min(2000) };
     let tol = clash_tol.max(0.0);
@@ -1760,13 +1947,19 @@ pub fn overlay_check_rs(
                     layout: other_grid.layout.clone(),
                     aligned: true,
                     matched_intersections: pairs.len(),
-                    scale: (scale * 10000.0).round() / 10000.0,
-                    rotation_deg: r2(rot_deg),
-                    translation: [r2(tx), r2(ty)],
-                    rms_error: (rms * 10000.0).round() / 10000.0,
+                    scale: Some((scale * 10000.0).round() / 10000.0),
+                    rotation_deg: Some(r2(rot_deg)),
+                    translation: Some([r2(tx), r2(ty)]),
+                    rms_error: Some((rms * 10000.0).round() / 10000.0),
+                    alignment_unavailable_reason: None,
                 },
             )
         } else {
+            degraded_reasons.push(format!(
+                "overlay_alignment_failed({}: matched_intersections={})",
+                other_file,
+                pairs.len()
+            ));
             (
                 None,
                 OverlayAlignmentEntry {
@@ -1774,14 +1967,20 @@ pub fn overlay_check_rs(
                     layout: other_grid.layout.clone(),
                     aligned: false,
                     matched_intersections: pairs.len(),
-                    scale: 1.0,
-                    rotation_deg: 0.0,
-                    translation: [0.0, 0.0],
-                    rms_error: 0.0,
+                    scale: None,
+                    rotation_deg: None,
+                    translation: None,
+                    rms_error: None,
+                    alignment_unavailable_reason: Some("insufficient_shared_axis_intersections".to_string()),
                 },
             )
         };
+        let is_aligned = entry.aligned;
         alignments.push(entry);
+        if !is_aligned {
+            // Do NOT fabricate clashes by comparing unaligned raw coordinates as if they shared a WCS.
+            continue;
+        }
 
         let other_boxes = collect_geometry_boxes(&other_ir, other_layers, xform);
         for (obb, olay) in other_boxes {
@@ -1822,6 +2021,7 @@ pub fn overlay_check_rs(
         total_clashes,
         clashes_truncated,
         clashes,
+        degradation: cad_kernel::DegradationMeta::from_reasons(degraded_reasons),
     })
 }
 
@@ -2042,7 +2242,7 @@ mod tests {
         .unwrap();
         assert!(ov.alignments[0].aligned, "ov={:?}", ov.alignments);
         assert_eq!(ov.alignments[0].matched_intersections, 9);
-        assert!((ov.alignments[0].scale - 1000.0).abs() < 0.5);
+        assert!((ov.alignments[0].scale.unwrap() - 1000.0).abs() < 0.5);
         assert!(ov.total_clashes >= 1, "expected S-BEAM vs M-DUCT clash");
         assert!(ov.clashes[0]
             .axis_location

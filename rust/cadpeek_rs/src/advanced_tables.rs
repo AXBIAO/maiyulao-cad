@@ -114,12 +114,12 @@ pub fn detect_diagonal_header_from_segments(
     let (cx0, cy0, cx1, cy1) = cell_bbox;
     let cw = (cx1 - cx0).abs();
     let ch = (cy1 - cy0).abs();
-    if cw < 1e-3 || ch < 1e-3 || table.row_count == 0 || table.col_count == 0 {
+    if cw < 1e-12 || ch < 1e-12 || table.row_count == 0 || table.col_count == 0 {
         return None;
     }
 
-    let pad_x = (cw * 0.12).max(1.0);
-    let pad_y = (ch * 0.12).max(1.0);
+    let pad_x = cw * 0.12;
+    let pad_y = ch * 0.12;
     let min_diag_len = 0.30 * cw.min(ch);
 
     // Collect diagonal segments inside corner cell (0, 0) sloping top-left -> bottom-right.
@@ -283,11 +283,11 @@ fn detect_diagonal_headers_with_layers(
     let [tx0, ty0, tx1, ty1] = table.bbox;
     let tw = (tx1 - tx0).abs();
     let th = (ty1 - ty0).abs();
-    if tw < 1e-3 || th < 1e-3 {
+    if tw < 1e-12 || th < 1e-12 {
         return None;
     }
 
-    let pad = (tw.min(th) * 0.03).clamp(1.0, 20.0);
+    let pad = tw.min(th) * 0.03;
     let mut segs = Vec::new();
     let mut stack = Vec::new();
     let id_mat = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
@@ -319,11 +319,11 @@ fn infer_corner_cell_bbox(
     segs: &[((f64, f64), (f64, f64))],
 ) -> (f64, f64, f64, f64) {
     let [tx0, ty0, tx1, ty1] = table.bbox;
-    let tw = (tx1 - tx0).max(1e-3);
-    let th = (ty1 - ty0).max(1e-3);
+    let tw = (tx1 - tx0).max(1e-12);
+    let th = (ty1 - ty0).max(1e-12);
     let min_cw = tw / (table.col_count.max(1) as f64) * 0.25;
     let min_ch = th / (table.row_count.max(1) as f64) * 0.25;
-    let edge_tol = (tw.min(th) * 0.02).clamp(0.5, 10.0);
+    let edge_tol = tw.min(th) * 0.02;
 
     // Nearest vertical grid line to the right of tx0 touching the top row
     let mut cx1_cand: Option<f64> = None;
@@ -334,7 +334,7 @@ fn infer_corner_cell_bbox(
         let dx = (p1.0 - p0.0).abs();
         let dy = (p1.1 - p0.1).abs();
         let len = dx.hypot(dy);
-        if len < 1e-3 {
+        if len < 1e-12 {
             continue;
         }
         if dx <= len * 0.02 {
@@ -663,10 +663,10 @@ fn are_sibling_table_chunks(a: &TableChunk<'_>, b: &TableChunk<'_>) -> bool {
 
     let [ax0, ay0, ax1, ay1] = a.bbox;
     let [bx0, by0, bx1, by1] = b.bbox;
-    let aw = (ax1 - ax0).abs().max(1.0);
-    let ah = (ay1 - ay0).abs().max(1.0);
-    let bw = (bx1 - bx0).abs().max(1.0);
-    let bh = (by1 - by0).abs().max(1.0);
+    let aw = (ax1 - ax0).abs().max(1e-9);
+    let ah = (ay1 - ay0).abs().max(1e-9);
+    let bw = (bx1 - bx0).abs().max(1e-9);
+    let bh = (by1 - by0).abs().max(1e-9);
     let max_w = aw.max(bw);
     let max_h = ah.max(bh);
 

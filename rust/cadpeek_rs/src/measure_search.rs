@@ -139,11 +139,10 @@ pub fn stats_impl_with_all_opts(
     gap_tol: Option<f64>,
     include_occluded: bool,
 ) -> Result<StatsOutput, String> {
-    if let Some(gt) = gap_tol {
-        if !gt.is_finite() || gt < 0.0 {
-            return Err(format!("InvalidGapTol: --gap-tol must be finite and >= 0 (got {gt})"));
-        }
-    }
+    let gap_tol = crate::error_classify::validate_gap_tol(gap_tol)?;
+    let norm_region = region_bbox
+        .map(crate::error_classify::validate_region_bbox)
+        .transpose()?;
     let explicit_to_m = parse_explicit_unit_to_meters(unit_arg)?;
     let s_mult = match scale_arg {
         Some(s) if s.is_finite() && s > 0.0 => s,
@@ -183,7 +182,6 @@ pub fn stats_impl_with_all_opts(
         })
         .unwrap_or_default();
     let layer_set: HashSet<String> = layers_vec.iter().map(|s| s.to_ascii_lowercase()).collect();
-    let norm_region = region_bbox.map(|(x0, y0, x1, y1)| [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]);
 
     let (ps_breakdown, loop_summary) = if is_paperspace {
         let (bd, native) = crate::scene_ir::paperspace_measure_with_visibility(

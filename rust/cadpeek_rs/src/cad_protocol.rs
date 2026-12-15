@@ -33,19 +33,28 @@ pub enum CanonicalTbSlot {
     Date,
 }
 
-/// Optional domain-registered hook table keeping `cad_protocol.rs` strictly zero-lexicon
-/// and zero-import from `domains::*`.
+/// Optional domain-registered hook table keeping `cad_protocol.rs` and `titleblock_tables.rs`
+/// strictly zero-lexicon and zero-import from `domains::*`.
+///
+/// Ablation (`MAIYULAO_DISABLE_DOMAIN_LEXICONS=1`) is enforced centrally inside [`tb_hooks()`]
+/// so individual provider functions never scatter ablation checks and cannot forget to honor it.
 #[derive(Clone, Copy)]
 pub struct TitleBlockDomainHooks {
-    pub lexicon_ablation_enabled: fn() -> bool,
     pub classify_attrib_slot: fn(&str, &str) -> AttribSlot,
+    pub is_label: fn(&str) -> bool,
+    pub is_explicit_title_label: fn(&str) -> bool,
     pub is_boilerplate: fn(&str) -> bool,
     pub match_canonical_label: fn(&str) -> Option<(&'static str, bool)>,
+    pub match_inline_prefix: fn(&str) -> Option<(&'static str, bool, String)>,
     pub strip_scale_prefix: for<'a> fn(&'a str) -> Option<&'a str>,
+    pub strip_title_prefix: for<'a> fn(&'a str) -> Option<&'a str>,
     pub is_non_numeric_scale_token: fn(&str) -> bool,
     pub is_localized_date: fn(&str) -> bool,
     pub lookup_canonical_field: fn(&BTreeMap<String, String>, CanonicalTbSlot) -> Option<String>,
     pub is_title_key: fn(&str) -> bool,
+    pub is_table_title_keyword: fn(&str) -> bool,
+    pub is_plain_note_heading: fn(&str) -> bool,
+    pub is_seismic_grade_note: fn(&str) -> bool,
 }
 
 static TB_DOMAIN_HOOKS: std::sync::OnceLock<TitleBlockDomainHooks> = std::sync::OnceLock::new();
@@ -55,43 +64,74 @@ pub fn register_titleblock_domain_hooks(hooks: TitleBlockDomainHooks) {
 }
 
 #[inline]
-fn tb_hooks() -> Option<&'static TitleBlockDomainHooks> {
+pub(crate) fn tb_hooks() -> Option<&'static TitleBlockDomainHooks> {
+    if cad_kernel::domain_lexicons_disabled() {
+        return None;
+    }
     crate::ensure_domain_hooks_registered();
     TB_DOMAIN_HOOKS.get()
 }
 
 #[inline]
-fn tb_ablated() -> bool {
-    tb_hooks().is_some_and(|h| (h.lexicon_ablation_enabled)())
+pub(crate) fn tb_ablated() -> bool {
+    cad_kernel::domain_lexicons_disabled()
 }
 
 #[inline]
-fn tb_is_boilerplate(s: &str) -> bool {
-    tb_hooks().is_some_and(|h| (h.is_boilerplate)(s))
+pub(crate) fn tb_is_boilerplate(s: &str) -> bool {
+    s.trim().is_empty() || tb_hooks().is_some_and(|h| (h.is_boilerplate)(s))
 }
 
 #[inline]
-fn tb_is_title_key(k: &str) -> bool {
-    tb_hooks().map_or_else(
-        || matches!(k, "DRAWING TITLE" | "TITLE"),
-        |h| (h.is_title_key)(k),
-    )
+pub(crate) fn tb_is_title_key(k: &str) -> bool {
+    tb_hooks().is_some_and(|h| (h.is_title_key)(k))
 }
 
 #[inline]
-fn tb_lookup_slot(fields: &BTreeMap<String, String>, slot: CanonicalTbSlot) -> Option<String> {
-    if let Some(h) = tb_hooks() {
-        return (h.lookup_canonical_field)(fields, slot);
-    }
-    let keys: &[&str] = match slot {
-        CanonicalTbSlot::Company => &["COMPANY", "FIRM"],
-        CanonicalTbSlot::Project => &["PROJECT NAME", "PROJECT"],
-        CanonicalTbSlot::DrawingTitle => &["DRAWING TITLE", "TITLE"],
-        CanonicalTbSlot::DrawingNo => &["DRAWING NO", "DWG NO", "DOC NO", "DOCUMENT NO", "SHEET NO"],
-        CanonicalTbSlot::Scale => &["SCALE"],
-        CanonicalTbSlot::Date => &["DATE"],
+pub(crate) fn tb_lookup_slot(fields: &BTreeMap<String, String>, slot: CanonicalTbSlot) -> Option<String> {
+    tb_hooks().and_then(|h| (h.lookup_canonical_field)(fields, slot))
+}
+
+#[inline]
+pub(crate) fn tb_is_table_title_keyword(s: &str) -> bool {
+    tb_hooks().is_some_and(|h| (h.is_table_title_keyword)(s))
+}
+
+#[inline]
+pub(crate) fn tb_is_plain_note_heading(s: &str) -> bool {
+    let t = s.trim();
+    t.ends_with(':') || t.ends_with('：') || tb_hooks().is_some_and(|h| (h.is_plain_note_heading)(t))
+}
+
+#[inline]
+pub(crate) fn is_seismic_grade_note_via_hook(raw: &str) -> bool {
+    tb_hooks().is_some_and(|h| (h.is_seismic_grade_note)(raw))
+}
+
+/// Count title-block label hits across cell texts via the registered domain hook
+/// (returns `0` automatically under lexicon ablation).
+pub(crate) fn count_tb_label_hits_via_hook<'a>(cells: impl IntoIterator<Item = &'a str>) -> usize {
+    let Some(h) = tb_hooks() else {
+        return 0;
     };
-    keys.iter().find_map(|&k| fields.get(k).map(|v| v.trim().to_string()).filter(|s| !s.is_empty()))
+    let mut hits = 0usize;
+    for raw in cells {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if (h.match_canonical_label)(trimmed).is_some()
+            || (h.is_label)(trimmed)
+            || (h.match_inline_prefix)(trimmed).is_some()
+        {
+            hits += 1;
+        } else if let Some((lhs, _)) = trimmed.split_once([':', '：', ';', '；']) {
+            if (h.match_canonical_label)(lhs).is_some() || (h.is_label)(lhs) {
+                hits += 1;
+            }
+        }
+    }
+    hits
 }
 
 // ===========================================================================
@@ -1664,6 +1704,7 @@ pub fn extract_pslg_title_block(
 
     let mut grid_segs: Vec<((f64, f64), (f64, f64))> = Vec::new();
     let mut border_segs: Vec<((f64, f64), (f64, f64))> = Vec::new();
+    let mut grid_segs_capped = false;
     let xf = |x: f64, y: f64| -> (f64, f64) {
         if do_rot { rot_xy(x, y, cos_a, sin_a) } else { (x, y) }
     };
@@ -1707,12 +1748,67 @@ pub fn extract_pslg_title_block(
         // Filter by text after clustering so wide cells keep their outer edges.
         if grid_segs.len() < 12_000 {
             grid_segs.push((p0, p1));
+        } else {
+            grid_segs_capped = true;
         }
     };
 
-    walk_entity_dag_with_mat4(
+    // Pre-filter top-level entities strictly inside the sheet center band so dense interior
+    // linework does not exhaust the DAG entity budget before perimeter title-block geometry.
+    let perim_ents: Vec<&EntityType> = ents
+        .iter()
+        .copied()
+        .filter(|e| match e {
+            EntityType::Line(ln) => {
+                let p0 = xf(ln.start.x, ln.start.y);
+                let p1 = xf(ln.end.x, ln.end.y);
+                let s_x0 = p0.0.min(p1.0);
+                let s_x1 = p0.0.max(p1.0);
+                let s_y0 = p0.1.min(p1.1);
+                let s_y1 = p0.1.max(p1.1);
+                !(s_x0 > inner_x0 && s_x1 < inner_x1 && s_y0 > inner_y0 && s_y1 < inner_y1)
+            }
+            EntityType::LwPolyline(lp) => {
+                if lp.vertices.is_empty() {
+                    false
+                } else {
+                    let (mut x0, mut y0, mut x1, mut y1) =
+                        (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+                    for v in &lp.vertices {
+                        let w = Mat4::IDENTITY.apply_ocs_xy(lp.normal, v.location.x, v.location.y, lp.elevation);
+                        let p = xf(w.0, w.1);
+                        x0 = x0.min(p.0);
+                        y0 = y0.min(p.1);
+                        x1 = x1.max(p.0);
+                        y1 = y1.max(p.1);
+                    }
+                    !(x0 > inner_x0 && x1 < inner_x1 && y0 > inner_y0 && y1 < inner_y1)
+                }
+            }
+            EntityType::Polyline2D(p2) => {
+                if p2.vertices.is_empty() {
+                    false
+                } else {
+                    let (mut x0, mut y0, mut x1, mut y1) =
+                        (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+                    for v in &p2.vertices {
+                        let w = Mat4::IDENTITY.apply_ocs_xy(p2.normal, v.location.x, v.location.y, p2.elevation);
+                        let p = xf(w.0, w.1);
+                        x0 = x0.min(p.0);
+                        y0 = y0.min(p.1);
+                        x1 = x1.max(p.0);
+                        y1 = y1.max(p.1);
+                    }
+                    !(x0 > inner_x0 && x1 < inner_x1 && y0 > inner_y0 && y1 < inner_y1)
+                }
+            }
+            other => cad_kernel::is_insert(other),
+        })
+        .collect();
+
+    let dag_truncated = walk_entity_dag_with_mat4(
         doc,
-        ents,
+        &perim_ents,
         layer_states,
         Mat4::IDENTITY,
         DagWalkOpts {
@@ -1764,6 +1860,9 @@ pub fn extract_pslg_title_block(
             }
         },
     );
+    if dag_truncated || grid_segs_capped {
+        *pslg_budget_capped = true;
+    }
 
     if grid_segs.len() < 2 {
         return None;

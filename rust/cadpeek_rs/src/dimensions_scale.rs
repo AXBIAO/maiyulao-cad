@@ -90,6 +90,7 @@ pub(crate) struct EffectiveDim {
     pub measured_cad: f64,
     pub dimlfac_eff: f64,
     pub dimpost_eff: String,
+    pub dimpost_from_header: bool,
     pub shown_numeric: f64,
     pub shown_text: String,
     pub blk_shown: String,
@@ -103,6 +104,14 @@ pub(crate) fn resolve_dim_style_overrides(
     doc: &CadDocument,
     d: &acadrust::entities::Dimension,
 ) -> (Option<f64>, String, i16) {
+    let (dimlfac, dimpost, dimlunit, _) = resolve_dim_style_overrides_with_source(doc, d);
+    (dimlfac, dimpost, dimlunit)
+}
+
+pub(crate) fn resolve_dim_style_overrides_with_source(
+    doc: &CadDocument,
+    d: &acadrust::entities::Dimension,
+) -> (Option<f64>, String, i16, bool) {
     use acadrust::tables::DimStyle;
     use acadrust::xdata::XDataValue;
     let base = d.base();
@@ -148,36 +157,29 @@ pub(crate) fn resolve_dim_style_overrides(
 
     let dimlfac = (eff_style.dimlfac.is_finite() && eff_style.dimlfac > 0.0)
         .then_some(eff_style.dimlfac);
-    let dimpost = if let Some(xd) = dimpost_xdata {
-        if xd.trim() == "." {
-            String::new()
-        } else {
-            xd
-        }
+    let (dimpost, dimpost_from_header) = if let Some(xd) = dimpost_xdata {
+        let s = if xd.trim() == "." { String::new() } else { xd };
+        (s, false)
     } else if let Some(st) = style {
+        // Style exists: honor ONLY the style's own DIMPOST; never fall back to header `$DIMPOST`
+        // (which is merely the active-style default for newly created dimensions).
         let t = st.dimpost.trim();
-        if t == "." {
+        let s = if t.is_empty() || t == "." || t == "<>" {
             String::new()
-        } else if !t.is_empty() && t != "<>" {
-            st.dimpost.clone()
         } else {
-            let hp = doc.header.dim_post.trim();
-            if hp == "." || hp == "<>" {
-                String::new()
-            } else {
-                doc.header.dim_post.clone()
-            }
-        }
+            st.dimpost.clone()
+        };
+        (s, false)
     } else {
         let hp = doc.header.dim_post.trim();
-        if hp == "." || hp == "<>" {
-            String::new()
+        if hp.is_empty() || hp == "." || hp == "<>" {
+            (String::new(), false)
         } else {
-            doc.header.dim_post.clone()
+            (doc.header.dim_post.clone(), true)
         }
     };
     let dimlunit = eff_style.dimlunit;
-    (dimlfac, dimpost, dimlunit)
+    (dimlfac, dimpost, dimlunit, dimpost_from_header)
 }
 
 pub(crate) fn resolve_dimlfac_rs(doc: &CadDocument, d: &acadrust::entities::Dimension) -> Option<f64> {
@@ -203,7 +205,8 @@ pub(crate) fn effective_dim(
         raw_meas
     };
 
-    let (dimlfac_opt, dimpost_eff, _dimlunit_eff) = resolve_dim_style_overrides(doc, d);
+    let (dimlfac_opt, dimpost_eff, _dimlunit_eff, dimpost_from_header) =
+        resolve_dim_style_overrides_with_source(doc, d);
     let dimlfac_eff = if angular {
         1.0
     } else {
@@ -282,6 +285,7 @@ pub(crate) fn effective_dim(
         measured_cad,
         dimlfac_eff,
         dimpost_eff,
+        dimpost_from_header,
         shown_numeric,
         shown_text,
         blk_shown,
@@ -296,23 +300,7 @@ pub(crate) fn effective_dim(
 /// preserving micro/meter-scale precision such as `0.00010016` instead of truncating via `r3()`).
 #[inline]
 pub(crate) fn round_sig12(v: f64) -> f64 {
-    if !v.is_finite() || v == 0.0 {
-        return 0.0;
-    }
-    let abs_v = v.abs();
-    let exp = abs_v.log10().floor() as i32;
-    let shift = 11 - exp;
-    if shift.abs() > 300 {
-        return v;
-    }
-    let factor = 10_f64.powi(shift);
-    if factor.is_finite() && factor > 0.0 {
-        let r = (v * factor).round() / factor;
-        if r.is_finite() {
-            return r;
-        }
-    }
-    v
+    cad_kernel::ScaleContext::round_sig12(v)
 }
 
 /// Parse an explicit physical length string that MUST carry an explicit unit suffix
@@ -405,7 +393,11 @@ pub(crate) fn extract_dim_scale_sample(
         return None;
     }
     let meas = eff.measured_cad.abs();
-    let dimpost_unit_to_m = parse_dimpost_unit_to_m(&eff.dimpost_eff);
+    let dimpost_unit_to_m = if eff.dimpost_from_header {
+        None
+    } else {
+        parse_dimpost_unit_to_m(&eff.dimpost_eff)
+    };
     if eff.is_explicit_override {
         // Explicit full-string override (no `<>`): only accept if it specifies BOTH value & explicit unit.
         let (val, u_m) = parse_explicit_dim_value_and_unit_m(&eff.override_clean)?;
@@ -465,7 +457,7 @@ pub(crate) fn build_dim_item_rs(
     let is_angular = eff.angular;
     let meas = eff.measured_cad;
     let meas_opt = if meas.is_finite() {
-        Some((meas * 1000.0).round() / 1000.0)
+        Some(round_sig12(meas))
     } else {
         None
     };
@@ -482,10 +474,7 @@ pub(crate) fn build_dim_item_rs(
         let wy = parent_mat[2] * vx + parent_mat[3] * vy + parent_mat[5];
         let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
         if rx.is_finite() && ry.is_finite() {
-            Some([
-                (rx * 10_000.0).round() / 10_000.0,
-                (ry * 10_000.0).round() / 10_000.0,
-            ])
+            Some([round_sig12(rx), round_sig12(ry)])
         } else {
             None
         }
@@ -623,16 +612,16 @@ pub(crate) fn build_dim_item_rs(
         ),
     };
 
-    let mp = xform_pt(base.text_middle_point.x, base.text_middle_point.y).unwrap_or([0.0, 0.0]);
-    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    let (mw_x, mw_y) = crate::dimension_text_middle_wcs(base)?;
+    let mp = xform_pt(mw_x, mw_y)?;
     let resolved_dimlfac = if is_angular {
         None
     } else {
         resolve_dimlfac_rs(doc, d)
     };
     Some(DimItem {
-        x: r2(mp[0]),
-        y: r2(mp[1]),
+        x: round_sig12(mp[0]),
+        y: round_sig12(mp[1]),
         shown,
         override_txt: ov,
         measured_cad: meas_opt,
@@ -1176,7 +1165,7 @@ pub(crate) fn find_table_title_rs(texts: &[TextItem], bbox: [f64; 4], row_h: f64
         if t.cx < tx0 - tw * 0.1 || t.cx > tx1 + tw * 0.1 {
             continue;
         }
-        let is_table_kw = crate::domains::titleblock::is_table_title_keyword(s);
+        let is_table_kw = crate::cad_protocol::tb_is_table_title_keyword(s);
         if !is_table_kw && (t.cx - mid_x).abs() > tw * 0.35 {
             continue;
         }
@@ -1581,6 +1570,7 @@ pub(crate) enum DegradedReasonKind {
     DegradedSplineGeometry,
     SceneTruncated,
     LoopNodingBudgetExceeded,
+    LoopCycleStepLimitReached,
     ConicOverlayPointBudget,
     NonPlanViewport,
     PerspectiveViewport,
@@ -1602,15 +1592,17 @@ impl DegradedReasonKind {
         } else if raw.contains("scene_entity_limit_truncated")
             || raw.contains("block_depth_truncated")
             || raw.starts_with("block_cycle_refs(")
+            || raw.starts_with("minsert_grid_clamped(")
         {
             Self::SceneTruncated
         } else if raw.contains("conic_overlay_point_budget") {
             Self::ConicOverlayPointBudget
         } else if raw.contains("loop_noding_budget_exceeded")
-            || raw.contains("loop_cycle")
             || raw.contains("viewport_model_loops_incomplete")
         {
             Self::LoopNodingBudgetExceeded
+        } else if raw.contains("loop_cycle") {
+            Self::LoopCycleStepLimitReached
         } else if raw == "non_plan_viewport" {
             Self::NonPlanViewport
         } else if raw == "perspective_viewport" {
@@ -1632,6 +1624,7 @@ impl DegradedReasonKind {
             | Self::DegradedSplineGeometry
             | Self::SceneTruncated
             | Self::LoopNodingBudgetExceeded
+            | Self::LoopCycleStepLimitReached
             | Self::ConicOverlayPointBudget
             | Self::Other => DegradedScope::Scene,
         }
@@ -1655,6 +1648,7 @@ impl DegradedReasonKind {
             Self::DegradedSplineGeometry => Some("degraded_spline_geometry"),
             Self::SceneTruncated => Some("scene_truncated"),
             Self::LoopNodingBudgetExceeded => Some("loop_noding_budget_exceeded"),
+            Self::LoopCycleStepLimitReached => Some("loop_cycle_step_limit_reached"),
             Self::ConicOverlayPointBudget => Some("conic_overlay_point_budget"),
             Self::NonPlanViewport | Self::PerspectiveViewport | Self::Other => None,
         }
@@ -1670,7 +1664,8 @@ impl DegradedReasonKind {
             Self::DegradedSplineGeometry => 4,
             Self::SceneTruncated => 5,
             Self::LoopNodingBudgetExceeded => 6,
-            Self::ConicOverlayPointBudget => 7,
+            Self::LoopCycleStepLimitReached => 7,
+            Self::ConicOverlayPointBudget => 8,
             Self::NonPlanViewport | Self::PerspectiveViewport | Self::Other => 255,
         }
     }
@@ -1684,6 +1679,7 @@ impl DegradedReasonKind {
             Self::NonPlanViewport => "non_plan_viewport".to_string(),
             Self::PerspectiveViewport => "perspective_viewport".to_string(),
             Self::LoopNodingBudgetExceeded => "loop_noding_budget_exceeded".to_string(),
+            Self::LoopCycleStepLimitReached => "loop_cycle_step_limit_reached".to_string(),
             Self::ConicOverlayPointBudget => "conic_overlay_point_budget".to_string(),
             Self::MemoryBudgetExceeded => "ResourceLimitExceeded".to_string(),
             Self::DegradedSplineGeometry => "degraded_spline_geometry".to_string(),
@@ -1712,6 +1708,48 @@ pub(crate) fn append_doc_degraded_reasons(
             reasons.push(tag);
         }
     }
+    if probe.minsert_clamped_count > 0 {
+        let tag = format!("minsert_grid_clamped({})", probe.minsert_clamped_count);
+        if !reasons.iter().any(|r| r == &tag) {
+            reasons.push(tag);
+        }
+    }
+}
+
+/// Append full document & render-fidelity degradation reasons shared across `render`, `pdf`, and `svg`
+/// so render verbs report the same missing SHX fonts, invalid coordinates, and block-expansion
+/// limits as `inspect` (#7.7).
+pub(crate) fn append_render_doc_degraded_reasons(
+    reasons: &mut Vec<String>,
+    doc: &CadDocument,
+    probe: &ProbeInfo,
+    xref_status: &[fidelity_ext::XrefStatusItem],
+    shx_dir: Option<&str>,
+    cycle_refs_count: usize,
+    depth_truncated_count: usize,
+) {
+    append_doc_degraded_reasons(reasons, probe, xref_status);
+    let mut push_unique = |tag: String| {
+        if !reasons.iter().any(|r| r == &tag) {
+            reasons.push(tag);
+        }
+    };
+    if probe.invalid_entities > 0 {
+        push_unique(format!("invalid_coordinates({})", probe.invalid_entities));
+    }
+    if cycle_refs_count > 0 {
+        push_unique(format!("block_cycle_refs({cycle_refs_count})"));
+    }
+    if depth_truncated_count > 0 {
+        push_unique(format!("block_depth_truncated({depth_truncated_count})"));
+    }
+    let shx_reg = crate::render::cached_shx_registry(
+        shx_dir.filter(|s| !s.trim().is_empty()).map(std::path::Path::new),
+    );
+    let missing_shx = crate::shx_font::find_missing_shx_fonts_with_registry(doc, &shx_reg);
+    if !missing_shx.is_empty() {
+        push_unique(format!("missing_shx_fonts({})", missing_shx.len()));
+    }
 }
 
 /// Append document-level DWG failsafe-recovery and **active-scene** XREF sandbox-block
@@ -1739,6 +1777,12 @@ pub(crate) fn append_scene_doc_degraded_reasons(
     }
     if blocked_active > 0 {
         let tag = DegradedReasonKind::XrefBlockedBySandbox.format_with_count(blocked_active);
+        if !reasons.iter().any(|r| r == &tag) {
+            reasons.push(tag);
+        }
+    }
+    if probe.minsert_clamped_count > 0 {
+        let tag = format!("minsert_grid_clamped({})", probe.minsert_clamped_count);
         if !reasons.iter().any(|r| r == &tag) {
             reasons.push(tag);
         }
@@ -2144,16 +2188,28 @@ pub(crate) fn resolve_m_per_cad_with_vote(
                 );
             }
         }
-        let base_m = dimpost_m.or(note_m).unwrap_or(hm);
-        cal.confidence = if dimpost_m.is_some() || note_m.is_some() || explicit_em.is_some() {
-            "high"
+        let (base_m, scale_source, confidence) = if let Some(pm) = dimpost_m {
+            // dimpost_m already verified consistent with hm (and note_m/explicit_em when present).
+            (pm, "insunits×dimlfac_local".to_string(), "high")
+        } else if let Some(nm) = note_m {
+            if (nm - hm).abs() / hm <= 0.02 {
+                (hm, "insunits×dimlfac_local".to_string(), "high")
+            } else {
+                // Note overrides conflicting $INSUNITS: mirror Case A (medium unless corroborated
+                // by explicit unit-bearing dimension text) and report the true note source.
+                let conf = if explicit_em.is_some() { "high" } else { "medium" };
+                (nm, "note×dimlfac_local".to_string(), conf)
+            }
+        } else if explicit_em.is_some() {
+            (hm, "insunits×dimlfac_local".to_string(), "high")
         } else {
-            "medium"
+            (hm, "insunits×dimlfac_local".to_string(), "medium")
         };
+        cal.confidence = confidence;
         return (
             Some(base_m * dimlfac),
             cal_opt,
-            "insunits×dimlfac_local".to_string(),
+            scale_source,
             None,
             false,
         );

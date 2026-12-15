@@ -7,7 +7,7 @@
 
 use crate::{
     build_layer_states, compute_block_bboxes, detect_ucs_deg, dxftype_name, entity_is_visible,
-    ocs_to_wcs_xy, resolve_active_layout, rot_xy, DrawingScaleContext,
+    resolve_active_layout, rot_xy, DrawingScaleContext,
 };
 use acadrust::{CadDocument, EntityType};
 use rstar::primitives::{GeomWithData, Rectangle};
@@ -396,14 +396,9 @@ pub fn extract_arrow_attributions_from_doc(
                     }
                 }
                 EntityType::LwPolyline(lp) => {
-                    let pts: Vec<[f64; 2]> = lp
-                        .vertices
-                        .iter()
-                        .map(|v| {
-                            let (wx, wy) =
-                                ocs_to_wcs_xy(lp.normal, v.location.x, v.location.y, lp.elevation);
-                            xf_pt(wx, wy)
-                        })
+                    let pts: Vec<[f64; 2]> = crate::wcs_view::lwpolyline_vertices_wcs(lp)
+                        .into_iter()
+                        .map(|[wx, wy]| xf_pt(wx, wy))
                         .collect();
                     if pts.len() >= 2 {
                         for win in pts.windows(2) {
@@ -421,14 +416,9 @@ pub fn extract_arrow_attributions_from_doc(
                     }
                 }
                 EntityType::Polyline2D(p2) => {
-                    let pts: Vec<[f64; 2]> = p2
-                        .vertices
-                        .iter()
-                        .map(|v| {
-                            let (wx, wy) =
-                                ocs_to_wcs_xy(p2.normal, v.location.x, v.location.y, p2.elevation);
-                            xf_pt(wx, wy)
-                        })
+                    let pts: Vec<[f64; 2]> = crate::wcs_view::polyline2d_vertices_wcs(p2)
+                        .into_iter()
+                        .map(|[wx, wy]| xf_pt(wx, wy))
                         .collect();
                     let closed = p2.flags.is_closed();
                     if pts.len() >= 2 {
@@ -447,8 +437,7 @@ pub fn extract_arrow_attributions_from_doc(
                     }
                 }
                 EntityType::Circle(c) => {
-                    let (cx, cy) = ocs_to_wcs_xy(c.normal, c.center.x, c.center.y, c.center.z);
-                    let r = c.radius.abs();
+                    let ([cx, cy], r) = crate::wcs_view::circle_wcs(c);
                     if r > 1e-6 {
                         if uniform_pos {
                             let center = xf_pt(cx, cy);
@@ -471,12 +460,12 @@ pub fn extract_arrow_attributions_from_doc(
                     }
                 }
                 EntityType::Arc(a) => {
-                    let (cx, cy) = ocs_to_wcs_xy(a.normal, a.center.x, a.center.y, a.center.z);
-                    let r = a.radius.abs();
-                    if r > 1e-6 {
-                        if uniform_pos {
-                            let center = xf_pt(cx, cy);
-                            let r_w = r * 0.5 * (col_x + col_y);
+                    let w_arc = crate::wcs_view::arc_wcs(a);
+                    if w_arc.radius > 1e-6 {
+                        if uniform_pos && w_arc.wcs_angles.is_some() {
+                            let (w_sa, w_ea) = w_arc.wcs_angles.unwrap();
+                            let center = xf_pt(w_arc.center[0], w_arc.center[1]);
+                            let r_w = w_arc.radius * 0.5 * (col_x + col_y);
                             if r_w > 1e-6 {
                                 let extra_rot = mat_rot + if do_rot { rad } else { 0.0 };
                                 emit_shape(
@@ -488,29 +477,20 @@ pub fn extract_arrow_attributions_from_doc(
                                     TargetShape::Arc(
                                         center,
                                         r_w,
-                                        a.start_angle + extra_rot,
-                                        a.end_angle + extra_rot,
+                                        w_sa + extra_rot,
+                                        w_ea + extra_rot,
                                     ),
                                 );
                             }
                         } else {
-                            let tau = std::f64::consts::TAU;
-                            let mut sweep = (a.end_angle - a.start_angle).rem_euclid(tau);
-                            if sweep <= 1e-9 {
-                                sweep = tau;
-                            }
-                            let n = ((sweep.to_degrees() / 15.0).ceil() as usize).clamp(4, 24);
-                            let mut prev = xf_pt(
-                                cx + r * a.start_angle.cos(),
-                                cy + r * a.start_angle.sin(),
-                            );
-                            for k in 1..=n {
-                                let ang = a.start_angle + sweep * (k as f64) / (n as f64);
-                                let cur_p = xf_pt(cx + r * ang.cos(), cy + r * ang.sin());
-                                if (cur_p[0] - prev[0]).hypot(cur_p[1] - prev[1]) > 1e-6 {
-                                    emit_shape(top_handle, top_layer, targets, nodes, acc_bb, TargetShape::Segment(prev, cur_p));
+                            let pts: Vec<[f64; 2]> = crate::wcs_view::sample_arc_wcs(a, 4, 24)
+                                .into_iter()
+                                .map(|[px, py]| xf_pt(px, py))
+                                .collect();
+                            for win in pts.windows(2) {
+                                if (win[1][0] - win[0][0]).hypot(win[1][1] - win[0][1]) > 1e-6 {
+                                    emit_shape(top_handle, top_layer, targets, nodes, acc_bb, TargetShape::Segment(win[0], win[1]));
                                 }
-                                prev = cur_p;
                             }
                         }
                     }
@@ -572,14 +552,9 @@ pub fn extract_arrow_attributions_from_doc(
                 }
             }
             EntityType::LwPolyline(lp) => {
-                let pts: Vec<[f64; 2]> = lp
-                    .vertices
-                    .iter()
-                    .map(|v| {
-                        let (wx, wy) =
-                            ocs_to_wcs_xy(lp.normal, v.location.x, v.location.y, lp.elevation);
-                        xf(wx, wy)
-                    })
+                let pts: Vec<[f64; 2]> = crate::wcs_view::lwpolyline_vertices_wcs(lp)
+                    .into_iter()
+                    .map(|[wx, wy]| xf(wx, wy))
                     .collect();
                 if pts.len() >= 2 {
                     let is_open_short_leader = !lp.is_closed && pts.len() <= 3;
@@ -621,14 +596,9 @@ pub fn extract_arrow_attributions_from_doc(
                 }
             }
             EntityType::Polyline2D(p2) => {
-                let pts: Vec<[f64; 2]> = p2
-                    .vertices
-                    .iter()
-                    .map(|v| {
-                        let (wx, wy) =
-                            ocs_to_wcs_xy(p2.normal, v.location.x, v.location.y, p2.elevation);
-                        xf(wx, wy)
-                    })
+                let pts: Vec<[f64; 2]> = crate::wcs_view::polyline2d_vertices_wcs(p2)
+                    .into_iter()
+                    .map(|[wx, wy]| xf(wx, wy))
                     .collect();
                 let closed = p2.flags.is_closed();
                 if pts.len() >= 2 {
@@ -671,9 +641,8 @@ pub fn extract_arrow_attributions_from_doc(
                 }
             }
             EntityType::Circle(c) => {
-                let (wx, wy) = ocs_to_wcs_xy(c.normal, c.center.x, c.center.y, c.center.z);
+                let ([wx, wy], r) = crate::wcs_view::circle_wcs(c);
                 let center = xf(wx, wy);
-                let r = c.radius.abs();
                 if r > 1e-6 {
                     push_target(
                         &mut targets,
@@ -686,20 +655,39 @@ pub fn extract_arrow_attributions_from_doc(
                 }
             }
             EntityType::Arc(a) => {
-                let (wx, wy) = ocs_to_wcs_xy(a.normal, a.center.x, a.center.y, a.center.z);
-                let center = xf(wx, wy);
-                let r = a.radius.abs();
+                let w_arc = crate::wcs_view::arc_wcs(a);
+                let center = xf(w_arc.center[0], w_arc.center[1]);
+                let r = w_arc.radius;
                 if r > 1e-6 {
-                    let sa = if do_rot { a.start_angle + rad } else { a.start_angle };
-                    let ea = if do_rot { a.end_angle + rad } else { a.end_angle };
-                    push_target(
-                        &mut targets,
-                        &mut target_nodes,
-                        &handle,
-                        etype,
-                        &layer,
-                        TargetShape::Arc(center, r, sa, ea),
-                    );
+                    if let Some((w_sa, w_ea)) = w_arc.wcs_angles {
+                        let sa = if do_rot { w_sa + rad } else { w_sa };
+                        let ea = if do_rot { w_ea + rad } else { w_ea };
+                        push_target(
+                            &mut targets,
+                            &mut target_nodes,
+                            &handle,
+                            etype,
+                            &layer,
+                            TargetShape::Arc(center, r, sa, ea),
+                        );
+                    } else {
+                        let pts: Vec<[f64; 2]> = crate::wcs_view::sample_arc_wcs(a, 4, 24)
+                            .into_iter()
+                            .map(|[px, py]| xf(px, py))
+                            .collect();
+                        for win in pts.windows(2) {
+                            if (win[1][0] - win[0][0]).hypot(win[1][1] - win[0][1]) > 1e-6 {
+                                push_target(
+                                    &mut targets,
+                                    &mut target_nodes,
+                                    &handle,
+                                    etype,
+                                    &layer,
+                                    TargetShape::Segment(win[0], win[1]),
+                                );
+                            }
+                        }
+                    }
                 }
             }
             other if cad_kernel::is_insert(other) => {
@@ -743,11 +731,12 @@ pub fn extract_arrow_attributions_from_doc(
                         let txt = decode_ctx.extract_attrib_text(doc, att, "").trim().to_string();
                         if !txt.is_empty() {
                             let h = att.height.abs().max(scale_ctx.median_text_h * 0.5).max(1e-3);
+                            let [ax, ay] = crate::wcs_view::attrib_anchor_wcs_2d(att);
                             texts.push(TextEntry {
                                 handle: format!("{:X}", att.common.handle.value()),
                                 approx_width: text_approx_width(&txt, h),
                                 text: txt,
-                                xy: xf(att.insertion_point.x, att.insertion_point.y),
+                                xy: xf(ax, ay),
                                 height: h,
                             });
                         }
@@ -755,11 +744,12 @@ pub fn extract_arrow_attributions_from_doc(
                 }
             }
             EntityType::Solid(so) => {
+                let raw_pts = crate::wcs_view::solid_corners_wcs(so);
                 let pts = [
-                    xf(so.first_corner.x, so.first_corner.y),
-                    xf(so.second_corner.x, so.second_corner.y),
-                    xf(so.third_corner.x, so.third_corner.y),
-                    xf(so.fourth_corner.x, so.fourth_corner.y),
+                    xf(raw_pts[0][0], raw_pts[0][1]),
+                    xf(raw_pts[1][0], raw_pts[1][1]),
+                    xf(raw_pts[2][0], raw_pts[2][1]),
+                    xf(raw_pts[3][0], raw_pts[3][1]),
                 ];
                 if let Some((tip, base_mid, length)) = detect_solid_arrowhead(pts) {
                     solid_heads.push(SolidArrowHead {
@@ -774,11 +764,12 @@ pub fn extract_arrow_attributions_from_doc(
                 let txt = decode_ctx.decode_text(&t.value, "").trim().to_string();
                 if !txt.is_empty() {
                     let h = t.height.abs().max(scale_ctx.median_text_h * 0.5).max(1e-3);
+                    let [tx, ty] = crate::wcs_view::text_insertion_wcs(t);
                     texts.push(TextEntry {
                         handle,
                         approx_width: text_approx_width(&txt, h),
                         text: txt,
-                        xy: xf(t.insertion_point.x, t.insertion_point.y),
+                        xy: xf(tx, ty),
                         height: h,
                     });
                 }
@@ -787,17 +778,21 @@ pub fn extract_arrow_attributions_from_doc(
                 let txt = decode_ctx.strip_mtext(&m.value, "").trim().to_string();
                 if !txt.is_empty() {
                     let h = m.height.abs().max(scale_ctx.median_text_h * 0.5).max(1e-3);
+                    let [mx, my] = crate::wcs_view::mtext_anchor_wcs(m);
                     texts.push(TextEntry {
                         handle,
                         approx_width: text_approx_width(&txt, h),
                         text: txt,
-                        xy: xf(m.insertion_point.x, m.insertion_point.y),
+                        xy: xf(mx, my),
                         height: h,
                     });
                 }
             }
             EntityType::Leader(ld) => {
-                let pts: Vec<[f64; 2]> = ld.vertices.iter().map(|v| xf(v.x, v.y)).collect();
+                let pts: Vec<[f64; 2]> = crate::wcs_view::leader_vertices_wcs(ld)
+                    .into_iter()
+                    .map(|[vx, vy]| xf(vx, vy))
+                    .collect();
                 if pts.len() >= 2 {
                     native_leaders.push((handle, pts));
                 }
