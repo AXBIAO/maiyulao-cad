@@ -13,6 +13,17 @@ fn same_geometry(doc: &CadDocument, read: &CadDocument, a: &EntityType, b: &Enti
             && near(x.y_scale(), y.y_scale());
     }
     match (a, b) {
+        (Ellipse(_), Ellipse(_)) | (Hatch(_), Hatch(_)) | (Spline(_), Spline(_)) => {
+            crate::writeback::same_geometry_payload(a, b)
+        }
+        (Viewport(x), Viewport(y)) => {
+            x.id == y.id
+                && pt(x.center, y.center)
+                && near(x.width, y.width)
+                && near(x.height, y.height)
+                && pt(x.view_center, y.view_center)
+                && near(x.view_height, y.view_height)
+        }
         (Line(x), Line(y)) => pt(x.start, y.start) && pt(x.end, y.end),
         (Circle(x), Circle(y)) => pt(x.center, y.center) && near(x.radius, y.radius),
         (Arc(x), Arc(y)) => {
@@ -43,6 +54,7 @@ fn same_geometry(doc: &CadDocument, read: &CadDocument, a: &EntityType, b: &Enti
                     .get(&x.base.block_name)
                     .zip(read.block_records.get(&y.base.block_name))
                     .is_some_and(|(a, b)| a.handle == b.handle)
+                    && x.base.style_name == y.base.style_name
                     && pt(x.base.text_middle_point, y.base.text_middle_point)
                     && pt(x.first_point, y.first_point)
                     && pt(x.second_point, y.second_point)
@@ -55,6 +67,9 @@ fn same_geometry(doc: &CadDocument, read: &CadDocument, a: &EntityType, b: &Enti
             x.value == y.value
                 && pt(x.insertion_point, y.insertion_point)
                 && near(x.height, y.height)
+                && near(x.rectangle_width, y.rectangle_width)
+                && near((x.rotation - y.rotation).sin(), 0.)
+                && (x.rotation - y.rotation).cos() > 0.
         }
         (Solid(x), Solid(y)) => {
             pt(x.first_corner, y.first_corner)
@@ -76,6 +91,7 @@ pub(super) fn verify(doc: &CadDocument, read: &CadDocument) -> Result<(), String
     {
         return Err("Drawing readback changed version, units or layers".into());
     }
+    verify_settings(doc, read)?;
     let by_handle: std::collections::HashMap<_, _> =
         read.block_records.iter().map(|b| (b.handle, b)).collect();
     for block in doc
@@ -110,6 +126,56 @@ pub(super) fn verify(doc: &CadDocument, read: &CadDocument) -> Result<(), String
                     block.name
                 ));
             }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn verify_settings(doc: &CadDocument, read: &CadDocument) -> Result<(), String> {
+    use acadrust::objects::ObjectType;
+    let near = |a: f64, b: f64| (a - b).abs() <= 1e-12 * a.abs().max(b.abs()).max(1.);
+    for style in doc.dim_styles.iter() {
+        let saved = read
+            .dim_styles
+            .get(&style.name)
+            .ok_or("missing dimension style")?;
+        if !near(style.dimtxt, saved.dimtxt)
+            || !near(style.dimasz, saved.dimasz)
+            || style.dimdec != saved.dimdec
+        {
+            return Err(format!("dimension style changed: {}", style.name));
+        }
+    }
+    for obj in doc.objects.values() {
+        if let ObjectType::Layout(l) = obj {
+            if l.viewports.is_empty() {
+                continue;
+            }
+            let saved = read
+                .objects
+                .values()
+                .find_map(|o| match o {
+                    ObjectType::Layout(v) if v.name == l.name => Some(v),
+                    _ => None,
+                })
+                .ok_or("layout missing")?;
+            if !near(l.paper_width, saved.paper_width)
+                || !near(l.paper_height, saved.paper_height)
+                || l.block_record != saved.block_record
+            {
+                return Err(format!("layout settings changed: {}", l.name));
+            }
+        }
+    }
+    for e in doc
+        .entities()
+        .filter(|e| matches!(e, EntityType::Viewport(_)))
+    {
+        let saved = read
+            .get_entity(e.common().handle)
+            .ok_or("viewport missing")?;
+        if !same_geometry(doc, read, e, saved) {
+            return Err("viewport changed".into());
         }
     }
     Ok(())

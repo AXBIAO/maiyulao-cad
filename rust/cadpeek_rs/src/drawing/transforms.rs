@@ -1,6 +1,7 @@
 //! Native operations never write flattened geometry back to the document.
-use super::schema::Point;
+use super::{entities::point, schema::Point};
 use crate::expander::{as_insert_mut, resolve_insert_block};
+use acadrust::{types::Transform, EntityType};
 use acadrust::{CadDocument, Handle, Vector3};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -14,100 +15,279 @@ pub(super) enum Operation {
         block: String,
         delta: Point,
     },
+    Move {
+        handle_hex: String,
+        etype: String,
+        block: Option<String>,
+        delta: Point,
+    },
+    Copy {
+        handle_hex: String,
+        etype: String,
+        block: Option<String>,
+        delta: Point,
+    },
+    Rotate {
+        handle_hex: String,
+        etype: String,
+        block: Option<String>,
+        center: Point,
+        angle_deg: f64,
+    },
+    Scale {
+        handle_hex: String,
+        etype: String,
+        block: Option<String>,
+        center: Point,
+        factor: f64,
+    },
+    Delete {
+        handle_hex: String,
+        etype: String,
+        block: Option<String>,
+    },
 }
 
-pub(super) struct Move {
+pub(super) struct Change {
     handle: Handle,
-    from: Vector3,
-    to: Vector3,
+    action: Operation,
 }
 
-impl Move {
-    pub(super) fn resolve(
-        doc: &CadDocument,
-        operation: Operation,
-        seen: &mut HashSet<Handle>,
-    ) -> Result<Self, String> {
-        let Operation::MoveInsert {
-            handle_hex,
-            block,
-            delta: [dx, dy],
-        } = operation;
-        if handle_hex.is_empty()
-            || handle_hex.len() > 16
-            || !handle_hex.bytes().all(|c| c.is_ascii_hexdigit())
-        {
-            return Err("invalid hexadecimal handle".into());
+impl Operation {
+    fn target(&self) -> (&str, &str, Option<&str>) {
+        use Operation::*;
+        match self {
+            MoveInsert {
+                handle_hex, block, ..
+            } => (handle_hex, "INSERT", Some(block)),
+            Move {
+                handle_hex,
+                etype,
+                block,
+                ..
+            }
+            | Copy {
+                handle_hex,
+                etype,
+                block,
+                ..
+            }
+            | Rotate {
+                handle_hex,
+                etype,
+                block,
+                ..
+            }
+            | Scale {
+                handle_hex,
+                etype,
+                block,
+                ..
+            }
+            | Delete {
+                handle_hex,
+                etype,
+                block,
+            } => (handle_hex, etype, block.as_deref()),
         }
-        let h = Handle::new(u64::from_str_radix(&handle_hex, 16).map_err(|_| "invalid handle")?);
-        if h.is_null() || !seen.insert(h) {
-            return Err("null or repeated handle".into());
-        }
-        let entity = doc.get_entity(h).ok_or("unknown entity")?;
-        let ins = cad_kernel::as_insert(entity).ok_or("expected INSERT")?;
-        let owner = doc
+    }
+    fn matrix(&self) -> Result<Option<Transform>, String> {
+        use Operation::*;
+        Ok(Some(match *self {
+            MoveInsert { delta, .. } | Move { delta, .. } | Copy { delta, .. }
+                if delta != [0., 0.] =>
+            {
+                Transform::from_translation(point(delta))
+            }
+            Rotate {
+                angle_deg, center, ..
+            } if angle_deg % 360. != 0. => Transform::from_rotation_with_origin(
+                Vector3::UNIT_Z,
+                (angle_deg % 360.).to_radians(),
+                point(center),
+            ),
+            Scale { factor, center, .. } if factor > 0. && factor != 1. => {
+                Transform::from_scaling_with_origin(
+                    Vector3::new(factor, factor, factor),
+                    point(center),
+                )
+            }
+            Delete { .. } => return Ok(None),
+            _ => {
+                return Err(
+                    "expected nonzero displacement, rotation or positive non-unit scale".into(),
+                )
+            }
+        }))
+    }
+}
+fn validate(
+    doc: &CadDocument,
+    e: &EntityType,
+    etype: &str,
+    block: Option<&str>,
+) -> Result<(), String> {
+    let c = e.common();
+    if c.owner_handle
+        != doc
             .block_records
             .get("*Model_Space")
-            .ok_or("missing Model")?;
-        if ins.common.owner_handle != owner.handle || ins.block_name != block {
-            return Err("expected a top-level Model INSERT with the exact raw block name".into());
-        }
+            .ok_or("missing Model")?
+            .handle
+        || c.xdictionary_handle.is_some()
+        || !c.reactors.is_empty()
+        || doc.layers.get(&c.layer).is_none_or(|l| l.is_locked())
+    {
+        return Err("expected an unlocked independent top-level Model entity".into());
+    }
+    if let Some(ins) = cad_kernel::as_insert(e) {
         let br = resolve_insert_block(doc, ins).ok_or("missing block definition")?;
-        if br.is_anonymous()
+        if etype != "INSERT"
+            || block != Some(ins.block_name.as_str())
+            || br.is_anonymous()
             || crate::fidelity_ext::is_xref_block(br)
             || doc.is_dynamic_block(br.handle)
             || ins.is_minsert()
             || ins.has_attributes()
             || ins.normal != Vector3::UNIT_Z
-            || ins.common.xdictionary_handle.is_some()
-            || !ins.common.reactors.is_empty()
-            || doc
-                .layers
-                .get(&ins.common.layer)
-                .is_none_or(|l| l.is_locked())
         {
-            return Err("unsupported linked, array, attributed, non-XY or locked INSERT".into());
+            return Err(
+                "expected a static XY INSERT with exact block name and no attributes or array"
+                    .into(),
+            );
         }
-        let from = ins.insert_point;
-        let to = Vector3::new(from.x + dx, from.y + dy, from.z);
-        if !to.x.is_finite()
-            || !to.y.is_finite()
-            || !to.z.is_finite()
-            || (dx == 0. && dy == 0.)
-            || (dx != 0. && from.x == to.x)
-            || (dy != 0. && from.y == to.y)
-        {
-            return Err("delta must be finite, representable and nonzero".into());
-        }
-        Ok(Self {
-            handle: h,
-            from,
-            to,
-        })
+        return Ok(());
     }
-
+    let valid = match e {
+        EntityType::Line(v) => v.normal == Vector3::UNIT_Z && v.start.z == 0. && v.end.z == 0.,
+        EntityType::LwPolyline(v) => v.normal == Vector3::UNIT_Z && v.elevation == 0.,
+        EntityType::Circle(v) => v.normal == Vector3::UNIT_Z && v.center.z == 0.,
+        EntityType::Arc(v) => v.normal == Vector3::UNIT_Z && v.center.z == 0.,
+        EntityType::Text(v) => v.normal == Vector3::UNIT_Z && v.insertion_point.z == 0.,
+        EntityType::Ellipse(v) => {
+            v.normal == Vector3::UNIT_Z && v.center.z == 0. && v.major_axis.z == 0.
+        }
+        EntityType::MText(v) => v.normal == Vector3::UNIT_Z && v.insertion_point.z == 0.,
+        EntityType::Spline(v) => v
+            .control_points
+            .iter()
+            .chain(&v.fit_points)
+            .all(|p| p.z == 0.),
+        EntityType::Hatch(v) => {
+            v.normal == Vector3::UNIT_Z
+                && v.elevation == 0.
+                && v.is_solid
+                && !v.is_associative
+                && v.paths.iter().all(|p| p.boundary_handles.is_empty())
+        }
+        _ => false,
+    };
+    if !valid || block.is_some() || e.as_entity().entity_type() != etype {
+        return Err("unsupported XY entity or incorrect etype".into());
+    }
+    Ok(())
+}
+impl Change {
+    pub(super) fn legacy(&self) -> bool {
+        matches!(self.action, Operation::MoveInsert { .. })
+    }
+    pub(super) fn resolve(
+        doc: &CadDocument,
+        action: Operation,
+        seen: &mut HashSet<Handle>,
+    ) -> Result<Self, String> {
+        let (hex, etype, block) = action.target();
+        if hex.is_empty() || hex.len() > 16 || !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err("invalid hexadecimal handle".into());
+        }
+        let handle = Handle::new(u64::from_str_radix(hex, 16).map_err(|_| "invalid handle")?);
+        if handle.is_null() || !seen.insert(handle) {
+            return Err("null or repeated handle".into());
+        }
+        let entity = doc.get_entity(handle).ok_or("unknown entity")?;
+        validate(doc, entity, etype, block)?;
+        action.matrix()?;
+        Ok(Self { handle, action })
+    }
     pub(super) fn apply(&self, doc: &mut CadDocument) -> Result<Value, String> {
-        let ins = doc
-            .get_entity_mut(self.handle)
-            .and_then(as_insert_mut)
-            .ok_or("lost INSERT during transaction")?;
-        ins.insert_point = self.to;
-        Ok(
-            json!({"op":"move_insert","handle_hex":format!("{:X}",self.handle.value()),
-            "block":ins.block_name,"from":[self.from.x,self.from.y],"to":[self.to.x,self.to.y]}),
-        )
-    }
-
-    pub(super) fn verify(&self, doc: &CadDocument) -> Result<(), String> {
-        let p = doc
-            .get_entity(self.handle)
-            .and_then(cad_kernel::as_insert)
-            .ok_or("missing moved INSERT")?
-            .insert_point;
-        if (self.from.x != self.to.x && p.x == self.from.x)
-            || (self.from.y != self.to.y && p.y == self.from.y)
+        use Operation::*;
+        let (_, etype, _) = self.action.target();
+        let hex = format!("{:X}", self.handle.value());
+        let Some(matrix) = self.action.matrix()? else {
+            doc.remove_entity(self.handle)
+                .ok_or("missing delete target")?;
+            return Ok(json!({"op":"delete","handle_hex":hex,"etype":etype}));
+        };
+        let old = doc.get_entity(self.handle).ok_or("missing source")?;
+        let mut next = old.clone();
+        next.apply_transform(&matrix);
+        if crate::text_decode::entity_has_invalid_coords(&next)
+            || crate::writeback::same_geometry_payload(old, &next)
         {
-            return Err("LOSSY_WRITE_REFUSED: move lost at output precision".into());
+            return Err("geometry unchanged or beyond coordinate precision".into());
+        }
+        let mut result = match self.action {
+            Copy { delta, .. } => json!({"op":"copy","delta":delta}),
+            Move { delta, .. } | MoveInsert { delta, .. } => json!({"op":"move","delta":delta}),
+            Rotate {
+                center, angle_deg, ..
+            } => json!({"op":"rotate","center":center,"angle_deg":angle_deg}),
+            Scale { center, factor, .. } => json!({"op":"scale","center":center,"factor":factor}),
+            Delete { .. } => unreachable!(),
+        };
+        result["handle_hex"] = json!(hex);
+        result["etype"] = json!(etype);
+        if let Some(ins) = cad_kernel::as_insert(old) {
+            let p = ins.insert_point;
+            let q = as_insert_mut(&mut next).ok_or("lost INSERT")?.insert_point;
+            if !q.x.is_finite() || !q.y.is_finite() || !q.z.is_finite() {
+                return Err("invalid coordinates".into());
+            }
+            if let MoveInsert { delta, .. } | Move { delta, .. } | Copy { delta, .. } = self.action
+            {
+                if (delta[0] != 0. && p.x == q.x) || (delta[1] != 0. && p.y == q.y) {
+                    return Err("unrepresentable displacement".into());
+                }
+                // Translation preserves signed scales and the original angle representation.
+                let moved = as_insert_mut(&mut next).ok_or("missing reference")?;
+                let common = moved.common.clone();
+                *moved = ins.clone();
+                moved.common = common;
+                moved.insert_point = q;
+            }
+            if self.legacy() {
+                result = json!({"op":"move_insert","handle_hex":hex,"block":ins.block_name,"from":[p.x,p.y],"to":[q.x,q.y]})
+            }
+        }
+        if matches!(self.action, Copy { .. }) {
+            next.common_mut().handle = Handle::NULL;
+            let h = doc.add_entity(next).map_err(|e| e.to_string())?;
+            result["new_handle_hex"] = json!(format!("{:X}", h.value()));
+        } else {
+            *doc.get_entity_mut(self.handle).ok_or("lost target")? = next;
+        }
+        Ok(result)
+    }
+    pub(super) fn verify(&self, original: &CadDocument, read: &CadDocument) -> Result<(), String> {
+        if matches!(self.action, Operation::Delete { .. }) && read.get_entity(self.handle).is_some()
+        {
+            return Err("LOSSY_WRITE_REFUSED: delete lost".into());
+        }
+        if let Operation::MoveInsert { delta, .. } | Operation::Move { delta, .. } = self.action {
+            if let Some(i) = original
+                .get_entity(self.handle)
+                .and_then(cad_kernel::as_insert)
+            {
+                let p = i.insert_point;
+                let q = read
+                    .get_entity(self.handle)
+                    .and_then(cad_kernel::as_insert)
+                    .ok_or("missing insert")?
+                    .insert_point;
+                if (delta[0] != 0. && p.x == q.x) || (delta[1] != 0. && p.y == q.y) {
+                    return Err("LOSSY_WRITE_REFUSED: move lost at output precision".into());
+                }
+            }
         }
         Ok(())
     }

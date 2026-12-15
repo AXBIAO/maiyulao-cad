@@ -154,7 +154,42 @@ pub(super) fn add_item(
             }
             insert_entity(reference)
         }
+        Ellipse {
+            center,
+            major_axis,
+            ratio,
+        } => super::curves::ellipse(center, major_axis, ratio)?,
+        Spline {
+            degree,
+            control_points,
+        } => super::curves::spline(degree, control_points)?,
+        Hatch { points, holes } => super::curves::hatch(points, holes)?,
+        Mtext {
+            at,
+            value,
+            height,
+            width,
+            rotation_deg,
+        } => {
+            if value.trim().is_empty()
+                || value.encode_utf16().count() > 16384
+                || value.chars().any(|c| c.is_control() && c != '\n')
+            {
+                return Err("invalid multiline text".into());
+            }
+            let content = value
+                .replace('\\', "\\\\")
+                .replace('{', "\\{")
+                .replace('}', "\\}")
+                .replace('\n', "\\P");
+            let mut m = acadrust::entities::MText::with_value(content, point(at))
+                .with_height(positive(height, "height")?)
+                .with_width(positive(width, "width")?);
+            m.rotation = rotation_deg.rem_euclid(360.).to_radians();
+            EntityType::MText(Box::new(m))
+        }
         Dimension {
+            style,
             from,
             to,
             axis,
@@ -163,7 +198,16 @@ pub(super) fn add_item(
             if owner.is_some() {
                 return Err("dimensions must be in Model".into());
             }
-            dimension(doc, from, to, axis, offset, index, &layer)?
+            dimension(
+                doc,
+                from,
+                to,
+                axis,
+                offset,
+                index,
+                &layer,
+                style.as_deref().unwrap_or("Standard"),
+            )?
         }
     };
     e.common_mut().layer = layer;

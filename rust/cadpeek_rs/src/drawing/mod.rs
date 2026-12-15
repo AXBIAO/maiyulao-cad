@@ -1,17 +1,19 @@
 //! Model-space drawing commands shared by CLI, MCP and PyO3.
+mod curves;
 mod dimensions;
 mod document;
 mod entities;
+mod layouts;
 mod schema;
 mod transaction;
 mod transforms;
 mod validation;
-pub use transaction::edit;
 use document::build;
 use schema::Drawing;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{io::Read, path::Path};
+pub use transaction::edit;
 
 pub fn create_from_file(input: &str, out: &str) -> Result<Value, String> {
     create(&read_spec(input)?, out)
@@ -62,6 +64,8 @@ pub fn create(spec: &Value, out: &str) -> Result<Value, String> {
     let result = json!({
         "ok":true, "mode":"create", "out_path":out, "format":format, "units":drawing.units,
         "entities_created":drawing.entities.len(), "blocks_created":drawing.blocks.len(),
+        "dimension_styles_created":drawing.dimension_styles.len(),"layouts_created":drawing.layouts.len(),
+        "viewports_created":drawing.layouts.iter().map(|l|l.viewports.len()).sum::<usize>(),
         "layers_created":drawing.layers.len(), "readback_verified":true
     });
     let doc = build(drawing).map_err(|e| format!("InvalidArgs: {e}"))?;

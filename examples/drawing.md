@@ -74,9 +74,32 @@ maiyulao-cad render moved-cli.dwg --bbox 3310,-250,5710,1310 -o door.jpg --max-p
 
 For MCP, call `cad_query` with `file`, `instances: true` and `layout: "Model"`. Pass the specification as the inline `edit` argument of `cad_annotate` with `file` and a fresh `out` of the same format. See `schema annotate` for `edit_schema`.
 
-Use 1–1,024 distinct top-level Model INSERT handles per request. Supply a nonzero world XY displacement in drawing units. Disable automatic UCS rotation when deriving a displacement from query coordinates. Nested, dynamic, array, attributed, linked, tilted and locked targets are unsupported, as are drawings with external references. A stale snapshot or a failed operation stops the batch before publication. Re-query after an input change.
+For the legacy move_insert operation, use 1–1,024 distinct top-level Model INSERT handles per request. Supply a nonzero world XY displacement in drawing units. Disable automatic UCS rotation when deriving a displacement from query coordinates. Nested, dynamic, array, attributed, linked, tilted and locked targets are unsupported, as are drawings with external references. A stale snapshot or a failed operation stops the batch before publication. Re-query after an input change.
 
 Check `changes` and `readback_verified`, then inspect the rendered result. The writer checks selected native properties after reopening the file. This check cannot certify every third-party CAD property or design constraint. The example deliberately leaves the wall opening in place. With `associations_updated: false`, the moved door no longer fits that opening. Review the surrounding geometry before using the result.
+
+## Edit multiple native entities
+
+Use `query --layout Model --no-rotate --json` for primitive handles or `--instances` for inserts. Choose source document 0 and an empty block path for model primitives. Each request accepts up to 1,024 distinct handles from one snapshot. Include the exact `etype` and `handle_hex` for each operation. For INSERT also supply `block` from `raw_block_name`. Use the same spec for CLI, MCP and Python.
+
+| Operation | Additional fields | Result |
+| --- | --- | --- |
+| move | delta | Translate in world XY |
+| copy | delta | Keep the source and return new_handle_hex |
+| rotate | center, angle_deg | Rotate counterclockwise about center |
+| scale | center, factor | Uniform positive scale about center |
+| delete | none | Remove the selected entity from the new file |
+
+The supported independent Model types are LINE, LWPOLYLINE (including rectangles), ARC, CIRCLE, ELLIPSE, SPLINE, TEXT, MTEXT, non-associative solid HATCH and static INSERT. Changes that produce no representable difference are refused. Re-query the new file to perform another operation on the same handle. Dimensions and viewport entities are excluded from these transforms.
+
+## Draw a detail sheet
+
+```sh
+maiyulao-cad annotate --create examples/detail-sheet.json -o detail.dwg --json
+maiyulao-cad render detail.dwg --layout "Detail Sheet" -o detail.jpg --max-px 880
+```
+
+The [sample](detail-sheet.json) defines a named dimension style in `dimension_styles` with `name`, `text_height`, optional `arrow_size` and `decimals` (0–8). Choose it via `style` on a dimension. Each `layouts` entry sets a name, `paper_mm` width and height, and one or more rectangular viewports. In a viewport, `center` and `size` are paper millimetres. The `view_center` and `view_height` are model coordinates and model height in drawing units. The writer maintains an overall paper viewport and assigns the visible views IDs starting at 2. Layout1 is the default CAD sheet and can be configured by name. Limits are 128 styles, 64 requested layouts and 256 user viewports per drawing.
 
 ## Geometry
 
@@ -91,6 +114,10 @@ Set `units` to `mm`, `cm`, `m`, `in` or `ft`. Points use Model XY coordinates in
 | arc | center, radius, start_deg, end_deg | Counterclockwise sweep, less than a full turn |
 | text | at, value, height | Single line, optional rotation_deg |
 | insert | at, block | Optional rotation_deg and positive uniform scale |
+| ellipse | center, major_axis, ratio | Semi-major vector from center, minor/major ratio in (0, 1] |
+| spline | degree, control_points | Clamped spline of degree 1–10, degree + 1 to 4096 control points |
+| hatch | points | Solid polygon, optional holes as an array of interior rings. Omit repeated closing vertices. Up to 4096 vertices and 256 holes |
+| mtext | at, value, height, width | Plain text with JSON newline escapes, optional rotation_deg |
 | dimension | from, to, axis, offset | For x, dimension line y = from.y + offset. For y, line x = from.x + offset |
 
 Define reusable blocks in `blocks` with `name` and a nonempty `entities` list relative to [0,0]. Put inserts and dimensions directly in the top-level `entities`. Dimensions are editable linear entities with cached display geometry. They have no associative constraint to other entities. Set `dimension_height` in drawing units to control the label size.

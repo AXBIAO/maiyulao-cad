@@ -94,9 +94,15 @@ Check `maiyulao-cad schema annotate` for `drawing_schema`. Use `annotate --creat
 
 Use explicit units and confirmed measurements. Ask for missing design dimensions before claiming site accuracy. Keep area outlines on a dedicated layer. Verify `readback_verified`, render a preview and run `measure --loops --layer AREA` if the outline is on AREA. Never infer real-world accuracy from dimensions generated from the same coordinates. Choose a fresh output path for each revision.
 
+### Edit independent Model entities
+
+Use `query --layout Model --no-rotate --json` for top-level native geometry. Choose items with an empty block path and source document 0. In one snapshot, specify each handle once. The operations `move` and `copy` take delta, `rotate` takes center and angle_deg, `scale` takes center and a positive factor, and `delete` needs only the target. Each target requires handle_hex and etype. Add block for INSERT. Use changes[].new_handle_hex for a copied entity and query the new output for the next snapshot. The supported types and fields appear in `schema annotate`.
+
+For new drawings use ellipse, spline, solid hatch with optional holes, mtext, dimension_styles and layouts with rectangular viewports. Paper sizes, viewport centers and sizes use millimetres. View centers and view heights use model units. Render each requested layout by name.
+
 ### Move an existing block reference
 
-Query `--instances --layout Model --no-rotate --json` first. Match a unique placement by position, space and raw block name. Use the returned `snapshot_version` and an `operations` array of `{"op":"move_insert","handle_hex":"<handle_hex>","block":"<raw_block_name>","delta":[300,0]}` with the requested world XY displacement in drawing units. Check `schema annotate` for `edit_schema`. Use `annotate source.dwg --edit moves.json -o moved.dwg --json` or pass only `file`, inline `edit` and a fresh same-format `out` to `cad_annotate`. Re-query on InputChanged. Only ordinary top-level Model inserts are supported. Confirm `changes` and `readback_verified`. Render the affected area. Report that wall openings and dimensions remain fixed when `associations_updated` is false.
+Query `--instances --layout Model --no-rotate --json` first. Match a unique placement by position, space and raw block name. Use the returned `snapshot_version` and an `operations` array of `{"op":"move_insert","handle_hex":"<handle_hex>","block":"<raw_block_name>","delta":[300,0]}` with the requested world XY displacement in drawing units. Check `schema annotate` for `edit_schema`. Use `annotate source.dwg --edit moves.json -o moved.dwg --json` or pass only `file`, inline `edit` and a fresh same-format `out` to `cad_annotate`. Re-query on InputChanged. For move_insert choose an ordinary top-level Model insert. Confirm `changes` and `readback_verified`. Render the affected area. Report that wall openings and dimensions remain fixed when `associations_updated` is false.
 
 ## 4. MCP Server Profiles (Recommended Zero-Python Integration)
 - **General CAD (`core`, default — 7 tools)**: `maiyulao-cad mcp` → `cad_inspect`, `cad_query`, `cad_measure`, `cad_render`, `cad_audit`, `cad_diff`, `cad_annotate`.

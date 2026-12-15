@@ -11,6 +11,10 @@ pub(super) struct Drawing {
     #[serde(default)]
     pub(super) blocks: Vec<Block>,
     pub(super) entities: Vec<Item>,
+    #[serde(default)]
+    pub(super) dimension_styles: Vec<Style>,
+    #[serde(default)]
+    pub(super) layouts: Vec<Sheet>,
     pub(super) dimension_height: Option<f64>,
 }
 
@@ -75,7 +79,30 @@ pub(super) enum Shape {
         rotation_deg: f64,
         scale: Option<f64>,
     },
+    Ellipse {
+        center: Point,
+        major_axis: Point,
+        ratio: f64,
+    },
+    Spline {
+        degree: i32,
+        control_points: Vec<Point>,
+    },
+    Hatch {
+        points: Vec<Point>,
+        #[serde(default)]
+        holes: Vec<Vec<Point>>,
+    },
+    Mtext {
+        at: Point,
+        value: String,
+        height: f64,
+        width: f64,
+        #[serde(default)]
+        rotation_deg: f64,
+    },
     Dimension {
+        style: Option<String>,
         from: Point,
         to: Point,
         axis: Axis,
@@ -88,4 +115,28 @@ pub(super) enum Shape {
 pub(super) enum Axis {
     X,
     Y,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Style {
+    pub name: String,
+    pub text_height: f64,
+    pub arrow_size: Option<f64>,
+    pub decimals: Option<i16>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Sheet {
+    pub name: String,
+    pub paper_mm: Point,
+    pub viewports: Vec<View>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct View {
+    pub center: Point,
+    pub size: Point,
+    pub view_center: Point,
+    pub view_height: f64,
 }

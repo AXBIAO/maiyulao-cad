@@ -5,6 +5,7 @@ mod preflight;
 pub(crate) use preflight::{inspect_dwg_write_losses, check_encoding};
 use acadrust::{CadDocument, DwgWriter, DxfWriter};
 pub(crate) use conservation::same_review;
+pub(crate) fn same_geometry_payload(a:&acadrust::EntityType,b:&acadrust::EntityType)->bool{conservation::same_payload(a,b)}
 pub(crate) use fidelity::writeback_differences;
 use std::{fs, path::Path};
 

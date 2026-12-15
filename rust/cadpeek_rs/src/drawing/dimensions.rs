@@ -15,6 +15,7 @@ pub(super) fn dimension(
     offset: f64,
     index: usize,
     layer: &str,
+    style: &str,
 ) -> Result<EntityType, String> {
     let a = point(from);
     let b = point(to);
@@ -37,11 +38,9 @@ pub(super) fn dimension(
     }
     dim.definition_point = point(end);
     end[along] = from[along] * 0.5 + to[along] * 0.5;
-    let height = doc
-        .dim_styles
-        .get("Standard")
-        .ok_or("missing dimension style")?
-        .dimtxt;
+    let style = doc.dim_styles.get(style).ok_or("missing dimension style")?;
+    dim.base.style_name = style.name.clone();
+    let height = style.dimtxt;
     end[across] += offset.signum()
         * height
         * match axis {
@@ -64,4 +63,34 @@ pub(super) fn dimension(
         doc.add_entity(part).map_err(|e| e.to_string())?;
     }
     Ok(entity)
+}
+
+pub(super) fn styles(
+    doc: &mut CadDocument,
+    styles: Vec<super::schema::Style>,
+) -> Result<(), String> {
+    use super::entities::{positive, valid_name};
+    for s in styles {
+        if !valid_name(&s.name)
+            || doc.dim_styles.contains(&s.name)
+            || !(0..=8).contains(&s.decimals.unwrap_or(3))
+        {
+            return Err("invalid dimension style name or decimals".into());
+        }
+        let mut style = doc
+            .dim_styles
+            .get("Standard")
+            .ok_or("missing Standard")?
+            .clone();
+        style.handle = doc.allocate_handle();
+        style.name = s.name;
+        let h = positive(s.text_height, "text_height")?;
+        style.dimtxt = h;
+        style.dimasz = positive(s.arrow_size.unwrap_or(h * 0.7), "arrow_size")?;
+        style.dimdec = s.decimals.unwrap_or(3);
+        style.dimexe = h * 0.5;
+        style.dimexo = h * 0.25;
+        doc.dim_styles.add(style).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }

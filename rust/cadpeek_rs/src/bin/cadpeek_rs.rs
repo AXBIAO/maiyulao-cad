@@ -1306,7 +1306,7 @@ AI AGENT NOTES:
         #[arg(long)]
         json: bool,
     },
-    /// Create CAD geometry, edit native inserts or add review notes to a copy
+    /// Create CAD geometry, edit Model entities or add review notes to a copy
     #[command(after_long_help = "\
 EXAMPLES:
   maiyulao-cad annotate --create drawing.json -o plan.dwg --json
@@ -1325,7 +1325,7 @@ AI AGENT NOTES:
         /// Create an editable Model drawing from JSON (units, layers, blocks, entities). Use - for stdin.
         #[arg(long, conflicts_with_all = ["file", "note", "notes_json", "include_audit", "layer", "layout", "no_rotate", "allow_lossy_dwg", "strict_lossless", "context", "save_context"])]
         create: Option<String>,
-        /// Apply a JSON transaction to Model inserts. Use - for stdin. See schema annotate.
+        /// Apply a JSON transaction to Model entities. Use - for stdin. See schema annotate.
         #[arg(long, requires = "file", conflicts_with_all = ["create", "note", "notes_json", "include_audit", "layer", "layout", "no_rotate", "allow_lossy_dwg", "strict_lossless", "context", "save_context"])]
         edit: Option<String>,
         /// Output .dxf or .dwg file path (must differ from input file)
@@ -4829,7 +4829,7 @@ fn run() -> Result<(), String> {
                 if json {
                     print_json_pretty(&result)?;
                 } else {
-                    println!("Saved edits to {out} (Model inserts only, no association updates)");
+                    println!("Saved edits to {out} (Model entities only, no association updates)");
                 }
                 return Ok(());
             }

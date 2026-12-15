@@ -1,7 +1,7 @@
 //! Resolve against a single snapshot. Drop the working copy on any error.
 use super::{
     new_target,
-    transforms::{Move, Operation},
+    transforms::{Change, Operation},
 };
 use crate::{
     cache_version::{check_cancelled, FileVersion},
@@ -59,11 +59,11 @@ pub fn edit(file: &str, spec: &Value, out: &str) -> Result<Value, String> {
     let dwg = format == "dwg";
     writeback::check_encoding(original, dwg)?;
     let mut seen = HashSet::new();
-    let mut moves = Vec::new();
+    let mut actions = Vec::new();
     for (i, op) in request.operations.into_iter().enumerate() {
         check_cancelled()?;
-        moves.push(
-            Move::resolve(original, op, &mut seen)
+        actions.push(
+            Change::resolve(original, op, &mut seen)
                 .map_err(|e| format!("InvalidArgs: operations[{i}]: {e}"))?,
         );
     }
@@ -81,19 +81,28 @@ pub fn edit(file: &str, spec: &Value, out: &str) -> Result<Value, String> {
     let _budget = crate::memory_budget::reserve("edit clone & encode", estimate.saturating_mul(2))?;
     let mut working = (**original).clone();
     let mut changes = Vec::new();
-    for op in &moves {
+    for (i, op) in actions.iter().enumerate() {
         check_cancelled()?;
-        changes.push(op.apply(&mut working)?);
+        changes.push(
+            op.apply(&mut working)
+                .map_err(|e| format!("InvalidArgs: operations[{i}]: {e}"))?,
+        );
     }
     // Expand the saved bounds for moved geometry without discarding hidden
     // content, Z extents, or the user's current viewport.
-    let [x0, y0, x1, y1] = super::document::model_extents(&working)?;
-    let min = &mut working.header.model_space_extents_min;
-    min.x = min.x.min(x0);
-    min.y = min.y.min(y0);
-    let max = &mut working.header.model_space_extents_max;
-    max.x = max.x.max(x1);
-    max.y = max.y.max(y1);
+    if working
+        .block_records
+        .get("*Model_Space")
+        .is_some_and(|b| !b.entity_handles.is_empty())
+    {
+        let [x0, y0, x1, y1] = super::document::model_extents(&working)?;
+        let min = &mut working.header.model_space_extents_min;
+        min.x = min.x.min(x0);
+        min.y = min.y.min(y0);
+        let max = &mut working.header.model_space_extents_max;
+        max.x = max.x.max(x1);
+        max.y = max.y.max(y1);
+    }
     writeback::save_new(
         target,
         dwg,
@@ -103,8 +112,10 @@ pub fn edit(file: &str, spec: &Value, out: &str) -> Result<Value, String> {
             if !issues.is_empty() {
                 return Err(format!("LOSSY_WRITE_REFUSED: {}", issues.join(", ")));
             }
-            for op in &moves {
-                op.verify(read)?;
+            super::validation::verify_settings(&working, read)
+                .map_err(|e| format!("LOSSY_WRITE_REFUSED: {e}"))?;
+            for op in &actions {
+                op.verify(original, read)?;
             }
             Ok(())
         },
@@ -118,6 +129,6 @@ pub fn edit(file: &str, spec: &Value, out: &str) -> Result<Value, String> {
     Ok(
         json!({"ok":true,"mode":"edit","out_path":out,"format":format,
         "input_snapshot_version":request.snapshot_version,"changes":changes,
-        "readback_verified":true,"scope":"model_insert_only","associations_updated":false}),
+        "readback_verified":true,"scope":if actions.iter().all(Change::legacy){"model_insert_only"}else{"model_entities"},"associations_updated":false}),
     )
 }

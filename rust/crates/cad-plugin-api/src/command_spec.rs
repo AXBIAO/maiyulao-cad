@@ -902,12 +902,14 @@ const DRAWING_SCHEMA: &str = r#"{
     "properties":{
         "units":{"enum":["mm","cm","m","in","ft"]},
         "dimension_height":{"type":"number","exclusiveMinimum":0},
+        "dimension_styles":{"type":"array","maxItems":128,"items":{"type":"object","required":["name","text_height"],"properties":{"name":{"type":"string"},"text_height":{"type":"number","exclusiveMinimum":0},"arrow_size":{"type":"number","exclusiveMinimum":0},"decimals":{"type":"integer","minimum":0,"maximum":8}}}},
+        "layouts":{"type":"array","maxItems":64,"items":{"type":"object","required":["name","paper_mm","viewports"],"properties":{"name":{"type":"string"},"paper_mm":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number","exclusiveMinimum":0}},"viewports":{"type":"array","minItems":1,"items":{"type":"object","required":["center","size","view_center","view_height"],"description":"center [x,y] and size [w,h] in paper mm, view_center [x,y] and view_height in model units."}}}}},
         "layers":{"type":"array","items":{"type":"object","required":["name","color"],"properties":{"name":{"type":"string"},"color":{"type":"integer","minimum":1,"maximum":255}}}},
         "blocks":{"type":"array","items":{"type":"object","required":["name","entities"],"properties":{"name":{"type":"string"},"entities":{"type":"array","minItems":1,"items":{"type":"object"},"description":"Local primitives relative to [0,0]. No inserts or dimensions."}}}},
         "entities":{"type":"array","minItems":1,"items":{
             "type":"object","required":["type"],
-            "properties":{"type":{"enum":["line","rect","polyline","circle","arc","text","insert","dimension"]},"layer":{"type":"string","default":"0"}},
-            "description":"All points [x,y]. line/rect: from,to. polyline: points,closed?. circle: center,radius. arc: center,radius,start_deg,end_deg (CCW). text: at,value,height,rotation_deg?. insert: at,block,scale?,rotation_deg?. dimension: from,to,axis (x or y),offset (signed perpendicular distance from first point)."
+            "properties":{"type":{"enum":["line","rect","polyline","circle","arc","text","insert","dimension","ellipse","spline","mtext","hatch"]},"layer":{"type":"string","default":"0"}},
+            "description":"All points [x,y]. line/rect: from,to. polyline: points,closed?. circle: center,radius. arc: center,radius,start_deg,end_deg (CCW). text: at,value,height,rotation_deg?. insert: at,block,scale?,rotation_deg?. dimension: from,to,axis (x or y),offset (signed perpendicular distance from first point), style?. ellipse: center,major_axis (semi-axis vector),ratio. spline: degree,control_points. mtext: at,value,height,width,rotation_deg?. hatch: points,holes? (interior rings)."
         }}
     }
 }"#;
@@ -917,11 +919,22 @@ const EDIT_SCHEMA: &str = r#"{
     "properties":{
         "snapshot_version":{"type":"string","minLength":1,"description":"From query --instances --layout Model"},
         "operations":{"type":"array","minItems":1,"maxItems":1024,"items":{
-            "type":"object","additionalProperties":false,"required":["op","handle_hex","block","delta"],
+            "type":"object","additionalProperties":false,"required":["op","handle_hex"],
+            "oneOf":[
+              {"properties":{"op":{"const":"move_insert"}},"required":["block","delta"]},
+              {"properties":{"op":{"enum":["move","copy"]}},"required":["etype","delta"]},
+              {"properties":{"op":{"const":"rotate"}},"required":["etype","center","angle_deg"]},
+              {"properties":{"op":{"const":"scale"}},"required":["etype","center","factor"]},
+              {"properties":{"op":{"const":"delete"}},"required":["etype"]}
+            ],
             "properties":{
-                "op":{"enum":["move_insert"]},
+                "op":{"enum":["move_insert","move","copy","rotate","scale","delete"]},
+                "etype":{"enum":["LINE","ARC","CIRCLE","TEXT","LWPOLYLINE","INSERT","ELLIPSE","SPLINE","MTEXT","HATCH"]},
+                "center":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}},
+                "angle_deg":{"type":"number","description":"Counterclockwise angle"},
+                "factor":{"type":"number","exclusiveMinimum":0},
                 "handle_hex":{"type":"string","pattern":"^[a-fA-F0-9]{1,16}$"},
-                "block":{"type":"string","description":"Exact raw_block_name from the selected Model insert"},
+                "block":{"type":"string","description":"INSERT only. Required exact raw_block_name from the selected Model insert"},
                 "delta":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2,"description":"World XY displacement in drawing units"}
             }
         }}
@@ -931,7 +944,7 @@ const EDIT_SCHEMA: &str = r#"{
 const ANNOTATE_ARGS: &[ArgSpec] = &[
     ArgSpec {
         mcp_schema_json: Some(EDIT_SCHEMA),
-        ..flg("edit", "--edit", None, ArgType::Path, false, None, &[], "Edit top-level native Model inserts only. Supply file, edit and a new same-format out. CLI takes a JSON path or - for stdin, MCP takes an object. No associative updates.")
+        ..flg("edit", "--edit", None, ArgType::Path, false, None, &[], "Move, copy, rotate, uniformly scale or delete independent top-level Model entities. Supply file, edit and a new same-format out. CLI takes a JSON path or - for stdin, MCP takes an object. No associative updates.")
     },
     pos("file", ArgType::Path, false, "Source .dwg or .dxf file for edits or review. Omit for create."),
     ArgSpec {
@@ -1070,14 +1083,14 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
         name: "annotate",
         mcp_tool_name: "cad_annotate",
         verb: VerbKind::Annotate,
-        summary: "Create a .dxf or .dwg (create + out), move Model block references (file + edit + out) or annotate a copy (file + out)",
+        summary: "Create a .dxf or .dwg (create + out), edit Model entities (file + edit + out) or annotate a copy (file + out)",
         output_kind: "dxf|dwg+json",
         args: ANNOTATE_ARGS,
         json_output_keys: &[
             "ok", "input_path", "out_dxf_path", "layer",
             "annotations_added", "audit_anomalies_added", "elicitation",
             "input_snapshot_version", "changes", "scope", "associations_updated",
-            "mode", "out_path", "format", "units", "entities_created", "blocks_created", "layers_created", "readback_verified",
+            "mode", "out_path", "format", "units", "entities_created", "blocks_created", "layers_created", "dimension_styles_created", "layouts_created", "viewports_created", "readback_verified",
         ],
         examples: &[
             "maiyulao-cad annotate --create plan.json -o plan.dwg --json",

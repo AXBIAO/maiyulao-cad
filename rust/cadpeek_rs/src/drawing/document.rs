@@ -14,6 +14,12 @@ pub(super) fn build(d: Drawing) -> Result<CadDocument, String> {
         "ft" => 2,
         _ => return Err("units must be mm, cm, m, in or ft".into()),
     };
+    if d.dimension_styles.len() > 128
+        || d.layouts.len() > 64
+        || d.layouts.iter().map(|s| s.viewports.len()).sum::<usize>() > 256
+    {
+        return Err("maximum 128 dimension styles, 64 layouts and 256 viewports".into());
+    }
     if d.entities.is_empty()
         || d.blocks.len() > 1024
         || d.layers.len() > 1024
@@ -54,10 +60,14 @@ pub(super) fn build(d: Drawing) -> Result<CadDocument, String> {
         style.dimexo = h * 0.25;
         style.dimgap = 0.;
     }
+    super::dimensions::styles(&mut doc, d.dimension_styles)?;
     // Bound actual expansion work, including repeated inserts of vertex-heavy blocks.
     let weight = |item: &Item| match &item.shape {
         Shape::Polyline { points, .. } => points.len(),
         Shape::Dimension { .. } => 10,
+        Shape::Spline { control_points, .. } => control_points.len() * 8,
+        Shape::Hatch { points, holes } => points.len() + holes.iter().map(Vec::len).sum::<usize>(),
+        Shape::Mtext { value, .. } => value.len(),
         _ => 1,
     };
     let costs: std::collections::HashMap<_, usize> = d
@@ -125,6 +135,7 @@ pub(super) fn build(d: Drawing) -> Result<CadDocument, String> {
     }
     doc.header.model_space_extents_min = point([x0, y0]);
     doc.header.model_space_extents_max = point([x1, y1]);
+    super::layouts::create(&mut doc, d.layouts)?;
     Ok(doc)
 }
 

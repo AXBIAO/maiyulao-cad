@@ -256,6 +256,8 @@ maiyulao-cad measure apartment.dwg --layer AREA --loops --json
 maiyulao-cad annotate drawing.dwg -o reviewed.dwg --note "1200,850,Verify beam depth" --include-audit --json
 ```
 
+The [detail sheet](examples/detail-sheet.json) shows solid hatching with a hole, a spline, an ellipse, multiline text, a dimension style and a paper viewport. Use `--edit` to move, copy, rotate, uniformly scale or delete independent Model entities.
+
 To move an existing block reference, get its handle and snapshot with `query --instances --layout Model --no-rotate`, then run `annotate apartment.dwg --edit moves.json -o moved.dwg --json`. Only the selected placements move. Wall openings and dimensions stay in place. The [drawing guide](examples/drawing.md) shows how to build the request for CLI, MCP and Python.
 
 ### Python SDK (Thin PyO3 Binding)
