@@ -76,6 +76,13 @@ BREW_TARGETS = [
 ]
 
 
+def release_targets(version: str, targets: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Intel macOS binaries and wheels were omitted from the 11.2.1 release."""
+    if version == "11.2.1":
+        return [pair for pair in targets if pair[0] != "darwin-x86_64"]
+    return targets
+
+
 def _read_toml_package_version(path: Path) -> str:
     in_pkg = False
     for line in path.read_text(encoding="utf-8").splitlines():
@@ -122,7 +129,7 @@ def _extract_tier_b() -> tuple[dict[str, str], dict[str, dict[str, str]], list[s
         fv = m.group(1)
         versions["Formula/maiyulao-cad.rb"] = fv
         rb_sums: dict[str, str] = {}
-        for tgt, ext in BREW_TARGETS:
+        for tgt, ext in release_targets(fv, BREW_TARGETS):
             asset = f"maiyulao-cad-v{fv}-{tgt}.{ext}"
             pat = re.compile(
                 rf'url\s+"https://github\.com/daugf2527/maiyulao-cad/releases/download/v{re.escape(fv)}/{re.escape(asset)}"\s*\n\s*sha256\s+"([0-9a-f]{{64}})"'
@@ -143,7 +150,7 @@ def _extract_tier_b() -> tuple[dict[str, str], dict[str, dict[str, str]], list[s
         sv = m.group(1)
         versions["install.sh"] = sv
         sh_sums: dict[str, str] = {}
-        for tgt, ext in ALL_TARGETS:
+        for tgt, ext in release_targets(sv, ALL_TARGETS):
             asset = f"maiyulao-cad-v{sv}-{tgt}.{ext}"
             pat = re.compile(
                 rf'v{re.escape(sv)}:{re.escape(asset)}\)\s*\n\s*printf\s+\'%s\'\s+"([0-9a-f]{{64}})"'
@@ -164,7 +171,7 @@ def _extract_tier_b() -> tuple[dict[str, str], dict[str, dict[str, str]], list[s
         pv = m.group(1)
         versions["install.ps1"] = pv
         ps_sums: dict[str, str] = {}
-        for tgt, ext in ALL_TARGETS:
+        for tgt, ext in release_targets(pv, ALL_TARGETS):
             asset = f"maiyulao-cad-v{pv}-{tgt}.{ext}"
             pat = re.compile(rf'"{re.escape(asset)}"\s*=\s*"([0-9a-f]{{64}})"')
             mm = pat.search(ps_text)
@@ -184,7 +191,7 @@ def _extract_tier_b() -> tuple[dict[str, str], dict[str, dict[str, str]], list[s
         body = m_block.group(2)
         versions["npm/scripts/postinstall.js"] = jv
         js_sums: dict[str, str] = {}
-        for tgt, ext in ALL_TARGETS:
+        for tgt, ext in release_targets(jv, ALL_TARGETS):
             asset = f"maiyulao-cad-v{jv}-{tgt}.{ext}"
             pat = re.compile(rf'"{re.escape(asset)}":\s*\n?\s*"([0-9a-f]{{64}})"')
             mm = pat.search(body)
@@ -295,7 +302,7 @@ def sync_release_sha256(sums_path: Path, ver: str) -> int:
         if len(parts) >= 2 and HEX64_RE.match(parts[0].lower()):
             sums[Path(parts[-1]).name] = parts[0].lower()
 
-    required = [f"maiyulao-cad-v{ver}-{t}.{e}" for t, e in ALL_TARGETS]
+    required = [f"maiyulao-cad-v{ver}-{t}.{e}" for t, e in release_targets(ver, ALL_TARGETS)]
     missing = [a for a in required if a not in sums]
     if missing:
         print(f"Missing release assets in {sums_path}: {missing}", file=sys.stderr)
@@ -304,8 +311,10 @@ def sync_release_sha256(sums_path: Path, ver: str) -> int:
     # 1. Update Formula/maiyulao-cad.rb
     rb_p = REPO / "Formula/maiyulao-cad.rb"
     rb_text = rb_p.read_text(encoding="utf-8")
+    if ver != "11.2.1":
+        rb_text = rb_text.replace('      version "11.1.0"\n', "")
     rb_text = re.sub(r'^(\s*version\s+)"[^"]+"', rf'\1"{ver}"', rb_text, count=1, flags=re.M)
-    for tgt, ext in BREW_TARGETS:
+    for tgt, ext in release_targets(ver, BREW_TARGETS):
         asset = f"maiyulao-cad-v{ver}-{tgt}.{ext}"
         rb_text = re.sub(
             rf'(url\s+"https://github\.com/daugf2527/maiyulao-cad/releases/download/)v[^/]+/maiyulao-cad-v[^-]+-{re.escape(tgt)}\.{re.escape(ext)}("\s*\n\s*sha256\s+)"[0-9a-f]{{64}}"',
@@ -321,7 +330,7 @@ def sync_release_sha256(sums_path: Path, ver: str) -> int:
     if f"v{ver}:maiyulao-cad-v{ver}-linux-x86_64.tar.gz)" not in sh_text:
         cases = "\n".join(
             f'    v{ver}:maiyulao-cad-v{ver}-{t}.{e})\n      printf \'%s\' "{sums[f"maiyulao-cad-v{ver}-{t}.{e}"]}"\n      ;;'
-            for t, e in ALL_TARGETS
+            for t, e in release_targets(ver, ALL_TARGETS)
         )
         sh_text = sh_text.replace(
             '  case "${ver}:${asset_name}" in\n',
@@ -337,7 +346,7 @@ def sync_release_sha256(sums_path: Path, ver: str) -> int:
     if f'"v{ver}" = @{{' not in ps_text:
         entries = "\n".join(
             f'        "maiyulao-cad-v{ver}-{t}.{e}" = "{sums[f"maiyulao-cad-v{ver}-{t}.{e}"]}"'
-            for t, e in ALL_TARGETS
+            for t, e in release_targets(ver, ALL_TARGETS)
         )
         ps_text = ps_text.replace(
             "$BuiltinSha256 = @{\n",
@@ -352,7 +361,7 @@ def sync_release_sha256(sums_path: Path, ver: str) -> int:
     if f'"{ver}": {{' not in js_text:
         entries = "\n".join(
             f'    "maiyulao-cad-v{ver}-{t}.{e}":\n      "{sums[f"maiyulao-cad-v{ver}-{t}.{e}"]}",'
-            for t, e in ALL_TARGETS
+            for t, e in release_targets(ver, ALL_TARGETS)
         )
         js_text = js_text.replace(
             "const BUILTIN_SHA256 = {\n",

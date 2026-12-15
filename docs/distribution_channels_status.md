@@ -9,8 +9,8 @@
 
 | 渠道 | 实测状态 | 线上版本 | 本地配置 / 入口 | 同步与缺口说明 |
 |---|---|---|---|---|
-| **GitHub Releases** | 以 [发布页](https://github.com/daugf2527/maiyulao-cad/releases) 为准 | 构建目标 `v11.2.1` | `.github/workflows/release.yml` | 标签触发各平台 CLI、Python wheel 和源码包构建。构建通过后上传产物及 `SHA256SUMS.txt` |
-| **PyPI** (`pip install maiyulao-cad`) | ✅ 已上架 | `11.0.0` | `pyproject.toml`, `.github/workflows/release.yml` | 已绑定 PyPI OIDC Trusted Publisher（`pypi` environment） |
+| **GitHub Releases** | 以 [发布页](https://github.com/daugf2527/maiyulao-cad/releases) 为准 | 已发布 `v11.2.1` | `.github/workflows/release.yml` | 标签触发各平台 CLI、Python wheel 和源码包构建。构建通过后上传产物及 `SHA256SUMS.txt` |
+| **PyPI** (`pip install maiyulao-cad`) | ✅ 已上架 | `11.2.1` | `pyproject.toml`, `.github/workflows/release.yml` | 已绑定 PyPI OIDC Trusted Publisher（`pypi` environment） |
 | **Homebrew** (自建 Formula) | ✅ 已配置 | — | `Formula/maiyulao-cad.rb` | 每次 GitHub Release 后需同步新 tag 与 `SHA256SUMS` |
 | **一键安装脚本** | ✅ 已配置 | — | `install.sh`, `install.ps1` | 发版后需同步脚本内 `FALLBACK_VERSION` 与内置 `SHA256` |
 | **Docker** | ✅ 已配置 | — | `Dockerfile` | 本地按需构建镜像（约 80 MB 无头运行镜像） |
@@ -50,5 +50,5 @@
 ## 四、v11.2.1 版本对齐
 
 - Rust 工作区、两个 Python 项目清单、npm、插件及 Agent 说明使用 `11.2.1`。
-- GitHub Actions 负责生成发布包。上一个已核实的发行包是 `v11.1.0`。安装脚本、Homebrew 与 npm 的内置校验值保留已发布版本，等新版产物生成后成套更新。
-- MCPB 需要单独打包。核对其下载地址与 SHA-256 后再发布 MCP Registry。PyPI、npm 和 crates.io 分别核对各自的发布任务。
+- GitHub 与 PyPI 已发布 `v11.2.1`。本版 macOS 仅提供 Apple Silicon 预编译包。Intel Mac 可继续使用 `v11.1.0`。
+- 安装脚本、Homebrew 和 npm 安装器的校验值来自发布资产。MCPB 使用 Linux x86_64 可执行文件，校验值见 `server.json`。npm 和 crates.io 的发布任务已跳过。
