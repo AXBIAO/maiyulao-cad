@@ -10,7 +10,7 @@
 [![Downloads](https://img.shields.io/github/downloads/daugf2527/maiyulao-cad/total?color=2ea44f)](https://github.com/daugf2527/maiyulao-cad/releases)
 [![Stars](https://img.shields.io/github/stars/daugf2527/maiyulao-cad?style=flat&color=eab308)](https://github.com/daugf2527/maiyulao-cad/stargazers)
 [![Forks](https://img.shields.io/github/forks/daugf2527/maiyulao-cad?style=flat&color=0969da)](https://github.com/daugf2527/maiyulao-cad/network/members)
-[![CI](https://img.shields.io/github/actions/workflow/status/daugf2527/maiyulao-cad/ci.yml?label=CI)](https://github.com/daugf2527/maiyulao-cad/actions)
+[![CI](https://img.shields.io/github/actions/workflow/status/daugf2527/maiyulao-cad/ci.yml?branch=main&label=CI)](https://github.com/daugf2527/maiyulao-cad/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Rust](https://img.shields.io/badge/Pure%20Rust-Zero--Dep-orange)](./rust/cadpeek_rs)
 [![MCP Ready](https://img.shields.io/badge/Native%20MCP-Claude%20%7C%20Cursor%20%7C%20Codex%20%7C%20Windsurf-6f42c1)](#-1-click-ai-agent--mcp-setup)
@@ -20,13 +20,13 @@
 
 </div>
 
-## What's new in v11.2.1
+## What's new in v11.3.0
 
-- **Trace a measurement.** Pass a `source_ref` from `query` to `measure --source` to check a length, or to `render --source` to highlight the entity in a PNG. Use the same drawing and layout. Paper paths report projected lengths.
-- **Check curved boundaries.** This version fixes missed spline intersections across spans, narrow loop deduplication and incorrect hole deductions when circles or ellipses cross straight edges. Large or ambiguous regions retain the existing face traversal when resource or provenance checks fail.
-- **Select the raster format.** `maiyulao-cad render drawing.dwg -o view.jpg --format png --json` writes `view.png`. Read `out_path` for the actual filename. Raster output supports PNG and JPEG. Unsupported suffixes such as `.webp` now raise an error unless you specify a supported format. Omit the raster format for PDF, SVG, GLB and split frames.
+- **Request just the quantities you need.** Use `measure drawing.dwg --only blocks` for block counts or `measure drawing.dwg --layout Model --only lengths` for Model lengths. Both skip area solving.
+- **Reuse geometry on repeated requests.** Default Model measurements, loops and audits can share work in one process. To reuse eligible reports across CLI runs, set `CADPEEK_MEASURE_CACHE_DIR` to a private directory. Disk caching is off by default.
+- **Create and edit drawings.** Try `annotate --create examples/apartment.json -o apartment.dwg` to create an editable drawing. For existing drawings, query a snapshot first and write edits to a new file.
 
-[Full changelog](./CHANGELOG.md#1121---2026-12-15) · [Downloads and checksums](https://github.com/daugf2527/maiyulao-cad/releases)
+[Full changelog](./CHANGELOG.md#1130---2026-12-16) · [Downloads and checksums](https://github.com/daugf2527/maiyulao-cad/releases/latest)
 
 ---
 
@@ -162,7 +162,7 @@ curl -fsSL https://raw.githubusercontent.com/daugf2527/maiyulao-cad/main/install
 
 **China mirror (fast download):**
 ```bash
-GH_PROXY=https://gh-proxy.com curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/daugf2527/maiyulao-cad/main/install.sh | sh
+curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/daugf2527/maiyulao-cad/main/install.sh | GH_PROXY=https://gh-proxy.com sh
 ```
 
 **Windows (PowerShell):**
@@ -170,7 +170,11 @@ GH_PROXY=https://gh-proxy.com curl -fsSL https://gh-proxy.com/https://raw.github
 irm https://raw.githubusercontent.com/daugf2527/maiyulao-cad/main/install.ps1 | iex
 ```
 
-> Download v11.2.1 from [GitHub Releases](https://github.com/daugf2527/maiyulao-cad/releases) for **Windows x64**, **macOS Apple Silicon**, **Linux x64 and ARM64**, or **Android ARM64**. Intel Mac users can use [v11.1.0](https://github.com/daugf2527/maiyulao-cad/releases/tag/v11.1.0).
+**[Download v11.3.0](https://github.com/daugf2527/maiyulao-cad/releases/tag/v11.3.0)**
+
+[Windows x64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.0/maiyulao-cad-v11.3.0-windows-x86_64.zip) · [Windows 7 SP1 x64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.0/maiyulao-cad-v11.3.0-windows-x86_64-win7.zip) · [macOS Apple Silicon](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.0/maiyulao-cad-v11.3.0-darwin-arm64.tar.gz) · [macOS Intel](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.0/maiyulao-cad-v11.3.0-darwin-x86_64.tar.gz) · [Linux x64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.0/maiyulao-cad-v11.3.0-linux-x86_64.tar.gz) · [Linux ARM64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.0/maiyulao-cad-v11.3.0-linux-aarch64.tar.gz) · [Android ARM64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.0/maiyulao-cad-v11.3.0-android-aarch64.tar.gz)
+
+[Linux x64 MCPB](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.0/maiyulao-cad-11.3.0.mcpb) · [SHA-256](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.0/SHA256SUMS.txt)
 
 ### Option 2: `npx` / `pip` / `cargo` / `Docker`
 
@@ -180,7 +184,7 @@ npx github:daugf2527/maiyulao-cad doctor
 npm install -g github:daugf2527/maiyulao-cad
 
 # Python (includes ultra-thin <=200 LoC PyO3 Python SDK)
-pip install "git+https://github.com/daugf2527/maiyulao-cad.git"
+python -m pip install -U maiyulao-cad
 
 # Rust Cargo
 cargo install --git https://github.com/daugf2527/maiyulao-cad --no-default-features --features cli --bin maiyulao-cad

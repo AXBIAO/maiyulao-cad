@@ -4,7 +4,7 @@
 
 ## Step 1: Install the `maiyulao-cad` Binary
 
-Choose the appropriate installer for the user's OS:
+[Latest binaries and SHA-256 checksums](https://github.com/daugf2527/maiyulao-cad/releases/latest) are available for manual installation.
 
 - **Linux / macOS / Android (Termux)**:
   ```bash
@@ -12,7 +12,7 @@ Choose the appropriate installer for the user's OS:
   ```
   - China mirror (中国大陆镜像加速):
     ```bash
-    GH_PROXY=https://gh-proxy.com curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/daugf2527/maiyulao-cad/main/install.sh | sh
+    curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/daugf2527/maiyulao-cad/main/install.sh | GH_PROXY=https://gh-proxy.com sh
     ```
 - **Windows (PowerShell)**:
   ```powershell

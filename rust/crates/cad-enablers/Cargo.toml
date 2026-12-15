@@ -1,6 +1,6 @@
 [package]
 name = "cad-enablers"
-version = "11.2.1"
+version = "11.3.0"
 edition = "2021"
 license = "MIT"
 workspace = "../../cadpeek_rs"

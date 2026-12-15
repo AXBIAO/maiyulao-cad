@@ -51,11 +51,19 @@ def check_drawing(run, work, source, bounds, area, circles):
         if measured is None:
             measured = value
             evidence = current
+            for only, key in (("blocks", "total_inserts"), ("lengths", "total_linear_length")):
+                projection = run("measure", name, "--only", only)
+                require(projection["only"] == only and projection[key] == data[key]
+                        and "total_net_area" not in projection,
+                        f"{name} {only} projection disagrees with full measurement")
         require(current == evidence, f"{name} {verb} rounding evidence differs from measure")
         require(measured == value, f"{name} {verb} area {value} differs from measure {measured}")
         errors[verb] = abs(value - area)
     png = source.stem + ".png"
     render = run("render", name, "-o", png, "--max-px", "256")
+    if source == PARITY:
+        require(render.get("degraded_reasons", []) == info.get("degraded_reasons", []),
+                f"{name} render warnings differ from inspect")
     require(render["bbox"] == bounds and render["drawn_primitives"] > 0,
             f"{name} render extents or primitives")
     require((work / png).read_bytes().startswith(b"\x89PNG\r\n\x1a\n"),
@@ -83,8 +91,11 @@ def verify(binary, work):
             require(result["ok"] is True, "command failed")
             if result.get("degraded"):
                 reasons = result.get("degraded_reasons")
-                require(args == ("inspect", PARITY.name) and reasons == ["missing_shx_fonts(1)"]
-                        and result["missing_shx_fonts"] == ["txt"], f"degraded: {reasons}")
+                # The parity DWG references txt.shx. Only inspect lists the font names.
+                require(args[:2] in (("inspect", PARITY.name), ("render", PARITY.name))
+                        and reasons == ["missing_shx_fonts(1)"]
+                        and (args[0] == "render" or result["missing_shx_fonts"] == ["txt"]),
+                        f"degraded: {reasons}")
         except (ValueError, KeyError, TypeError) as exc:
             raise ValueError(f"{args}: {exc}") from exc
         return result
