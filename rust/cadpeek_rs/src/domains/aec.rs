@@ -1002,6 +1002,97 @@ pub fn extract_axis_grid_from_ir(
 }
 
 impl AxisGrid {
+    /// Rebuild `intersections` and `span_bbox` deterministically from the currently retained
+    /// axis lists (used after `--bbox` / `--layer` filtering so derived grid metadata never stays stale).
+    pub fn rebuild_intersections_and_span(&mut self) {
+        self.intersections.clear();
+        for xa in &self.x_axes {
+            for ya in &self.y_axes {
+                if self.intersections.len() >= 2500 {
+                    break;
+                }
+                self.intersections.push(AxisIntersection {
+                    x_label: xa.label.clone(),
+                    y_label: ya.label.clone(),
+                    xy: [xa.coord, ya.coord],
+                });
+            }
+        }
+        for i in 0..self.oblique_axes.len() {
+            if self.intersections.len() >= 2500 {
+                break;
+            }
+            let ob = &self.oblique_axes[i];
+            let a1 = [ob.p0[0], ob.p0[1]];
+            let a2 = [ob.p1[0], ob.p1[1]];
+            let dxa = a2[0] - a1[0];
+            let dya = a2[1] - a1[1];
+            for ob2 in self.oblique_axes.iter().skip(i + 1) {
+                if self.intersections.len() >= 2500 {
+                    break;
+                }
+                let b1 = [ob2.p0[0], ob2.p0[1]];
+                let b2 = [ob2.p1[0], ob2.p1[1]];
+                let dxb = b2[0] - b1[0];
+                let dyb = b2[1] - b1[1];
+                let denom = dxa * dyb - dya * dxb;
+                if denom.abs() <= 1e-6 {
+                    continue;
+                }
+                let t = ((b1[0] - a1[0]) * dyb - (b1[1] - a1[1]) * dxb) / denom;
+                let u = ((b1[0] - a1[0]) * dya - (b1[1] - a1[1]) * dxa) / denom;
+                if (-0.1..=1.1).contains(&t) && (-0.1..=1.1).contains(&u) {
+                    self.intersections.push(AxisIntersection {
+                        x_label: ob.label.clone(),
+                        y_label: ob2.label.clone(),
+                        xy: [r2(a1[0] + t * dxa), r2(a1[1] + t * dya)],
+                    });
+                }
+            }
+        }
+        self.span_bbox = if !self.x_axes.is_empty() && !self.y_axes.is_empty() {
+            let mut x0 = f64::INFINITY;
+            let mut x1 = f64::NEG_INFINITY;
+            for xa in &self.x_axes {
+                x0 = x0.min(xa.coord);
+                x1 = x1.max(xa.coord);
+            }
+            let mut y0 = f64::INFINITY;
+            let mut y1 = f64::NEG_INFINITY;
+            for ya in &self.y_axes {
+                y0 = y0.min(ya.coord);
+                y1 = y1.max(ya.coord);
+            }
+            Some([x0, y0, x1, y1])
+        } else if !self.oblique_axes.is_empty() || !self.arc_axes.is_empty() {
+            let mut x0 = f64::INFINITY;
+            let mut y0 = f64::INFINITY;
+            let mut x1 = f64::NEG_INFINITY;
+            let mut y1 = f64::NEG_INFINITY;
+            for ob in &self.oblique_axes {
+                for p in [ob.p0, ob.p1] {
+                    x0 = x0.min(p[0]);
+                    y0 = y0.min(p[1]);
+                    x1 = x1.max(p[0]);
+                    y1 = y1.max(p[1]);
+                }
+            }
+            for aa in &self.arc_axes {
+                x0 = x0.min(aa.center[0] - aa.radius);
+                y0 = y0.min(aa.center[1] - aa.radius);
+                x1 = x1.max(aa.center[0] + aa.radius);
+                y1 = y1.max(aa.center[1] + aa.radius);
+            }
+            if x0.is_finite() && y0.is_finite() {
+                Some([r2(x0), r2(y0), r2(x1), r2(y1)])
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+    }
+
     pub fn has_grid(&self) -> bool {
         !self.x_axes.is_empty()
             || !self.y_axes.is_empty()
@@ -1562,9 +1653,41 @@ pub(crate) fn cross_check_schedule_with_context(
                 }
             }
         }
-        // 3. Plan TEXT / MTEXT tags outside schedule tables
+        // 3. Plan TEXT / MTEXT tags outside schedule tables.
+        // For pure-numeric short codes (1..=4 digits, #8.5), require exact whole-text match
+        // (never match `"1"` inside `"1. ALL DIMENSIONS IN MM"`) and exclude axis-grid bubbles.
+        let is_short_numeric_code = key.len() <= 4 && key.chars().all(|c| c.is_ascii_digit());
+        let axis_bubble_pts: Vec<[f64; 2]> = if is_short_numeric_code {
+            axis_grid
+                .as_ref()
+                .map(|g| {
+                    let mut pts = Vec::new();
+                    for ax in g.x_axes.iter().chain(g.y_axes.iter()) {
+                        if normalize_axis_label(&ax.label).eq_ignore_ascii_case(&key) {
+                            pts.extend(ax.bubble_centers.iter().copied());
+                        }
+                    }
+                    pts
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         for t in &inspect.texts {
-            if token_matches_code(&t.text, &key) {
+            if is_short_numeric_code {
+                let trimmed = t.text.trim();
+                if !trimmed.eq_ignore_ascii_case(&key) {
+                    continue;
+                }
+                let bubble_tol = (dedup_tol * 4.0).max(t.height.abs() * 3.0).max(1e-3);
+                let is_axis_bubble = axis_bubble_pts
+                    .iter()
+                    .any(|bp| (bp[0] - t.cx).hypot(bp[1] - t.cy) <= bubble_tol);
+                if is_axis_bubble {
+                    continue;
+                }
+                push_dedup("text", t.cx, t.cy);
+            } else if token_matches_code(&t.text, &key) {
                 push_dedup("text", t.cx, t.cy);
             }
         }

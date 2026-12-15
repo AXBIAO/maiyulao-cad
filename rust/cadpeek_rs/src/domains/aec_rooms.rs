@@ -263,26 +263,36 @@ fn is_column_or_shaft_layer(layer: &str) -> bool {
 }
 
 fn is_opening_name(name: &str) -> bool {
-    let up = name.to_ascii_uppercase();
-    if up.contains("DOOR")
-        || up.contains("WIN")
-        || up.contains("MEN")
-        || up.contains("CHUANG")
-        || up.contains("OPENING")
-        || name.contains('门')
-        || name.contains('窗')
-    {
+    if name.contains('门') || name.contains('窗') {
         return true;
     }
-    // Common Chinese door/window codes like M0921, M1021, FM1221, C1518
-    let b = up.as_bytes();
-    if b.len() >= 4 && b.len() <= 8 {
-        let starts_mc = (b[0] == b'M' || b[0] == b'C') && b[1].is_ascii_digit();
-        let starts_fm = b.len() >= 5
-            && (up.starts_with("FM") || up.starts_with("LM") || up.starts_with("TC"))
-            && b[2].is_ascii_digit();
-        if starts_mc || starts_fm {
+    let up = name.to_ascii_uppercase();
+    // Require token boundaries so ordinary words like `APARTMENT`, `BASEMENT`, `ELEMENT`,
+    // `DIMENSION`, `DRAWING`, or `VIEWING` never match `MEN` or `WIN` (#8.8).
+    for tok in up
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+    {
+        if matches!(
+            tok,
+            "DOOR" | "DOORS" | "WIN" | "WINDOW" | "WINDOWS" | "MEN" | "CHUANG" | "OPENING"
+                | "OPENINGS" | "GATE" | "SHUTTER"
+        ) || tok.starts_with("DOOR")
+            || tok.starts_with("WINDOW")
+            || tok.starts_with("OPENING")
+        {
             return true;
+        }
+        // Common Chinese door/window codes like M0921, M1021, FM1221, C1518
+        let b = tok.as_bytes();
+        if b.len() >= 4 && b.len() <= 8 {
+            let starts_mc = (b[0] == b'M' || b[0] == b'C') && b[1].is_ascii_digit();
+            let starts_fm = b.len() >= 5
+                && (tok.starts_with("FM") || tok.starts_with("LM") || tok.starts_with("TC"))
+                && b[2].is_ascii_digit();
+            if starts_mc || starts_fm {
+                return true;
+            }
         }
     }
     false

@@ -372,6 +372,30 @@ pub fn enrich_audit_json_with_domain_filtered_returning_grid(
                 };
                 grid.x_axes.retain(|ax| keep_axis(ax));
                 grid.y_axes.retain(|ax| keep_axis(ax));
+                grid.oblique_axes.retain(|ob| {
+                    let ly_ok = layer_set.is_empty()
+                        || layer_set.contains(&ob.layer.to_ascii_lowercase());
+                    let bb_ok = norm_bbox.map_or(true, |nb| {
+                        let x0 = ob.p0[0].min(ob.p1[0]);
+                        let y0 = ob.p0[1].min(ob.p1[1]);
+                        let x1 = ob.p0[0].max(ob.p1[0]);
+                        let y1 = ob.p0[1].max(ob.p1[1]);
+                        x1 >= nb[0] && x0 <= nb[2] && y1 >= nb[1] && y0 <= nb[3]
+                    });
+                    ly_ok && bb_ok
+                });
+                grid.arc_axes.retain(|aa| {
+                    let ly_ok = layer_set.is_empty()
+                        || layer_set.contains(&aa.layer.to_ascii_lowercase());
+                    let bb_ok = norm_bbox.map_or(true, |nb| {
+                        aa.center[0] + aa.radius >= nb[0]
+                            && aa.center[0] - aa.radius <= nb[2]
+                            && aa.center[1] + aa.radius >= nb[1]
+                            && aa.center[1] - aa.radius <= nb[3]
+                    });
+                    ly_ok && bb_ok
+                });
+                grid.rebuild_intersections_and_span();
             }
             if grid.has_grid() {
                 if let Some(arr) = audit_obj
@@ -419,6 +443,7 @@ pub fn enrich_audit_json_with_domain_filtered_returning_grid(
             .ok();
             if let Some(ref mut rep) = cc {
                 if !layer_set.is_empty() || norm_bbox.is_some() {
+                    let (mut matched, mut plan_missing, mut plan_extra) = (0usize, 0usize, 0usize);
                     for item in &mut rep.items {
                         item.plan_occurrences.retain(|o| {
                             if let Some(nb) = norm_bbox {
@@ -432,7 +457,21 @@ pub fn enrich_audit_json_with_domain_filtered_returning_grid(
                         });
                         item.plan_qty = item.plan_occurrences.len();
                         item.delta = item.plan_qty as isize - item.table_qty as isize;
+                        item.status = if item.delta == 0 {
+                            matched += 1;
+                            "match"
+                        } else if item.delta < 0 {
+                            plan_missing += 1;
+                            "plan_missing"
+                        } else {
+                            plan_extra += 1;
+                            "plan_extra"
+                        };
                     }
+                    rep.items_checked = rep.items.len();
+                    rep.matched = matched;
+                    rep.plan_missing = plan_missing;
+                    rep.plan_extra = plan_extra;
                 }
             }
             let mut tarch = Some(decoded_tarch.clone());
@@ -448,6 +487,11 @@ pub fn enrich_audit_json_with_domain_filtered_returning_grid(
                             })
                     });
                     tr.decoded_count = tr.entities.len();
+                    tr.walls = tr.entities.iter().filter(|e| e.kind == tarch::TarchEntityKind::Wall).count();
+                    tr.openings = tr.entities.iter().filter(|e| e.kind == tarch::TarchEntityKind::Opening).count();
+                    tr.columns = tr.entities.iter().filter(|e| e.kind == tarch::TarchEntityKind::Column).count();
+                    tr.axes = tr.entities.iter().filter(|e| e.kind == tarch::TarchEntityKind::Axis).count();
+                    tr.elevations = tr.entities.iter().filter(|e| e.kind == tarch::TarchEntityKind::Elevation).count();
                 }
             }
             let mut vrooms_rep = aec_rooms::extract_rooms_on_layers_with_tarch(
@@ -470,6 +514,12 @@ pub fn enrich_audit_json_with_domain_filtered_returning_grid(
                             true
                         }
                     });
+                    if let Some(nb) = norm_bbox {
+                        vr.door_openings.retain(|d| {
+                            d.xy[0] >= nb[0] && d.xy[0] <= nb[2]
+                                && d.xy[1] >= nb[1] && d.xy[1] <= nb[3]
+                        });
+                    }
                     vr.virtual_rooms_total_area_m2 = if vr.unit_inferred || vr.virtual_rooms.is_empty() {
                         None
                     } else {
@@ -541,10 +591,9 @@ pub fn enrich_audit_json_with_domain_filtered_returning_grid(
                 pmi.roughness.retain(|r| keep_pt_layer(r.xy, &r.layer));
                 pmi.general_toleranced_dims
                     .retain(|g| keep_pt_layer(g.xy, &g.layer));
+                // Preserve global `balloon_no` assigned across the full layout so filtered
+                // queries identify the exact same inspection characteristic (#8.12).
                 pmi.balloons.retain(|b| keep_pt_layer(b.xy, &b.layer));
-                for (i, b) in pmi.balloons.iter_mut().enumerate() {
-                    b.balloon_no = i + 1;
-                }
                 pmi.annotation_attributions.retain(|a| {
                     let ly = a.target_layer.as_deref().unwrap_or("");
                     keep_pt_layer(a.arrow_tip_xy, ly)
