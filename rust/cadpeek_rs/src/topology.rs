@@ -554,6 +554,7 @@ pub(crate) fn audit_doc_filtered_with_source(
     bbox_filter: Option<[f64; 4]>,
     layers: &[String],
 ) -> Result<AuditOutcome, String> {
+    let gap_tol_opt = crate::error_classify::validate_gap_tol(gap_tol_opt)?;
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, source_path);
     let layer_states = build_layer_states(doc);
     let (eff_layout, layout_selection_reason, active_layout_per_tilemode) =
@@ -3172,6 +3173,8 @@ pub fn diff_impl_opts_with_theme(
     auto_align: bool,
     theme: &str,
 ) -> Result<DiffOutcome, String> {
+    let tol_opt = crate::error_classify::validate_finite_nonneg("--tol", tol_opt)?;
+    crate::error_classify::validate_theme(theme)?;
     let pa_path = Path::new(path_a);
     let pb_path = Path::new(path_b);
     let (doc_a, probe_a) = crate::load_cad_doc(pa_path)?;

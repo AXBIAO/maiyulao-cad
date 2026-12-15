@@ -382,7 +382,7 @@ pub fn match_symbol_in_ir(
     if sb_w < 1e-6 && sb_h < 1e-6 {
         return Err("InvalidBBox: sample_bbox has zero area".to_string());
     }
-    let min_score = min_score.clamp(0.3, 0.999);
+    let min_score = crate::error_classify::validate_min_score(min_score)?;
     let layer_filter: Option<HashSet<String>> = if layers.is_empty() {
         None
     } else {

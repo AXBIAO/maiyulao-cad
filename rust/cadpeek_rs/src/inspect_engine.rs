@@ -3047,6 +3047,9 @@ pub fn apply_inspect_token_budget(
         "vertical_classes",
         "annotative_scale",
         "exploded_stroke_text",
+        "upstream_metadata",
+        "vba_scan",
+        "underlays",
         "context_applied",
     ] {
         if cur_len(obj) <= max_bytes {
@@ -3148,6 +3151,9 @@ pub fn apply_inspect_token_budget(
     //  `design_notes`, `budget_tokens`, `budget_pruned`, `retrieval_hints`).
     const PROTECTED_KEYS: &[&str] = &[
         "ok",
+        "multi_layout",
+        "layout_count",
+        "layouts_inspected",
         "active_layout",
         "bbox",
         "sheet_bbox",
@@ -3257,6 +3263,45 @@ pub fn apply_inspect_token_budget(
                 obj.insert("retrieval_hints".into(), serde_json::json!(compact_hints));
             }
         }
+    }
+}
+
+/// Apply a single total `--budget-tokens` budget across a `--layout all` inspect envelope
+/// (`layouts_inspected` + top-level document enrichments such as `evaluated_fields`,
+/// `dynamic_blocks`, `upstream_metadata`) so CLI and MCP stay structurally identical and bounded.
+pub fn apply_multi_layout_inspect_token_budget(
+    root_inspect: &mut serde_json::Map<String, serde_json::Value>,
+    budget_tokens: usize,
+    file_hint: &str,
+) {
+    if budget_tokens == 0 {
+        return;
+    }
+    let max_bytes = budget_tokens.saturating_mul(4).max(1024);
+    if json_byte_len(root_inspect) <= max_bytes {
+        return;
+    }
+    // 1. Prune top-level bulky enrichments first so layouts keep as much room as possible.
+    apply_inspect_token_budget(root_inspect, budget_tokens, file_hint);
+    if json_byte_len(root_inspect) <= max_bytes {
+        return;
+    }
+    // 2. Fairly split remaining budget across each inspected layout without a 512-token floor.
+    if let Some(arr) = root_inspect
+        .get_mut("layouts_inspected")
+        .and_then(|v| v.as_array_mut())
+    {
+        let n = arr.len().max(1);
+        let per = (budget_tokens / n).max(64);
+        for item in arr.iter_mut() {
+            if let Some(m) = item.as_object_mut() {
+                apply_inspect_token_budget(m, per, file_hint);
+            }
+        }
+    }
+    // 3. Final pass on root to ensure top-level `budget_tokens` reflects the overall constraint.
+    if json_byte_len(root_inspect) > max_bytes {
+        apply_inspect_token_budget(root_inspect, budget_tokens, file_hint);
     }
 }
 

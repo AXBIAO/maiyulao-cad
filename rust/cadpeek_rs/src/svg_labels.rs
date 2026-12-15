@@ -1582,6 +1582,7 @@ pub fn export_svg_with_font(
     };
     let target_bbox = prepared.framed_bbox(bbox_override);
 
+    crate::error_classify::validate_theme(theme)?;
     let theme_mode = ThemeMode::parse(theme);
     let ctb_map = ctb_path
         .map(|cp| parse_ctb_file(Path::new(cp)))

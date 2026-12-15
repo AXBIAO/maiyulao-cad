@@ -54,16 +54,13 @@ fn compute(
 }
 
 fn map_err(e: String) -> PyErr {
-    if e.starts_with("FileNotFound:") {
+    let classified = crate::error_classify::classify_error_message(&e);
+    if classified.code == "FILE_NOT_FOUND" {
         PyFileNotFoundError::new_err(e)
-    } else if e.starts_with("EmptyFile:")
+    } else if classified.code.starts_with("INVALID_")
+        || classified.code == "EMPTY_DRAWING"
+        || classified.code == "UNSUPPORTED_FORMAT"
         || e.starts_with("Layout '")
-        || e.starts_with("Unsupported")
-        || e.starts_with("InvalidBBox:")
-        || e.starts_with("InvalidArgs:")
-        || e.starts_with("InvalidUnit:")
-        || e.starts_with("InvalidScale:")
-        || e.starts_with("InvalidGapTol:")
     {
         PyValueError::new_err(e)
     } else {
@@ -140,6 +137,9 @@ fn stats_file(
     gap_tol: Option<f64>,
     include_occluded: bool,
 ) -> PyResult<String> {
+    if let Some(bb) = region_bbox {
+        crate::error_classify::validate_region_bbox(bb).map_err(map_err)?;
+    }
     let layout_owned = layout.to_string();
     let unit_owned = unit.clone();
     let out = compute(py, || {

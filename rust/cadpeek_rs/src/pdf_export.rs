@@ -1582,6 +1582,7 @@ pub fn export_pdf_impl_with_layers(
     coord_grid: bool,
     layers: Option<&[String]>,
 ) -> Result<PdfExportOutcome, String> {
+    crate::error_classify::validate_theme(theme_str)?;
     let layer_filter = layers.and_then(|ls| {
         let s: std::collections::HashSet<String> = ls
             .iter()

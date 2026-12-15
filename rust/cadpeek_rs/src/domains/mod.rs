@@ -28,6 +28,7 @@ pub fn default_domain_analyzer_registry() -> cad_plugin_api::AnalyzerRegistry {
 
 use crate::render::load_cached_doc;
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 fn item_xy(item: &Value) -> Option<(f64, f64)> {
@@ -123,6 +124,145 @@ pub fn attach_axis_locations_with_grid(val: &mut Value, grid: &aec::AxisGrid) {
     }
 }
 
+/// Attach `axis_location` strings for either a single layout or `--layout all` (grouping items
+/// by their `layout` / `space` field and extracting each layout's axis grid independently).
+/// Optional axis-enrichment failures are recorded in `degraded_reasons` rather than discarding
+/// the primary query result.
+pub fn attach_axis_locations_for_layout_or_all(
+    val: &mut Value,
+    file: &str,
+    layout: &str,
+    auto_rotate: bool,
+) {
+    if !layout.eq_ignore_ascii_case("all") {
+        if let Err(err) = attach_axis_locations_to_json(val, file, layout, auto_rotate) {
+            push_optional_enrichment_degraded(val, &format!("with_axes_unavailable({err})"));
+        }
+        return;
+    }
+    let layout_names: Vec<String> = {
+        let mut names = Vec::new();
+        let mut seen = HashSet::new();
+        if let Some(obj) = val.as_object() {
+            if let Some(arr) = obj.get("layouts_queried").and_then(|v| v.as_array()) {
+                for l in arr {
+                    if let Some(s) = l.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        if seen.insert(s.to_ascii_lowercase()) {
+                            names.push(s.to_string());
+                        }
+                    }
+                }
+            }
+            for key in ["entities", "hits", "instances", "matches"] {
+                if let Some(arr) = obj.get(key).and_then(|v| v.as_array()) {
+                    for item in arr {
+                        if let Some(s) = item
+                            .get("layout")
+                            .or_else(|| item.get("space"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let lay = s.split(':').next().unwrap_or(s);
+                            if seen.insert(lay.to_ascii_lowercase()) {
+                                names.push(lay.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if names.is_empty() {
+            if let Ok((doc, _, _)) = load_cached_doc(Path::new(file)) {
+                let ls = crate::build_layer_states(&doc);
+                names = crate::list_target_layouts_for_all(&doc, &ls);
+            }
+        }
+        names
+    };
+
+    let mut grids: HashMap<String, aec::AxisGrid> = HashMap::new();
+    let mut total_x = 0usize;
+    let mut total_y = 0usize;
+    let mut total_intersections = 0usize;
+    let mut per_layout_summary = serde_json::Map::new();
+    for lay in &layout_names {
+        match aec::extract_axis_grid_rs(file, lay, auto_rotate) {
+            Ok(grid) => {
+                total_x += grid.x_axes.len();
+                total_y += grid.y_axes.len();
+                total_intersections += grid.intersections.len();
+                per_layout_summary.insert(
+                    lay.clone(),
+                    json!({
+                        "x_axes": grid.x_axes.len(),
+                        "y_axes": grid.y_axes.len(),
+                        "intersections": grid.intersections.len(),
+                    }),
+                );
+                grids.insert(lay.to_ascii_lowercase(), grid);
+            }
+            Err(err) => {
+                push_optional_enrichment_degraded(
+                    val,
+                    &format!("with_axes_layout_unavailable({lay}: {err})"),
+                );
+            }
+        }
+    }
+
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    obj.insert(
+        "axis_grid_summary".into(),
+        json!({
+            "x_axes": total_x,
+            "y_axes": total_y,
+            "intersections": total_intersections,
+            "by_layout": per_layout_summary,
+        }),
+    );
+    for key in ["entities", "hits", "instances", "matches"] {
+        if let Some(arr) = obj.get_mut(key).and_then(|v| v.as_array_mut()) {
+            for item in arr {
+                let lay_key = item
+                    .get("layout")
+                    .or_else(|| item.get("space"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.split(':').next().unwrap_or(s).trim().to_ascii_lowercase());
+                let Some(lk) = lay_key else { continue };
+                let Some(grid) = grids.get(&lk) else { continue };
+                if !grid.has_grid() {
+                    continue;
+                }
+                if let Some((x, y)) = item_xy(item) {
+                    if let Some(loc) = grid.locate_point(x, y) {
+                        if let Some(m) = item.as_object_mut() {
+                            m.insert("axis_location".into(), json!(loc.description));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn push_optional_enrichment_degraded(val: &mut Value, reason: &str) {
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    obj.insert("degraded".into(), json!(true));
+    let entry = obj
+        .entry("degraded_reasons".to_string())
+        .or_insert_with(|| json!([]));
+    if let Some(arr) = entry.as_array_mut() {
+        if !arr.iter().any(|v| v.as_str() == Some(reason)) {
+            arr.push(json!(reason));
+        }
+    }
+}
+
 /// Enrich a core `audit` JSON object in-place when `--domain aec` or `--domain mcad` is selected.
 ///
 /// - `aec`: attaches `aec: { axes, cross_check, tarch }` and adds `axis_location` to every
@@ -196,7 +336,8 @@ pub fn enrich_audit_json_with_domain_filtered_returning_grid(
         true
     };
 
-    match domain.trim().to_ascii_lowercase().as_str() {
+    let domain_norm = crate::error_classify::validate_domain(domain)?;
+    match domain_norm {
         "aec" => {
             let path = Path::new(file);
             let (doc, _, _) = load_cached_doc(path)?;

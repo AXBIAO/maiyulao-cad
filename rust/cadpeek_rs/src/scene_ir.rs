@@ -13571,11 +13571,8 @@ pub fn extract_closed_loops_rs_with_all_opts(
     gap_tol: Option<f64>,
     include_occluded: bool,
 ) -> Result<ClosedLoopsResult, String> {
-    if let Some(gt) = gap_tol {
-        if !gt.is_finite() || gt < 0.0 {
-            return Err(format!("InvalidGapTol: --gap-tol must be finite and >= 0 (got {gt})"));
-        }
-    }
+    let gap_tol = crate::error_classify::validate_gap_tol(gap_tol)?;
+    let min_area = crate::error_classify::validate_finite_nonneg("--min-area", Some(min_area))?.unwrap_or(0.0);
     let explicit_to_m = crate::parse_explicit_unit_to_meters(unit_arg)?;
     let s_mult = match scale_arg {
         Some(s) if s.is_finite() && s > 0.0 => s,

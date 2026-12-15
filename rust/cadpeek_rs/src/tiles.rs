@@ -2526,6 +2526,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
         return Ok(outcome);
     }
 
+    crate::error_classify::validate_theme(theme)?;
     let theme_mode = ThemeMode::parse(theme);
     let ctb_map: Option<CtbMap> = ctb_path
         .map(|cp| parse_ctb_file(Path::new(cp)))

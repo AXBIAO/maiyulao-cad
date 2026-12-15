@@ -56,7 +56,7 @@ pub struct ProbeInfo {
     pub minsert_clamped_count: usize,
     /// True when preflight ASCII DXF scan saw a `0 / GEODATA` record (avoids redundant full-file scans).
     #[serde(skip)]
-    pub(crate) dxf_has_geodata_marker: bool,
+    pub dxf_has_geodata_marker: bool,
 }
 
 /// Domain-registered header & custom-class probe hooks so `doc_loader` stays pure-kernel

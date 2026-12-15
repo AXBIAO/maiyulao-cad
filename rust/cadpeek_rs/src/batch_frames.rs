@@ -273,6 +273,11 @@ pub struct CatalogSearchOutput {
     pub total_drawings_searched: usize,
     pub matched_drawings: usize,
     pub total_hits: usize,
+    pub offset: usize,
+    pub limit: usize,
+    pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<usize>,
     pub results: Vec<CatalogSearchHit>,
 }
 
@@ -3468,6 +3473,16 @@ pub fn search_catalog_rs(
     is_regex: bool,
     limit: usize,
 ) -> Result<CatalogSearchOutput, String> {
+    search_catalog_paged_rs(catalog_dir, query, is_regex, 0, limit)
+}
+
+pub fn search_catalog_paged_rs(
+    catalog_dir: &str,
+    query: &str,
+    is_regex: bool,
+    offset: usize,
+    limit: usize,
+) -> Result<CatalogSearchOutput, String> {
     let q_trimmed = query.trim();
     if q_trimmed.is_empty() {
         return Err("Search query cannot be empty".to_string());
@@ -3666,9 +3681,16 @@ pub fn search_catalog_rs(
             .then_with(|| a.rel_path.cmp(&b.rel_path))
     });
     let matched_drawings = results.len();
-    if limit > 0 && results.len() > limit {
-        results.truncate(limit);
-    }
+    let sliced: Vec<CatalogSearchHit> = if offset >= matched_drawings {
+        Vec::new()
+    } else if limit == 0 {
+        results.into_iter().skip(offset).collect()
+    } else {
+        results.into_iter().skip(offset).take(limit).collect()
+    };
+    let end = offset.saturating_add(sliced.len());
+    let truncated = end < matched_drawings;
+    let next_offset = truncated.then_some(end);
 
     Ok(CatalogSearchOutput {
         ok: true,
@@ -3678,7 +3700,11 @@ pub fn search_catalog_rs(
         total_drawings_searched,
         matched_drawings,
         total_hits,
-        results,
+        offset,
+        limit,
+        truncated,
+        next_offset,
+        results: sliced,
     })
 }
 
@@ -3692,13 +3718,26 @@ pub fn search_dir_or_catalog_rs(
     auto_rotate: bool,
     limit: usize,
 ) -> Result<CatalogSearchOutput, String> {
+    search_dir_or_catalog_paged_rs(dir_or_catalog, query, is_regex, layout_arg, auto_rotate, 0, limit)
+}
+
+/// Cursor-paginated variant of [`search_dir_or_catalog_rs`] where `limit == 0` means unlimited.
+pub fn search_dir_or_catalog_paged_rs(
+    dir_or_catalog: &str,
+    query: &str,
+    is_regex: bool,
+    layout_arg: &str,
+    auto_rotate: bool,
+    offset: usize,
+    limit: usize,
+) -> Result<CatalogSearchOutput, String> {
     let q_trimmed = query.trim();
     if q_trimmed.is_empty() {
         return Err("Search query cannot be empty".to_string());
     }
     let root = Path::new(dir_or_catalog);
     if root.is_file() || root.join("catalog_search.jsonl").is_file() {
-        return search_catalog_rs(dir_or_catalog, q_trimmed, is_regex, limit);
+        return search_catalog_paged_rs(dir_or_catalog, q_trimmed, is_regex, offset, limit);
     }
     if !root.is_dir() {
         return Err(format!(
@@ -3717,6 +3756,10 @@ pub fn search_dir_or_catalog_rs(
             total_drawings_searched: 0,
             matched_drawings: 0,
             total_hits: 0,
+            offset,
+            limit,
+            truncated: false,
+            next_offset: None,
             results: Vec::new(),
         });
     }
@@ -3818,9 +3861,16 @@ pub fn search_dir_or_catalog_rs(
             .then_with(|| a.rel_path.cmp(&b.rel_path))
     });
     let matched_drawings = results.len();
-    if limit > 0 && results.len() > limit {
-        results.truncate(limit);
-    }
+    let sliced: Vec<CatalogSearchHit> = if offset >= matched_drawings {
+        Vec::new()
+    } else if limit == 0 {
+        results.into_iter().skip(offset).collect()
+    } else {
+        results.into_iter().skip(offset).take(limit).collect()
+    };
+    let end = offset.saturating_add(sliced.len());
+    let truncated = end < matched_drawings;
+    let next_offset = truncated.then_some(end);
     Ok(CatalogSearchOutput {
         ok: true,
         catalog_dir: dir_or_catalog.to_string(),
@@ -3829,7 +3879,11 @@ pub fn search_dir_or_catalog_rs(
         total_drawings_searched,
         matched_drawings,
         total_hits,
-        results,
+        offset,
+        limit,
+        truncated,
+        next_offset,
+        results: sliced,
     })
 }
 

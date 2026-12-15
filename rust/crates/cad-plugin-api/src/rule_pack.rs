@@ -672,10 +672,10 @@ impl RulePack {
     /// OR a flat [`ProjectContext`] / MCP elicitation reply JSON object such as
     /// `{"domain":"aec_arch","base_unit":"mm","closure_policy":"aec_virtual_rooms"}`.
     pub fn from_json_str(json_str: &str) -> Result<Self, String> {
-        let val: Value =
-            serde_json::from_str(json_str).map_err(|e| format!("Invalid JSON context: {e}"))?;
+        let val: Value = serde_json::from_str(json_str)
+            .map_err(|e| format!("InvalidArgs: invalid JSON context: {e}"))?;
         let Some(obj) = val.as_object() else {
-            return Err("Invalid JSON context: expected a JSON object".to_string());
+            return Err("InvalidArgs: invalid JSON context: expected a JSON object".to_string());
         };
         let has_pack_envelope = obj.contains_key("meta")
             || obj.contains_key("context")

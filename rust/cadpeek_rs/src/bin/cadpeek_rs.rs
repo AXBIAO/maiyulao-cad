@@ -1037,8 +1037,8 @@ AI AGENT NOTES:
         /// Report LINE-only faces before gap repair, hole deduction and area filters.
         #[arg(long, requires = "json")]
         line_faces: bool,
-        /// Audit rule domain profile: core | aec | mcad
-        #[arg(long, default_value = "core")]
+        /// Audit rule domain profile: core | auto | aec | mcad
+        #[arg(long, default_value = "core", value_parser = ["core", "auto", "aec", "mcad"])]
         domain: String,
         /// External engineering standards pack (.dws, .dwt, or .toml) for CHECKSTANDARDS compliance audit
         #[arg(long)]
@@ -1200,8 +1200,8 @@ AI AGENT NOTES:
   cad_inspect, cad_query, cad_measure, cad_render, cad_audit, cad_diff, cad_annotate.
   All 15 legacy tool names remain callable regardless of profile.")]
     Mcp {
-        /// MCP tool exposure profile: core | full | aec | mcad
-        #[arg(long, default_value = "core", value_parser = ["core", "full", "aec", "mcad"])]
+        /// MCP tool exposure profile: core | full | aec | mcad | extended
+        #[arg(long, default_value = "core", value_parser = ["core", "full", "aec", "mcad", "extended"])]
         profile: String,
     },
     /// [AEC Domain] Extract structural axis grid (1..N, A..Z) and optionally locate a CAD point
@@ -1218,6 +1218,12 @@ AI AGENT NOTES:
         /// Optional CAD point "x,y" to locate on the extracted axis grid
         #[arg(long, allow_hyphen_values = true)]
         locate: Option<String>,
+        /// Project context JSON string or .toml/.json file path
+        #[arg(long)]
+        context: Option<String>,
+        /// Persist effective project context into .maiyulao-context.toml beside target drawing
+        #[arg(long)]
+        save_context: bool,
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -1233,6 +1239,12 @@ AI AGENT NOTES:
         /// Disable automatic UCS rotation normalization
         #[arg(long)]
         no_rotate: bool,
+        /// Project context JSON string or .toml/.json file path
+        #[arg(long)]
+        context: Option<String>,
+        /// Persist effective project context into .maiyulao-context.toml beside target drawing
+        #[arg(long)]
+        save_context: bool,
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -1261,6 +1273,12 @@ AI AGENT NOTES:
         /// Max clash items to return (0 = default 500)
         #[arg(long, default_value_t = 200)]
         limit: usize,
+        /// Project context JSON string or .toml/.json file path
+        #[arg(long)]
+        context: Option<String>,
+        /// Persist effective project context into .maiyulao-context.toml beside target drawing
+        #[arg(long)]
+        save_context: bool,
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -1276,6 +1294,12 @@ AI AGENT NOTES:
         /// Disable automatic UCS rotation normalization
         #[arg(long)]
         no_rotate: bool,
+        /// Project context JSON string or .toml/.json file path
+        #[arg(long)]
+        context: Option<String>,
+        /// Persist effective project context into .maiyulao-context.toml beside target drawing
+        #[arg(long)]
+        save_context: bool,
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -1446,27 +1470,27 @@ fn parse_review_note_arg(raw: &str) -> Result<ReviewAnnotation, String> {
     let mut parts = raw.splitn(3, ',');
     let x_s = parts
         .next()
-        .ok_or_else(|| format!("Invalid --note '{raw}': expected 'x,y,message'"))?
+        .ok_or_else(|| format!("InvalidArgs: invalid --note '{raw}': expected 'x,y,message'"))?
         .trim();
     let y_s = parts
         .next()
-        .ok_or_else(|| format!("Invalid --note '{raw}': expected 'x,y,message'"))?
+        .ok_or_else(|| format!("InvalidArgs: invalid --note '{raw}': expected 'x,y,message'"))?
         .trim();
     let msg_s = parts
         .next()
-        .ok_or_else(|| format!("Invalid --note '{raw}': expected 'x,y,message'"))?
+        .ok_or_else(|| format!("InvalidArgs: invalid --note '{raw}': expected 'x,y,message'"))?
         .trim();
     if msg_s.is_empty() {
-        return Err(format!("Invalid --note '{raw}': message must not be empty"));
+        return Err(format!("InvalidArgs: invalid --note '{raw}': message must not be empty"));
     }
     let x: f64 = x_s
         .parse()
-        .map_err(|_| format!("Invalid --note '{raw}': invalid x coordinate '{x_s}'"))?;
+        .map_err(|_| format!("InvalidArgs: invalid --note '{raw}': invalid x coordinate '{x_s}'"))?;
     let y: f64 = y_s
         .parse()
-        .map_err(|_| format!("Invalid --note '{raw}': invalid y coordinate '{y_s}'"))?;
+        .map_err(|_| format!("InvalidArgs: invalid --note '{raw}': invalid y coordinate '{y_s}'"))?;
     if !x.is_finite() || !y.is_finite() {
-        return Err(format!("Invalid --note '{raw}': coordinates must be finite"));
+        return Err(format!("InvalidArgs: invalid --note '{raw}': coordinates must be finite"));
     }
     Ok(ReviewAnnotation {
         x,
@@ -1484,7 +1508,7 @@ fn parse_notes_json_file(path: &str) -> Result<Vec<ReviewAnnotation>, String> {
     let raw = fs::read_to_string(path)
         .map_err(|e| format!("Failed reading notes JSON '{path}': {e}"))?;
     let val: Value = serde_json::from_str(&raw)
-        .map_err(|e| format!("Invalid notes JSON '{path}': {e}"))?;
+        .map_err(|e| format!("InvalidArgs: invalid notes JSON '{path}': {e}"))?;
     let arr_val = if val.is_array() {
         val
     } else if let Some(n) = val.get("notes").filter(|v| v.is_array()) {
@@ -1493,11 +1517,11 @@ fn parse_notes_json_file(path: &str) -> Result<Vec<ReviewAnnotation>, String> {
         a.clone()
     } else {
         return Err(format!(
-            "Invalid notes JSON '{path}': expected JSON array or object with 'notes' array"
+            "InvalidArgs: invalid notes JSON '{path}': expected JSON array or object with 'notes' array"
         ));
     };
     serde_json::from_value::<Vec<ReviewAnnotation>>(arr_val)
-        .map_err(|e| format!("Invalid notes JSON schema '{path}': {e}"))
+        .map_err(|e| format!("InvalidArgs: invalid notes JSON schema '{path}': {e}"))
 }
 
 fn parse_csv_list(items: &[String]) -> Vec<String> {
@@ -1570,96 +1594,10 @@ fn inspect_all_layouts_payload(
     ))
 }
 
+#[cfg(test)]
 fn classify_error(msg: &str) -> (&'static str, &'static str) {
-    if let Some(error) = _rust_core::scene_ir::source::reference_error(msg) {
-        return error;
-    }
-    let low = msg.to_ascii_lowercase();
-    if msg.contains("FileNotFound")
-        || low.contains("does not exist")
-        || low.contains("no such file")
-        || low.contains("not found:")
-    {
-        (
-            "FILE_NOT_FOUND",
-            "Verify the input file or directory path exists and is readable.",
-        )
-    } else if msg.contains("InvalidArgs")
-        || msg.contains("InvalidUnit")
-        || msg.contains("InvalidScale")
-        || msg.contains("InvalidGapTol")
-    {
-        (
-            "INVALID_ARGS",
-            "Check mutually exclusive or unsupported query/command filter flags; run `maiyulao-cad schema` for valid combinations.",
-        )
-    } else if msg.contains("InvalidBBox")
-        || msg.contains("--norm expects")
-        || msg.contains("Expected 4 comma-separated numbers")
-        || msg.contains("Invalid float:")
-        || msg.contains("BBox coordinates must be finite")
-    {
-        (
-            "INVALID_BBOX",
-            "Pass --bbox xmin,ymin,xmax,ymax or --norm u0,v0,u1,v1 in [0..1]",
-        )
-    } else if msg.contains("EmptyFile")
-        || low.contains("empty drawing")
-        || low.contains("no drawable bounding box")
-        || low.contains("no layouts found")
-        || low.contains("no non-empty layouts")
-    {
-        (
-            "EMPTY_DRAWING",
-            "The file is empty or contains no drawable entities/layouts; check --layout or file size.",
-        )
-    } else if msg.contains("Unsupported extension")
-        || msg.contains("UnsupportedTileFormat")
-        || msg.contains("UnsupportedEPSG")
-        || msg.contains("Unsupported SHX")
-        || low.contains("unsupported")
-    {
-        (
-            "UNSUPPORTED_FORMAT",
-            "Supported CAD inputs are .dwg (AC1009-AC1032) and .dxf; tile formats are png or jpg.",
-        )
-    } else if msg.contains("LOSSY_WRITE_REFUSED") {
-        (
-            "LOSSY_WRITE_REFUSED",
-            "Output would lose metadata, XDATA/handle fidelity, or custom records; write to .dwg (matching source version) or omit --strict-lossless to accept explicitly degraded output.",
-        )
-    } else if msg.contains("LOSSY_DWG_WRITE_REFUSED") {
-        (
-            "LOSSY_DWG_WRITE_REFUSED",
-            "Try .dxf with --strict-lossless to check fidelity, or pass --allow-lossy-dwg to explicitly opt into degraded DWG output.",
-        )
-    } else if msg.contains("ResourceLimitExceeded") && msg.contains("available budget") {
-        ("RESOURCE_LIMIT", "Reduce concurrency or drawing size. Check CADPEEK_WORKING_SET_MB and operating system limits.")
-    } else if msg.contains("ExpansionBudgetExceeded") || msg.contains("ResourceLimitExceeded") {
-        (
-            "RESOURCE_LIMIT",
-            "Input exceeds a safety resource budget (possible nested-block, DXF count, or OLE bomb); raise MAIYULAO_CAD_MAX_EXPANDED / MAIYULAO_CAD_MAX_OLE_BYTES only for trusted files.",
-        )
-    } else if msg.contains("acadrust panicked") {
-        (
-            "UPSTREAM_PANIC",
-            "Upstream CAD parser panicked on malformed or unsupported structure; try converting the drawing to DXF (e.g. via ODA File Converter) and retry.",
-        )
-    } else if msg.contains("DwgReadError")
-        || msg.contains("DxfReadError")
-        || msg.contains("Invalid regex")
-        || low.contains("parse")
-    {
-        (
-            "PARSE_ERROR",
-            "Check file integrity, DWG/DXF header, or regex syntax; run `maiyulao-cad doctor --json` if needed.",
-        )
-    } else {
-        (
-            "RUNTIME_ERROR",
-            "Inspect the error message or run `maiyulao-cad schema` / `maiyulao-cad doctor --json` for valid options.",
-        )
-    }
+    let c = _rust_core::error_classify::classify_error_message(msg);
+    (c.code, c.hint)
 }
 
 fn print_json_pretty<T: serde::Serialize>(val: &T) -> Result<(), String> {
@@ -1846,14 +1784,21 @@ fn print_query_page<T: serde::Serialize>(
 fn finalize_render_json(
     val: &mut Value,
     file: &str,
-    v7_ctx: Option<(Option<&Path>, &cad_plugin_api::RulePack)>,
-) {
-    let Some((source_file, pack)) = v7_ctx else {
-        return;
+    v7_ctx: Option<(Option<&Path>, &cad_plugin_api::RulePack, bool)>,
+) -> Result<(), String> {
+    let Some((source_file, pack, save_context)) = v7_ctx else {
+        return Ok(());
     };
+    let saved_path = if save_context {
+        Some(v7_bridge::persist_rule_pack_context(Path::new(file), pack)?)
+    } else {
+        None
+    };
+    let eff_source = saved_path.as_deref().or(source_file);
     if let Ok(cached) = load_cad_doc_cached(file) {
-        v7_bridge::enrich_response(val, VerbKind::Render, &cached.doc, false, source_file, pack);
+        v7_bridge::enrich_response(val, VerbKind::Render, &cached.doc, false, eff_source, pack);
     }
+    Ok(())
 }
 
 fn build_doctor_json() -> Value {
@@ -2249,7 +2194,7 @@ fn execute_crop_cmd(
     labels_json: Option<&str>,
     layers: Option<&[String]>,
     json: bool,
-    v7_ctx: Option<(Option<&Path>, &cad_plugin_api::RulePack)>,
+    v7_ctx: Option<(Option<&Path>, &cad_plugin_api::RulePack, bool)>,
 ) -> Result<(), String> {
     if split_frames {
         let res = split_frames_export_with_shx_rs(
@@ -2269,7 +2214,7 @@ fn execute_crop_cmd(
         if json {
             let mut val = serde_json::to_value(&res)
                 .map_err(|e| format!("Failed serializing split-frames result: {e}"))?;
-            finalize_render_json(&mut val, file, v7_ctx);
+            finalize_render_json(&mut val, file, v7_ctx)?;
             print_json_pretty(&val)?;
         } else {
             println!(
@@ -2322,7 +2267,7 @@ fn execute_crop_cmd(
                 );
             }
         }
-        finalize_render_json(&mut val, file, v7_ctx);
+        finalize_render_json(&mut val, file, v7_ctx)?;
         print_json_pretty(&val)?;
     } else {
         println!(
@@ -2357,7 +2302,7 @@ fn execute_pdf_cmd(
     split_frames: bool,
     layers: Option<&[String]>,
     json: bool,
-    v7_ctx: Option<(Option<&Path>, &cad_plugin_api::RulePack)>,
+    v7_ctx: Option<(Option<&Path>, &cad_plugin_api::RulePack, bool)>,
 ) -> Result<(), String> {
     if split_frames {
         let res = split_frames_export_rs(
@@ -2366,7 +2311,7 @@ fn execute_pdf_cmd(
         if json {
             let mut val = serde_json::to_value(&res)
                 .map_err(|e| format!("Failed serializing split-frames PDF: {e}"))?;
-            finalize_render_json(&mut val, file, v7_ctx);
+            finalize_render_json(&mut val, file, v7_ctx)?;
             print_json_pretty(&val)?;
         } else {
             println!(
@@ -2391,7 +2336,7 @@ fn execute_pdf_cmd(
     if json {
         let mut val = serde_json::to_value(&res)
             .map_err(|e| format!("Failed serializing PDF result: {e}"))?;
-        finalize_render_json(&mut val, file, v7_ctx);
+        finalize_render_json(&mut val, file, v7_ctx)?;
         print_json_pretty(&val)?;
     } else {
         println!(
@@ -2427,7 +2372,7 @@ fn execute_svg_cmd(
     font: Option<&str>,
     layers: Option<&[String]>,
     json: bool,
-    v7_ctx: Option<(Option<&Path>, &cad_plugin_api::RulePack)>,
+    v7_ctx: Option<(Option<&Path>, &cad_plugin_api::RulePack, bool)>,
 ) -> Result<(), String> {
     let resolved_bbox = resolve_bbox_or_norm(file, layout, !no_rotate, bbox, norm)?;
     let res = export_svg_with_font(
@@ -2445,7 +2390,7 @@ fn execute_svg_cmd(
     if json {
         let mut val = serde_json::to_value(&res)
             .map_err(|e| format!("Failed serializing SVG result: {e}"))?;
-        finalize_render_json(&mut val, file, v7_ctx);
+        finalize_render_json(&mut val, file, v7_ctx)?;
         print_json_pretty(&val)?;
     } else {
         println!(
@@ -2534,7 +2479,7 @@ fn execute_tile_cmd(
     shx_dir: Option<&str>,
     layers: Option<&[String]>,
     json: bool,
-    v7_ctx: Option<(Option<&Path>, &cad_plugin_api::RulePack)>,
+    v7_ctx: Option<(Option<&Path>, &cad_plugin_api::RulePack, bool)>,
 ) -> Result<(), String> {
     let mut gcps: Vec<GcpPoint> = Vec::with_capacity(gcp_args.len());
     for raw in gcp_args {
@@ -2560,7 +2505,7 @@ fn execute_tile_cmd(
     if json {
         let mut val = serde_json::to_value(&res)
             .map_err(|e| format!("Failed serializing tile result: {e}"))?;
-        finalize_render_json(&mut val, file, v7_ctx);
+        finalize_render_json(&mut val, file, v7_ctx)?;
         print_json_pretty(&val)?;
     } else if let Some(ref gj) = res.geojson_path {
         println!(
@@ -2682,7 +2627,7 @@ fn run() -> Result<(), String> {
                 json,
             } = *args;
             let (source_file, pack) =
-                v7_bridge::resolve_rule_pack(Path::new(&file), context.as_deref(), save_context)?;
+                v7_bridge::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
             let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
             if v7_bridge::is_dst_path(Path::new(&file)) {
                 let mut val = v7_bridge::inspect_dst_path(Path::new(&file))?;
@@ -2693,6 +2638,12 @@ fn run() -> Result<(), String> {
                         obj.insert("context_applied".into(), ctx_v);
                     }
                 }
+                v7_bridge::finalize_saved_context_in_json(
+                    Path::new(&file),
+                    &pack,
+                    save_context,
+                    Some(&mut val),
+                )?;
                 if json {
                     print_json_pretty(&val)?;
                 } else {
@@ -2728,6 +2679,12 @@ fn run() -> Result<(), String> {
                             obj.insert("context_applied".into(), ctx_v);
                         }
                     }
+                    v7_bridge::finalize_saved_context_in_json(
+                        Path::new(&file),
+                        &pack,
+                        save_context,
+                        Some(&mut val),
+                    )?;
                     print_json_pretty(&val)?;
                 } else {
                     execute_batch_cmd(
@@ -2738,6 +2695,12 @@ fn run() -> Result<(), String> {
                         no_rotate,
                         max_files,
                         false,
+                    )?;
+                    v7_bridge::finalize_saved_context_in_json(
+                        Path::new(&file),
+                        &pack,
+                        save_context,
+                        None,
                     )?;
                 }
             } else if layout.eq_ignore_ascii_case("all") {
@@ -2797,19 +2760,16 @@ fn run() -> Result<(), String> {
                     }
                 }
                 if let Some(bt) = budget_tokens {
-                    if let Some(arr) = val
-                        .get_mut("inspect")
-                        .and_then(|v| v.get_mut("layouts_inspected"))
-                        .and_then(|v| v.as_array_mut())
-                    {
-                        let per = (bt / arr.len().max(1)).max(512);
-                        for item in arr.iter_mut() {
-                            if let Some(m) = item.as_object_mut() {
-                                _rust_core::apply_inspect_token_budget(m, per, &file);
-                            }
-                        }
+                    if let Some(ins_obj) = val.get_mut("inspect").and_then(|v| v.as_object_mut()) {
+                        _rust_core::apply_multi_layout_inspect_token_budget(ins_obj, bt, &file);
                     }
                 }
+                v7_bridge::finalize_saved_context_in_json(
+                    Path::new(&file),
+                    &pack,
+                    save_context,
+                    Some(&mut val),
+                )?;
                 if json {
                     if full || fields.is_some() {
                         print_json_pretty(&val)?;
@@ -2848,6 +2808,12 @@ fn run() -> Result<(), String> {
                 } else {
                     None
                 };
+                let saved_source = if save_context {
+                    Some(v7_bridge::persist_rule_pack_context(Path::new(&file), &pack)?)
+                } else {
+                    None
+                };
+                let eff_source_file = saved_source.as_deref().or(source_file.as_deref());
                 let fields_set = v7_bridge::parse_fields_set(fields.as_deref());
                 let mut v7_extra = serde_json::Map::new();
                 if json {
@@ -2897,7 +2863,7 @@ fn run() -> Result<(), String> {
                         &cached.doc,
                         Some(&summary_val),
                         frames_brief,
-                        source_file.as_deref(),
+                        eff_source_file,
                         &pack,
                         fields_set.as_ref(),
                     );
@@ -3102,7 +3068,7 @@ fn run() -> Result<(), String> {
                 return print_json_pretty(&result);
             }
             let (source_file, pack) =
-                v7_bridge::resolve_rule_pack(Path::new(&file), context.as_deref(), save_context)?;
+                v7_bridge::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
             let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
             if like_bbox.is_some() && (text.is_some() || instances || block.is_some()) {
                 return Err(
@@ -3137,6 +3103,7 @@ fn run() -> Result<(), String> {
                         attach_axis_locations_to_json(&mut val, &file, &layout, !no_rotate)?;
                     }
                     finalize_query_json(&mut val, &file, false, source_file.as_deref(), &pack, snap_token.as_deref())?;
+                    v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
                     print_json_pretty(&val)?;
                 } else {
                     execute_match_symbol_cmd(
@@ -3151,6 +3118,7 @@ fn run() -> Result<(), String> {
                         limit,
                         false,
                     )?;
+                    v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
                 }
             } else if let Some(ref pattern) = text {
                 let layers = parse_csv_list(&layer);
@@ -3164,14 +3132,16 @@ fn run() -> Result<(), String> {
                         );
                     }
                     let cat_dir = resolve_catalog_dir_for_query(&file);
-                    let res = search_dir_or_catalog_rs(
+                    let res = _rust_core::batch_frames::search_dir_or_catalog_paged_rs(
                         &cat_dir,
                         pattern,
                         regex,
                         &layout,
                         !no_rotate,
-                        limit.max(1),
+                        offset,
+                        eff_limit,
                     )?;
+                    v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
                     if json {
                         print_json_pretty(&res)?;
                     } else {
@@ -3197,7 +3167,7 @@ fn run() -> Result<(), String> {
                     }
                 } else if layout.eq_ignore_ascii_case("all") {
                     // Unified NormalizedScene pipeline for ALL `query --text` calls (`P1-7`, `P1-10`, `BOMB-10`):
-                    // identical `SceneEntityOut` schema with or without `--block`, honoring `--include-occluded`.
+                    // identical `SceneEntityOut` schema with or without `block`, honoring `--include-occluded`.
                     let layout_names = list_target_layouts_for_all_file(&file)?;
                     let mut val = query_layouts_paged(
                         &file, &layout_names, !no_rotate, &layers, &etypes, block.as_deref(),
@@ -3208,10 +3178,20 @@ fn run() -> Result<(), String> {
                             )?.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]))
                         },
                     )?;
+                    if with_axes {
+                        _rust_core::domains::attach_axis_locations_for_layout_or_all(
+                            &mut val,
+                            &file,
+                            "all",
+                            !no_rotate,
+                        );
+                    }
                     if json {
                         finalize_query_json(&mut val, &file, false, source_file.as_deref(), &pack, snap_token.as_deref())?;
+                        v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
                         print_json_pretty(&val)?;
                     } else {
+                        v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
                         println!("Layout: all ({} layouts) | Matched entities: {}", layout_names.len(), val["total"]);
                     }
                 } else {
@@ -3237,11 +3217,17 @@ fn run() -> Result<(), String> {
                         offset,
                         eff_limit,
                     )?;
+                    let saved = if save_context {
+                        Some(v7_bridge::persist_rule_pack_context(Path::new(&file), &pack)?)
+                    } else {
+                        None
+                    };
+                    let eff_src = saved.as_deref().or(source_file.as_deref());
                     if json {
                         let rows = std::mem::take(&mut res.entities);
                         print_query_page(
                             &res, &rows, "entities", Some(pattern), with_axes.then_some((&layout, !no_rotate)),
-                            &file, source_file.as_deref(), &pack, snap_token.as_deref(),
+                            &file, eff_src, &pack, snap_token.as_deref(),
                         )?;
                     } else {
                         println!(
@@ -3269,10 +3255,20 @@ fn run() -> Result<(), String> {
                         )?.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]))
                     },
                 )?;
+                if with_axes {
+                    _rust_core::domains::attach_axis_locations_for_layout_or_all(
+                        &mut val,
+                        &file,
+                        "all",
+                        !no_rotate,
+                    );
+                }
                 if json {
                     finalize_query_json(&mut val, &file, instances, source_file.as_deref(), &pack, snap_token.as_deref())?;
+                    v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
                     print_json_pretty(&val)?;
                 } else {
+                    v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
                     println!("Layout: all ({} layouts) | Matched: {}", layout_names.len(), val["total"]);
                 }
             } else {
@@ -3297,10 +3293,16 @@ fn run() -> Result<(), String> {
                             offset,
                             limit,
                         );
+                        let saved = if save_context {
+                            Some(v7_bridge::persist_rule_pack_context(Path::new(&file), &pack)?)
+                        } else {
+                            None
+                        };
+                        let eff_src = saved.as_deref().or(source_file.as_deref());
                         let rows = std::mem::take(&mut res.instances);
                         print_query_page(
                             &res, &rows, "instances", None, with_axes.then_some((&layout, !no_rotate)),
-                            &file, source_file.as_deref(), &pack, snap_token.as_deref(),
+                            &file, eff_src, &pack, snap_token.as_deref(),
                         )?;
                     } else {
                         execute_instances_cmd_paged(
@@ -3314,6 +3316,7 @@ fn run() -> Result<(), String> {
                             limit,
                             false,
                         )?;
+                        v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
                     }
                 } else {
                     let etypes = parse_csv_list(&entity_type);
@@ -3330,11 +3333,17 @@ fn run() -> Result<(), String> {
                         offset,
                         limit,
                     )?;
+                    let saved = if save_context {
+                        Some(v7_bridge::persist_rule_pack_context(Path::new(&file), &pack)?)
+                    } else {
+                        None
+                    };
+                    let eff_src = saved.as_deref().or(source_file.as_deref());
                     if json {
                         let rows = std::mem::take(&mut res.entities);
                         print_query_page(
                             &res, &rows, "entities", None, with_axes.then_some((&layout, !no_rotate)),
-                            &file, source_file.as_deref(), &pack, snap_token.as_deref(),
+                            &file, eff_src, &pack, snap_token.as_deref(),
                         )?;
                     } else {
                         println!(
@@ -3417,11 +3426,11 @@ fn run() -> Result<(), String> {
                 use _rust_core::scene_ir::source::{run, Action};
                 return print_json_pretty(&run(&file, &layout, !no_rotate, &id, Action::Measure)?);
             }
-            if (line_faces || mixed_faces) && layout.eq_ignore_ascii_case("all") {
-                return Err("face reports require a single layout".into());
+            if (line_faces || mixed_faces) && (instances || layout.eq_ignore_ascii_case("all")) {
+                return Err("InvalidArgs: face reports require a single layout without instances".into());
             }
             let (source_file, pack) =
-                v7_bridge::resolve_rule_pack(Path::new(&file), context.as_deref(), save_context)?;
+                v7_bridge::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
             let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
             let (eff_unit, eff_scale, unit_from_context) =
                 v7_bridge::resolve_measure_priors(unit.as_deref(), scale, &pack);
@@ -3451,8 +3460,10 @@ fn run() -> Result<(), String> {
                             source_file.as_deref(),
                             &pack,
                         )?;
+                        v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
                         print_json_pretty(&val)?;
                     } else {
+                        v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
                         println!(
                             "Measure Instances Layout: all ({} layouts) | total={} offset={} returned={}",
                             layout_names.len(), val["total"], val["offset"], val["returned"]
@@ -3534,6 +3545,7 @@ fn run() -> Result<(), String> {
                             source_file.as_deref(),
                             &pack,
                         )?;
+                        v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
                         if loops {
                             let summary = val.as_object().ok_or("missing measure summary")?;
                             let layouts = val["layouts_data"].as_array()
@@ -3550,6 +3562,7 @@ fn run() -> Result<(), String> {
                             print_json_pretty(&val)?;
                         }
                     } else {
+                        v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
                         println!(
                             "Measure Layout: all ({} layouts) | total_linear_length={:.2} | total_net_area={:?}",
                             layout_names.len(),
@@ -3559,11 +3572,16 @@ fn run() -> Result<(), String> {
                     }
                 }
             } else {
-                let norm_layout = if norm.is_some() && !instances && layout.eq_ignore_ascii_case("auto") {
-                    resolve_effective_measure_layout(&file, &layout)?
-                } else {
-                    layout.clone()
-                };
+                let (norm_layout, layout_selection_reason): (String, Option<String>) =
+                    if layout.eq_ignore_ascii_case("auto") {
+                        let cached = load_cad_doc_cached(&file)?;
+                        let ls = _rust_core::build_layer_states(&cached.doc);
+                        let (resolved, reason, _) =
+                            _rust_core::resolve_measure_layout_with_reason(&cached.doc, &layout, &ls)?;
+                        (resolved, Some(reason))
+                    } else {
+                        (layout.clone(), None)
+                    };
                 let bb = resolve_bbox_or_norm_opts(
                     &file,
                     &norm_layout,
@@ -3619,6 +3637,7 @@ fn run() -> Result<(), String> {
                             &pack,
                         )?;
                         attach_faces(&mut val, &res.active_layout)?;
+                        v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
                         let summary = val.as_object().filter(|v| v.contains_key("loops"))
                             .ok_or("missing loop summary")?;
                         print_json_pretty(&ResponseRows { summary, field: "loops", rows: &rows })?;
@@ -3639,10 +3658,11 @@ fn run() -> Result<(), String> {
                             include_occluded,
                             false,
                         )?;
+                        v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
                     }
                 } else if instances {
                     if json {
-                        let scene = load_or_build_scene_with_rotate(&file, &layout, !no_rotate)?;
+                        let scene = load_or_build_scene_with_rotate(&file, &norm_layout, !no_rotate)?;
                         let res = block_instance_view(
                             &scene,
                             block.as_deref(),
@@ -3653,6 +3673,9 @@ fn run() -> Result<(), String> {
                         );
                         let mut val = serde_json::to_value(&res)
                             .map_err(|e| format!("Failed serializing instances result: {e}"))?;
+                        if let (Some(reason), Some(obj)) = (layout_selection_reason, val.as_object_mut()) {
+                            obj.insert("layout_selection_reason".into(), json!(reason));
+                        }
                         finalize_measure_json(
                             &mut val,
                             &file,
@@ -3660,11 +3683,12 @@ fn run() -> Result<(), String> {
                             source_file.as_deref(),
                             &pack,
                         )?;
+                        v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
                         print_json_pretty(&val)?;
                     } else {
                         execute_instances_cmd_paged(
                             &file,
-                            &layout,
+                            &norm_layout,
                             no_rotate,
                             block.as_deref(),
                             bb_arr,
@@ -3673,6 +3697,7 @@ fn run() -> Result<(), String> {
                             limit,
                             false,
                         )?;
+                        v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
                     }
                 } else {
                     let layer_csv = (!layers.is_empty()).then(|| layers.join(","));
@@ -3702,6 +3727,7 @@ fn run() -> Result<(), String> {
                             &pack,
                         )?;
                         attach_faces(&mut val, &res.active_layout)?;
+                        v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
                         print_json_pretty(&val)?;
                     } else {
                         execute_stats_cmd(
@@ -3718,6 +3744,7 @@ fn run() -> Result<(), String> {
                             include_occluded,
                             false,
                         )?;
+                        v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
                     }
                 }
             }
@@ -3762,9 +3789,9 @@ fn run() -> Result<(), String> {
                 return print_json_pretty(&run(&file, &layout, !no_rotate, &id, Action::Render { out: &out, max_px })?);
             }
             let (source_file, pack) =
-                v7_bridge::resolve_rule_pack(Path::new(&file), context.as_deref(), save_context)?;
+                v7_bridge::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
             let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
-            let v7_ctx = Some((source_file.as_deref(), &pack));
+            let v7_ctx = Some((source_file.as_deref(), &pack, save_context));
             let layers = parse_csv_list(&layer);
             let layers_opt = (!layers.is_empty()).then_some(layers.as_slice());
             if preview {
@@ -3772,7 +3799,7 @@ fn run() -> Result<(), String> {
                 if json {
                     let mut val = serde_json::to_value(&res)
                         .map_err(|e| format!("Failed serializing preview outcome: {e}"))?;
-                    finalize_render_json(&mut val, &file, v7_ctx);
+                    finalize_render_json(&mut val, &file, v7_ctx)?;
                     print_json_pretty(&val)?;
                 } else {
                     println!("Preview extracted [{}]: {} ({:.2} KB)", res.format, res.out_path, res.size_kb);
@@ -3827,7 +3854,7 @@ fn run() -> Result<(), String> {
                 if json {
                     let mut val = serde_json::to_value(&res)
                         .map_err(|e| format!("Failed serializing split-frames CAD: {e}"))?;
-                    finalize_render_json(&mut val, &file, v7_ctx);
+                    finalize_render_json(&mut val, &file, v7_ctx)?;
                     print_json_pretty(&val)?;
                 } else {
                     println!(
@@ -3863,7 +3890,7 @@ fn run() -> Result<(), String> {
                         if json {
                             let mut val = serde_json::to_value(&res)
                                 .map_err(|e| format!("Failed serializing GLB outcome: {e}"))?;
-                            finalize_render_json(&mut val, &file, v7_ctx);
+                            finalize_render_json(&mut val, &file, v7_ctx)?;
                             print_json_pretty(&val)?;
                         } else {
                             println!(
@@ -3924,6 +3951,9 @@ fn run() -> Result<(), String> {
                         v7_ctx,
                     )?,
                 }
+            }
+            if !json && save_context {
+                v7_bridge::persist_rule_pack_context(Path::new(&file), &pack)?;
             }
         }
         Commands::Loops {
@@ -4175,10 +4205,10 @@ fn run() -> Result<(), String> {
         } => {
             if line_faces && (layout.eq_ignore_ascii_case("all") || Path::new(&file).is_dir()
                 || v7_bridge::is_dst_path(Path::new(&file))) {
-                return Err("--line-faces requires one drawing and a single layout".into());
+                return Err("InvalidArgs: --line-faces requires one drawing and a single layout".into());
             }
             let (source_file, pack) =
-                v7_bridge::resolve_rule_pack(Path::new(&file), context.as_deref(), save_context)?;
+                v7_bridge::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
             let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
             if Path::new(&file).is_dir() || v7_bridge::is_dst_path(Path::new(&file)) {
                 let mut val = v7_bridge::audit_project_graph_path(Path::new(&file))?;
@@ -4189,6 +4219,7 @@ fn run() -> Result<(), String> {
                         obj.insert("context_applied".into(), ctx_v);
                     }
                 }
+                v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
                 if json {
                     print_json_pretty(&val)?;
                 } else {
@@ -4279,6 +4310,7 @@ fn run() -> Result<(), String> {
                             );
                         }
                     }
+                    v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut out_val))?;
                     if json {
                         print_json_pretty(&out_val)?;
                     } else {
@@ -4385,8 +4417,10 @@ fn run() -> Result<(), String> {
                                 let scene = load_or_build_scene_with_rotate(&file, &eff_audit_layout, !no_rotate)?;
                                 val["line_faces"] = line_faces::report(&scene, &layers, bbox_arr, &Default::default())?;
                             }
+                            v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
                             print_json_pretty(&val)?;
                         } else {
+                            v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
                             println!(
                                 "Audit Layout: {} [domain={}] | Health: {} ({} findings) | Dims: {} (anomalies: {}) | Leaders bound: {}",
                                 res.active_layout,
@@ -4418,6 +4452,7 @@ fn run() -> Result<(), String> {
                             }
                         }
                     } else {
+                        v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
                         println!(
                             "Audit Layout: {} [domain={}] | Health: {} ({} findings) | Dims: {} (anomalies: {}) | Leaders bound: {}",
                             res.active_layout,
@@ -4467,11 +4502,11 @@ fn run() -> Result<(), String> {
             save_context,
             json,
         } => {
-            let (source_file, pack) = v7_bridge::resolve_rule_pack(
+            let (source_file, pack) = v7_bridge::resolve_rule_pack_readonly(
                 Path::new(&file_b),
                 context.as_deref(),
-                save_context,
             )?;
+            let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
             let out_is_pdf = out
                 .as_deref()
                 .and_then(|p| Path::new(p).extension().and_then(|e| e.to_str()))
@@ -4509,8 +4544,10 @@ fn run() -> Result<(), String> {
                         None,
                     );
                 }
+                v7_bridge::finalize_saved_context_in_json(Path::new(&file_b), &pack, save_context, Some(&mut val))?;
                 print_json_pretty(&val)?;
             } else {
+                v7_bridge::finalize_saved_context_in_json(Path::new(&file_b), &pack, save_context, None)?;
                 println!(
                     "Diff [{}] A({}) vs B({}): unchanged={}, added={}, removed={}, modified={}",
                     res.layout,
@@ -4624,8 +4661,13 @@ fn run() -> Result<(), String> {
             layout,
             no_rotate,
             locate,
+            context,
+            save_context,
             json,
         } => {
+            let (source_file, pack) =
+                v7_bridge::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
+            let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
             let grid = aec::extract_axis_grid_rs(&file, &layout, !no_rotate)?;
             let located = if let Some(ref pt_str) = locate {
                 let parts: Vec<&str> = pt_str
@@ -4653,8 +4695,16 @@ fn run() -> Result<(), String> {
                         obj.insert("located".into(), serde_json::to_value(&loc).unwrap_or(json!(null)));
                     }
                 }
+                if let (Some(obj), Some(ctx_val)) = (
+                    val.as_object_mut(),
+                    v7_bridge::build_context_applied_json(source_file.as_deref(), &pack),
+                ) {
+                    obj.insert("context_applied".into(), ctx_val);
+                }
+                v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
                 print_json_pretty(&val)?;
             } else {
+                v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
                 println!(
                     "Axes [{}]: {} X-axes, {} Y-axes, {} intersections",
                     grid.layout,
@@ -4671,12 +4721,27 @@ fn run() -> Result<(), String> {
             file,
             layout,
             no_rotate,
+            context,
+            save_context,
             json,
         } => {
+            let (source_file, pack) =
+                v7_bridge::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
+            let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
             let rep = aec::cross_check_schedule_rs(&file, &layout, !no_rotate)?;
             if json {
-                print_json_pretty(&rep)?;
+                let mut val = serde_json::to_value(&rep)
+                    .map_err(|e| format!("Failed serializing cross_check result: {e}"))?;
+                if let (Some(obj), Some(ctx_val)) = (
+                    val.as_object_mut(),
+                    v7_bridge::build_context_applied_json(source_file.as_deref(), &pack),
+                ) {
+                    obj.insert("context_applied".into(), ctx_val);
+                }
+                v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
+                print_json_pretty(&val)?;
             } else {
+                v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
                 println!(
                     "CrossCheck [{}]: tables={} items={} match={} missing={} extra={}",
                     rep.layout,
@@ -4702,14 +4767,30 @@ fn run() -> Result<(), String> {
             other_layer,
             clash_tol,
             limit,
+            context,
+            save_context,
             json,
         } => {
+            _rust_core::error_classify::validate_finite_nonneg("--clash-tol", Some(clash_tol))?;
+            let (source_file, pack) =
+                v7_bridge::resolve_rule_pack_readonly(Path::new(&files[0]), context.as_deref())?;
+            let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
             let bl = parse_csv_list(&base_layer);
             let ol = parse_csv_list(&other_layer);
             let rep = aec::overlay_check_rs(&files, &layout, !no_rotate, &bl, &ol, clash_tol, limit)?;
             if json {
-                print_json_pretty(&rep)?;
+                let mut val = serde_json::to_value(&rep)
+                    .map_err(|e| format!("Failed serializing overlay_check result: {e}"))?;
+                if let (Some(obj), Some(ctx_val)) = (
+                    val.as_object_mut(),
+                    v7_bridge::build_context_applied_json(source_file.as_deref(), &pack),
+                ) {
+                    obj.insert("context_applied".into(), ctx_val);
+                }
+                v7_bridge::finalize_saved_context_in_json(Path::new(&files[0]), &pack, save_context, Some(&mut val))?;
+                print_json_pretty(&val)?;
             } else {
+                v7_bridge::finalize_saved_context_in_json(Path::new(&files[0]), &pack, save_context, None)?;
                 println!(
                     "OverlayCheck base={} axes={}x{} clashes={}",
                     rep.base_file, rep.base_axes[0], rep.base_axes[1], rep.total_clashes
@@ -4726,12 +4807,27 @@ fn run() -> Result<(), String> {
             file,
             layout,
             no_rotate,
+            context,
+            save_context,
             json,
         } => {
+            let (source_file, pack) =
+                v7_bridge::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
+            let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
             let rep = mcad::extract_pmi_rs(&file, &layout, !no_rotate)?;
             if json {
-                print_json_pretty(&rep)?;
+                let mut val = serde_json::to_value(&rep)
+                    .map_err(|e| format!("Failed serializing pmi result: {e}"))?;
+                if let (Some(obj), Some(ctx_val)) = (
+                    val.as_object_mut(),
+                    v7_bridge::build_context_applied_json(source_file.as_deref(), &pack),
+                ) {
+                    obj.insert("context_applied".into(), ctx_val);
+                }
+                v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
+                print_json_pretty(&val)?;
             } else {
+                v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
                 println!(
                     "PMI [{}]: GD&T={} ISO286={} Threads={} Chamfers={} Roughness={}",
                     rep.layout,
@@ -4815,11 +4911,11 @@ fn run() -> Result<(), String> {
             save_context,
             json,
         } => {
-            let (source_file, pack) = v7_bridge::resolve_rule_pack(
+            let (source_file, pack) = v7_bridge::resolve_rule_pack_readonly(
                 Path::new(&file),
                 context.as_deref(),
-                save_context,
             )?;
+            let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
             let mut all_notes: Vec<ReviewAnnotation> = Vec::new();
             if let Some(ref np) = notes_json {
                 all_notes.extend(parse_notes_json_file(np)?);
@@ -4854,8 +4950,10 @@ fn run() -> Result<(), String> {
                         None,
                     );
                 }
+                v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
                 print_json_pretty(&val)?;
             } else {
+                v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
                 println!(
                     "Annotated DXF -> {} (layer={}, added={}, audit_anomalies={})",
                     res.out_dxf_path,
@@ -4874,7 +4972,9 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            let (error_code, hint) = classify_error(&e);
+            let classified = _rust_core::error_classify::classify_error_message(&e);
+            let error_code = classified.code;
+            let hint = classified.hint;
             if want_json {
                 let envelope = json!({
                     "ok": false,
@@ -4890,11 +4990,7 @@ fn main() -> ExitCode {
             } else {
                 eprintln!("error: {e}");
             }
-            if error_code.starts_with("INVALID_") {
-                ExitCode::from(2)
-            } else {
-                ExitCode::from(1)
-            }
+            ExitCode::from(classified.exit_code)
         }
     }
 }
@@ -5490,13 +5586,30 @@ mod tests {
         assert!(top_text.contains("--gap-tol"));
         assert!(top_text.contains("--include-occluded"));
 
+        let clap_globals: HashSet<String> = top_cmd
+            .get_arguments()
+            .filter(|a| a.is_global_set())
+            .filter_map(|a| a.get_long().map(|l| format!("--{l}")))
+            .collect();
+        let spec_globals: HashSet<String> = top_schema["global_flags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect();
+        assert_eq!(
+            clap_globals, spec_globals,
+            "Top-level global_flags drift between Clap AST and command_spec!"
+        );
+
+        let domain_hidden = ["axes", "cross-check", "overlay-check", "pmi"];
         for sub in top_cmd.get_subcommands() {
-            if sub.is_hide_set() {
+            let name = sub.get_name();
+            if sub.is_hide_set() && !domain_hidden.contains(&name) {
                 continue;
             }
-            let name = sub.get_name();
             let sch = schema::build_command_schema(name)
-                .unwrap_or_else(|e| panic!("missing schema for core subcommand '{name}': {e}"));
+                .unwrap_or_else(|e| panic!("missing schema for subcommand '{name}': {e}"));
             let sch_flags_map: std::collections::HashMap<String, &serde_json::Value> = sch["flags"]
                 .as_array()
                 .unwrap()
@@ -5504,11 +5617,7 @@ mod tests {
                 .filter_map(|f| f["name"].as_str().map(|s| (s.to_string(), f)))
                 .collect();
             let sch_flags: HashSet<String> = sch_flags_map.keys().cloned().collect();
-            let mut clap_flags: HashSet<String> = top_cmd
-                .get_arguments()
-                .filter(|a| a.is_global_set())
-                .filter_map(|a| a.get_long().map(|l| format!("--{l}")))
-                .collect();
+            let mut clap_flags: HashSet<String> = clap_globals.clone();
             for arg in sub.get_arguments() {
                 let Some(long_name) = arg.get_long() else {
                     continue;
@@ -5541,6 +5650,25 @@ mod tests {
                     clap_is_bool, spec_is_bool,
                     "Bool type mismatch on '{name} {flag}': clap_is_bool={clap_is_bool}, spec={spec_entry}"
                 );
+                if let Some(enum_arr) = spec_entry.get("enum").and_then(|v| v.as_array()) {
+                    let clap_possible: Vec<String> = arg
+                        .get_possible_values()
+                        .into_iter()
+                        .map(|pv| pv.get_name().to_string())
+                        .collect();
+                    if !clap_possible.is_empty() {
+                        let spec_enum: Vec<String> = enum_arr
+                            .iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect();
+                        for expected_val in &spec_enum {
+                            assert!(
+                                clap_possible.contains(expected_val),
+                                "Enum value '{expected_val}' declared in schema for '{name} {flag}' is rejected by Clap value_parser={clap_possible:?}"
+                            );
+                        }
+                    }
+                }
             }
             // Reverse direction: every flag in command_spec MUST exist on the Clap subcommand!
             for sflag in &sch_flags {

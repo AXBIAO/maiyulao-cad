@@ -3223,6 +3223,7 @@ pub fn render_file_with_labels(
         fallback_reason = Some("unsupported_UNDERLAY".to_string());
     }
 
+    crate::error_classify::validate_theme(theme)?;
     let theme_mode = ThemeMode::parse(theme);
     let ctb_map = ctb_path
         .map(|cp| parse_ctb_file(Path::new(cp)))
