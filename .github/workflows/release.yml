@@ -149,9 +149,6 @@ jobs:
           - rust_target: aarch64-apple-darwin
             asset_target: darwin-arm64
             os: macos-15
-          - rust_target: x86_64-apple-darwin
-            asset_target: darwin-x86_64
-            os: macos-15-intel
     runs-on: ${{ matrix.os }}
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
@@ -197,9 +194,6 @@ jobs:
           - rust_target: aarch64-apple-darwin
             maturin_target: aarch64
             os: macos-15
-          - rust_target: x86_64-apple-darwin
-            maturin_target: x86_64
-            os: macos-15-intel
     runs-on: ${{ matrix.os }}
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
@@ -354,7 +348,7 @@ jobs:
   publish-pypi:
     name: Publish to PyPI
     needs: [build-macos-wheels, build-wheels, build-sdist, publish-github-release]
-    if: ${{ vars.ENABLE_PYPI_PUBLISH == 'true' || github.event_name == 'workflow_dispatch' }}
+    if: ${{ vars.ENABLE_PYPI_PUBLISH == 'true' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/tags/v11.2.1' }}
     runs-on: ubuntu-latest
     environment: pypi
     permissions:

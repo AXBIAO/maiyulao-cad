@@ -20,13 +20,13 @@
 
 </div>
 
-## What's new in v11.2.0
+## What's new in v11.2.1
 
 - **Trace a measurement.** Pass a `source_ref` from `query` to `measure --source` to check a length, or to `render --source` to highlight the entity in a PNG. Use the same drawing and layout. Paper paths report projected lengths.
 - **Check curved boundaries.** This version fixes missed spline intersections across spans, narrow loop deduplication and incorrect hole deductions when circles or ellipses cross straight edges. Large or ambiguous regions retain the existing face traversal when resource or provenance checks fail.
 - **Select the raster format.** `maiyulao-cad render drawing.dwg -o view.jpg --format png --json` writes `view.png`. Read `out_path` for the actual filename. Raster output supports PNG and JPEG. Unsupported suffixes such as `.webp` now raise an error unless you specify a supported format. Omit the raster format for PDF, SVG, GLB and split frames.
 
-[Full changelog](./CHANGELOG.md#1120---2026-12-15) · [Downloads and checksums](https://github.com/daugf2527/maiyulao-cad/releases)
+[Full changelog](./CHANGELOG.md#1121---2026-12-15) · [Downloads and checksums](https://github.com/daugf2527/maiyulao-cad/releases)
 
 ---
 
@@ -170,7 +170,7 @@ GH_PROXY=https://gh-proxy.com curl -fsSL https://gh-proxy.com/https://raw.github
 irm https://raw.githubusercontent.com/daugf2527/maiyulao-cad/main/install.ps1 | iex
 ```
 
-> Or grab prebuilt archives directly from [GitHub Releases](https://github.com/daugf2527/maiyulao-cad/releases) for **Windows x64**, **macOS (Apple Silicon & Intel)**, **Linux (x64 & ARM64)**, and **Android ARM64** — all with automatic native CJK font discovery.
+> Download v11.2.1 from [GitHub Releases](https://github.com/daugf2527/maiyulao-cad/releases) for **Windows x64**, **macOS Apple Silicon**, **Linux x64 and ARM64**, or **Android ARM64**. Intel Mac users can use [v11.1.0](https://github.com/daugf2527/maiyulao-cad/releases/tag/v11.1.0).
 
 ### Option 2: `npx` / `pip` / `cargo` / `Docker`
 

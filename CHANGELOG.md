@@ -2,6 +2,16 @@
 
 All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are documented here.
 
+## [11.2.1] - 2026-12-15
+
+This release includes the measurement, geometry and raster format changes from the unpublished 11.2.0 build.
+
+- Keep title block attributes within their own sheet and leave unfilled titles blank.
+- Respect host drawing layer visibility, preserve raster alignment in cropped exports and keep SVG drawing order.
+- Align paper space measurements with audit results. Avoid reporting verified square metres when units are unknown.
+- Improve curved wall measurements, ISO fit data, decimal comma parsing and repeatability across runs.
+- macOS downloads for this release cover Apple Silicon. Intel Mac users can continue using v11.1.0.
+
 ## [11.2.0] - 2026-12-15
 
 ### Measurement and geometry

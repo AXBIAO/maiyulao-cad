@@ -99,6 +99,10 @@ if (process.env.MAIYULAO_CAD_SKIP_DOWNLOAD === "1") {
 }
 
 const key = `${process.platform}:${process.arch}`;
+if (key === "darwin:x64" && VERSION === "11.2.1") {
+  console.error("Intel Mac builds are unavailable for v11.2.1. Use https://github.com/daugf2527/maiyulao-cad/releases/tag/v11.1.0");
+  process.exit(1);
+}
 const spec = TARGET_MAP[key];
 if (!spec) {
   console.warn(

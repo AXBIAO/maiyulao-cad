@@ -19,13 +19,13 @@
 
 </div>
 
-## v11.2.0 更新
+## v11.2.1 更新
 
 - **追溯量算来源**。在同一图纸和布局中，把 `query` 返回的 `source_ref` 传给 `measure --source` 复核长度，或传给 `render --source` 在 PNG 上定位图元。纸面投影长度与模型空间长度分别报告。
 - **修正曲线面积**。修复样条跨段漏交、窄环去重及圆或椭圆越过直边时误扣孔洞的问题。大分区超出预算或无法核实边来源时，保留原有构面路径。
 - **明确图片格式**。`maiyulao-cad render drawing.dwg -o view.jpg --format png --json` 会生成 `view.png`，以返回的 `out_path` 为准。普通位图支持 PNG 和 JPEG。未指定格式时，不支持的后缀（如 `.webp`）会报错。导出 PDF、SVG、GLB 和拆图时请省略位图格式。
 
-[完整更新记录](./CHANGELOG.md#1120---2026-12-15) · [发布包与校验值](https://github.com/daugf2527/maiyulao-cad/releases)
+[完整更新记录](./CHANGELOG.md#1121---2026-12-15) · [发布包与校验值](https://github.com/daugf2527/maiyulao-cad/releases)
 
 ---
 
@@ -174,7 +174,7 @@ GH_PROXY=https://gh-proxy.com curl -fsSL https://gh-proxy.com/https://raw.github
 irm https://raw.githubusercontent.com/daugf2527/maiyulao-cad/main/install.ps1 | iex
 ```
 
-> 也可直接前往 [GitHub Releases](https://github.com/daugf2527/maiyulao-cad/releases) 下载对应系统的免安装包（支持 **Windows x64**、**macOS Apple Silicon / Intel**、**Linux x64 / ARM64**、**Android ARM64**，全平台自动识别系统自带中文字体，解压即用）。
+> 在 [GitHub Releases](https://github.com/daugf2527/maiyulao-cad/releases) 下载 v11.2.1 免安装包，支持 **Windows x64**、**macOS Apple Silicon**、**Linux x64 / ARM64** 和 **Android ARM64**。Intel Mac 用户可继续使用 [v11.1.0](https://github.com/daugf2527/maiyulao-cad/releases/tag/v11.1.0)。
 
 ### 方式 2：前端 / Python / Rust / Docker 生态一键装
 

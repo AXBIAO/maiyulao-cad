@@ -282,6 +282,10 @@ else
   esac
 fi
 
+if [ "$OS_TAG-$ARCH_TAG" = "darwin-x86_64" ] && [ "$VERSION" = "v11.2.1" ]; then
+  printf '%s\n' 'Intel Mac builds are unavailable for v11.2.1. Use https://github.com/daugf2527/maiyulao-cad/releases/tag/v11.1.0' >&2
+  exit 1
+fi
 INSTALL_DIR="${MAIYULAO_CAD_INSTALL_DIR:-$DEFAULT_DIR}"
 ASSET="maiyulao-cad-${VERSION}-${OS_TAG}-${ARCH_TAG}.tar.gz"
 BASE="https://github.com/${REPO}/releases/download/${VERSION}"
