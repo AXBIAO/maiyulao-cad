@@ -424,13 +424,18 @@ pub fn resolve_external_image_path(raw_path: &str, parent_path: &Path) -> Option
     resolve_external_path_inner(raw_path, parent_path, &policy, is_allowed_image_extension).ok()
 }
 
+/// A local block can retain its original library name in the path field.
+/// Only the attachment and overlay flags authorize external file lookup.
+pub(crate) fn is_xref_block(br: &acadrust::tables::BlockRecord) -> bool {
+    br.flags.is_xref || br.flags.is_xref_overlay
+}
+
 /// Report resolved vs missing vs sandbox-blocked XREFs for all external-reference block records in `doc`.
 pub fn collect_xref_status_rs(doc: &CadDocument, parent_path: &Path) -> Vec<XrefStatusItem> {
     let policy = current_xref_sandbox_policy(parent_path);
     let mut items = Vec::new();
     for br in doc.block_records.iter() {
-        let is_xref = br.flags.is_xref || br.flags.is_xref_overlay || !br.xref_path.trim().is_empty();
-        if !is_xref {
+        if !is_xref_block(br) {
             continue;
         }
         let lookup = resolve_external_path_inner(&br.xref_path, parent_path, &policy, is_allowed_xref_extension);
@@ -641,15 +646,16 @@ fn resolve_xrefs_inner(
         if crate::mcp_stdio::request_cancelled() {
             break;
         }
+        if !is_xref_block(br) {
+            continue;
+        }
         let mut record = |reason| {
             if let Some(f) = failures.as_deref_mut() {
                 f.local.insert(br.name.to_ascii_lowercase(), reason);
             }
         };
         if br.xref_path.trim().is_empty() {
-            if br.flags.is_xref || br.flags.is_xref_overlay {
-                record("empty_decoded_path");
-            }
+            record("empty_decoded_path");
             continue;
         }
         // AutoCAD protocol: Overlay XREFs are never loaded transitively at depth > 0.
@@ -1760,6 +1766,34 @@ mod tests {
         br.xref_path = xref_path.to_string();
         doc.block_records.add(br).unwrap();
         DxfWriter::new(&doc).write_to_file(path).unwrap();
+    }
+
+    #[test]
+    fn xref_flags_distinguish_local_library_paths_from_missing_references() {
+        let dir = make_temp_dir("xref_flags");
+        let host = dir.join("host.dxf");
+        DxfWriter::new(&CadDocument::new()).write_to_file(dir.join("library.dxf")).unwrap();
+        let mut doc = CadDocument::new();
+        let mut local = BlockRecord::new("Local");
+        local.xref_path = "library.dxf".into();
+        doc.block_records.add(local).unwrap();
+        assert!(!crate::scene_ir::doc_has_any_wipeout_or_xref(&doc));
+        assert!(resolve_xrefs_rs(&doc, &host, DEFAULT_XREF_MAX_DEPTH).is_empty());
+
+        let mut overlay = BlockRecord::new("Overlay");
+        overlay.flags.is_xref_overlay = true;
+        overlay.xref_path = "EXTENSIONLESS".into();
+        doc.block_records.add(overlay).unwrap();
+        let mut attachment = BlockRecord::new("Attachment");
+        attachment.flags.is_xref = true;
+        doc.block_records.add(attachment).unwrap();
+        assert!(crate::scene_ir::doc_has_any_wipeout_or_xref(&doc));
+        let statuses = collect_xref_status_rs(&doc, &host);
+        assert_eq!(statuses.len(), 2);
+        assert!(statuses.iter().all(|s| !s.found));
+        assert!(statuses.iter().any(|s| s.block_name == "Overlay" && s.is_overlay));
+        assert!(statuses.iter().any(|s| s.block_name == "Attachment" && !s.is_overlay));
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

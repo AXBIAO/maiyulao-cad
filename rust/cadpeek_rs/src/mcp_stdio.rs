@@ -30,7 +30,7 @@ use crate::tiles::{generate_tiles_with_opts_and_layers_rs, parse_gcp_arg, GcpPoi
 use crate::topology::diff_impl_opts_with_theme;
 use crate::v7_bridge;
 use crate::{
-    attach_frames_to_inspect_obj, format_inspect_obj_value, inspect_for_output,
+    attach_frames_to_inspect_obj, format_inspect_obj_value, inspect_for_output_scoped,
     list_target_layouts_for_all_file, load_cad_doc_cached, search_file_rs,
     truncate_json_array, CORE_VERSION,
 };
@@ -847,6 +847,7 @@ fn inspect_single_layout_mcp_value(
     file: &str,
     cached: &crate::CachedCadDoc,
     layout: &str,
+    single_layout: bool,
     no_rotate: bool,
     fields: Option<&str>,
     full: bool,
@@ -858,8 +859,8 @@ fn inspect_single_layout_mcp_value(
     source_file: Option<&Path>,
     pack: &cad_plugin_api::RulePack,
 ) -> Result<Value, String> {
-    let (res, frames) = inspect_for_output(
-        file, cached, layout, !no_rotate, include_occluded, fields, include_entities,
+    let (res, frames) = inspect_for_output_scoped(
+        file, cached, layout, !no_rotate, include_occluded, fields, include_entities, single_layout,
     )?;
     let mut val = format_inspect_obj_value(&res, fields, full, max_texts, include_entities);
     if let (Some(fr), Some(obj)) = (frames.as_ref(), val.as_object_mut()) {
@@ -976,6 +977,7 @@ fn tool_cad_inspect(args: &Value) -> Result<Value, String> {
                 file,
                 &cached,
                 lay,
+                false,
                 no_rotate,
                 fields,
                 full,
@@ -1002,6 +1004,7 @@ fn tool_cad_inspect(args: &Value) -> Result<Value, String> {
         file,
         &cached,
         layout,
+        true,
         no_rotate,
         fields,
         full,

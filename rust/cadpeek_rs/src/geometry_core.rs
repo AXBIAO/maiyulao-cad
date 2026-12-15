@@ -406,9 +406,11 @@ pub fn resolve_active_layout_with_reason<'a>(
         let ents = layout_entities(doc, br_h);
         let mut vis = 0usize;
         let mut ann = 0usize;
+        let mut native_tables = 0usize;
         for e in &ents {
             if entity_is_visible(e, layer_states) {
                 vis += 1;
+                native_tables += usize::from(matches!(e, EntityType::Table(_)));
                 if matches!(
                     e,
                     EntityType::Text(_)
@@ -426,6 +428,8 @@ pub fn resolve_active_layout_with_reason<'a>(
             raw_name: raw_name.clone(),
             entities: vis,
             annotations: ann,
+            direct_native_tables: native_tables,
+            block_handle: br_h,
         });
         cached_ents.push((raw_name, br_h, ents, vis, ann));
     }
@@ -2169,7 +2173,7 @@ pub(crate) fn exact_insert_bbox_mat4(
         return None;
     }
     let br = cad_kernel::resolve_insert_block(doc, ins)?;
-    if br.flags.is_xref {
+    if crate::fidelity_ext::is_xref_block(br) {
         return None;
     }
     let key = ins.block_name.to_ascii_lowercase();
@@ -2429,6 +2433,10 @@ pub struct LayoutSummary {
     pub raw_name: String,
     pub entities: usize,
     pub annotations: usize,
+    /// Visible ACAD_TABLE entities owned directly by this layout, before INSERT expansion.
+    pub direct_native_tables: usize,
+    #[serde(skip)]
+    pub(crate) block_handle: Handle,
 }
 
 #[derive(Serialize, Clone, Default)]

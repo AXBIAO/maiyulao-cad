@@ -5899,9 +5899,7 @@ fn polygon_edges_intersect_bbox(poly: &[[f64; 2]], bbox: [f64; 4]) -> bool {
 /// drawing may contain `WIPEOUT` masks, `P1-D`).
 pub(crate) fn doc_has_any_wipeout_or_xref(doc: &CadDocument) -> bool {
     doc.block_records.iter().any(|br| {
-        br.flags.is_xref
-            || br.flags.is_xref_overlay
-            || !br.xref_path.trim().is_empty()
+        crate::fidelity_ext::is_xref_block(br)
             || br
                 .entity_handles
                 .iter()

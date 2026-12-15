@@ -54,6 +54,8 @@ pub struct DrawingHealthReport {
     pub summary: String,
     #[serde(default)]
     pub has_title_block: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub paper_title_block_layouts: Vec<String>,
     #[serde(default)]
     pub missing_shx_fonts: Vec<String>,
     #[serde(default)]
@@ -68,6 +70,7 @@ struct HealthInputs<'a> {
     table_count: usize,
     has_bbox: bool,
     has_title_block: bool,
+    paper_title_block_layouts: Vec<&'a str>,
     design_notes_empty: bool,
     needs_oda_fallback: bool,
     oda_fallback_reason: Option<&'a str>,
@@ -201,7 +204,7 @@ fn evaluate_health_inputs(inputs: &HealthInputs<'_>) -> DrawingHealthReport {
             });
         }
 
-        if !inputs.has_title_block && inputs.text_count >= 20 {
+        if !inputs.has_title_block && inputs.paper_title_block_layouts.is_empty() && inputs.text_count >= 20 {
             advisories.push("no_title_block_detected".to_string());
             findings.push(HealthFinding {
                 code: "MISSING_TITLE_BLOCK".to_string(),
@@ -302,6 +305,7 @@ fn evaluate_health_inputs(inputs: &HealthInputs<'_>) -> DrawingHealthReport {
         findings,
         summary,
         has_title_block: inputs.has_title_block,
+        paper_title_block_layouts: inputs.paper_title_block_layouts.iter().map(|s| s.to_string()).collect(),
         missing_shx_fonts: inputs.missing_shx_fonts.clone(),
         advisories,
     }
@@ -462,6 +466,18 @@ fn collect_doc_hygiene_counts(
     }
 }
 
+fn paper_titles(inspect: &InspectOutput) -> Vec<&str> {
+    inspect.paper_layouts_summary.iter()
+        .filter(|p| p.title_block.is_some())
+        .map(|p| p.name.as_str())
+        .collect()
+}
+
+fn design_notes_missing(inspect: &InspectOutput) -> bool {
+    inspect.design_notes.is_empty()
+        && inspect.paper_layouts_summary.iter().all(|p| p.design_notes_count == 0)
+}
+
 fn evaluate_health_from_inspect(
     file: &str,
     inspect: &InspectOutput,
@@ -499,7 +515,8 @@ fn evaluate_health_from_inspect(
         table_count,
         has_bbox: inspect.bbox.is_some(),
         has_title_block: inspect.title_block.is_some(),
-        design_notes_empty: inspect.design_notes.is_empty(),
+        paper_title_block_layouts: paper_titles(inspect),
+        design_notes_empty: design_notes_missing(inspect),
         needs_oda_fallback: inspect.needs_oda_fallback,
         oda_fallback_reason: inspect.oda_fallback_reason.as_deref(),
         overridden_dim_count,
@@ -653,7 +670,8 @@ fn health_for_scope(
         table_count,
         has_bbox: inspect.bbox.is_some() && vis_filtered > 0,
         has_title_block: inspect.title_block.is_some(),
-        design_notes_empty: text_filtered == 0 && inspect.design_notes.is_empty(),
+        paper_title_block_layouts: paper_titles(&inspect),
+        design_notes_empty: text_filtered == 0 && design_notes_missing(&inspect),
         needs_oda_fallback: inspect.needs_oda_fallback,
         oda_fallback_reason: inspect.oda_fallback_reason.as_deref(),
         overridden_dim_count,
@@ -2096,6 +2114,7 @@ mod tests {
             table_count: 0,
             has_bbox: true,
             has_title_block: false,
+            paper_title_block_layouts: vec![],
             design_notes_empty: true,
             needs_oda_fallback: true,
             oda_fallback_reason: Some("3d_solid_dominant"),
@@ -2127,6 +2146,7 @@ mod tests {
             table_count: 1,
             has_bbox: true,
             has_title_block: false, // ignored because text_count < 20
+            paper_title_block_layouts: vec![],
             design_notes_empty: true, // ignored because text_count < 20
             needs_oda_fallback: false,
             oda_fallback_reason: None,

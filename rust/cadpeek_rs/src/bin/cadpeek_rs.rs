@@ -1539,8 +1539,8 @@ fn inspect_all_layouts_payload(
     let mut primary_res: Option<InspectOutput> = None;
     let mut layouts_inspected: Vec<Value> = Vec::with_capacity(layout_names.len());
     for lay in &layout_names {
-        let (res, frames) = inspect_for_output(
-            file, cached, lay, !no_rotate, include_occluded, fields, include_entities,
+        let (res, frames) = _rust_core::inspect_for_output_scoped(
+            file, cached, lay, !no_rotate, include_occluded, fields, include_entities, false,
         )?;
         let mut obj_val =
             format_inspect_obj_value(&res, fields, full, max_texts, include_entities);
