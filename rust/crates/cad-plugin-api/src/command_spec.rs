@@ -325,6 +325,9 @@ impl CommandSpec {
         obj.insert("key_flags".into(), json!(self.key_flags_list()));
         obj.insert("args".into(), Value::Array(positional));
         obj.insert("flags".into(), Value::Array(flags));
+        if let Some(create) = self.args.iter().find(|a| a.name == "create") {
+            obj.insert("drawing_schema".into(), create.to_mcp_property_schema());
+        }
         obj.insert("json_output_keys".into(), json!(self.json_output_keys));
         obj.insert("examples".into(), json!(self.examples));
         Value::Object(obj)
@@ -891,8 +894,27 @@ const DIFF_ARGS: &[ArgSpec] = &[
     ARG_JSON_CLI_ONLY,
 ];
 
+const DRAWING_SCHEMA: &str = r#"{
+    "type":"object","additionalProperties":false,"required":["units","entities"],
+    "properties":{
+        "units":{"enum":["mm","cm","m","in","ft"]},
+        "dimension_height":{"type":"number","exclusiveMinimum":0},
+        "layers":{"type":"array","items":{"type":"object","required":["name","color"],"properties":{"name":{"type":"string"},"color":{"type":"integer","minimum":1,"maximum":255}}}},
+        "blocks":{"type":"array","items":{"type":"object","required":["name","entities"],"properties":{"name":{"type":"string"},"entities":{"type":"array","minItems":1,"items":{"type":"object"},"description":"Local primitives relative to [0,0]. No inserts or dimensions."}}}},
+        "entities":{"type":"array","minItems":1,"items":{
+            "type":"object","required":["type"],
+            "properties":{"type":{"enum":["line","rect","polyline","circle","arc","text","insert","dimension"]},"layer":{"type":"string","default":"0"}},
+            "description":"All points [x,y]. line/rect: from,to. polyline: points,closed?. circle: center,radius. arc: center,radius,start_deg,end_deg (CCW). text: at,value,height,rotation_deg?. insert: at,block,scale?,rotation_deg?. dimension: from,to,axis (x or y),offset (signed perpendicular distance from first point)."
+        }}
+    }
+}"#;
+
 const ANNOTATE_ARGS: &[ArgSpec] = &[
-    pos("file", ArgType::Path, true, "Path to source .dwg or .dxf file"),
+    pos("file", ArgType::Path, false, "Source .dwg or .dxf file for review. Omit for create."),
+    ArgSpec {
+        mcp_schema_json: Some(DRAWING_SCHEMA),
+        ..flg("create", "--create", None, ArgType::Path, false, None, &[], "Create a new Model drawing. CLI takes a JSON file or - for stdin. MCP takes the inline drawing object. Supply only create and out.")
+    },
     flg("out", "--out", Some("-o"), ArgType::Path, true, None, &[], "Output .dxf or .dwg file path (must differ from input file)"),
     flg_cli_only("note", "--note", None, ArgType::StringArray, false, None, &[], "Repeatable review callout: \"x,y,message\" (commas allowed in message)"),
     mcp_prop(
@@ -1025,14 +1047,16 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
         name: "annotate",
         mcp_tool_name: "cad_annotate",
         verb: VerbKind::Annotate,
-        summary: "Non-destructively draw AI review revision clouds & callouts on a dedicated layer to a new .dxf or .dwg file",
+        summary: "Create an editable .dxf or .dwg from scratch (create + out), or add review notes to a copy (file + out)",
         output_kind: "dxf|dwg+json",
         args: ANNOTATE_ARGS,
         json_output_keys: &[
             "ok", "input_path", "out_dxf_path", "layer",
             "annotations_added", "audit_anomalies_added", "elicitation",
+            "mode", "out_path", "format", "units", "entities_created", "blocks_created", "layers_created", "readback_verified",
         ],
         examples: &[
+            "maiyulao-cad annotate --create plan.json -o plan.dwg --json",
             "maiyulao-cad annotate drawing.dwg -o reviewed.dxf --note \"1200,850,Verify clearance\" --include-audit --json",
         ],
     },

@@ -22,6 +22,7 @@ pub use cad_kernel::expander;
 pub mod fidelity_ext;
 pub use cad_kernel::format_units;
 pub(crate) mod hatch_table;
+pub mod drawing;
 pub mod health_annotate;
 pub mod lazy_font;
 pub mod mcp_stdio;

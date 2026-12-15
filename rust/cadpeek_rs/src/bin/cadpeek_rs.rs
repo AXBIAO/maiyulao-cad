@@ -193,6 +193,7 @@ AI AGENT QUICKSTART (7 ORTHOGONAL CORE PRIMITIVES):
   5. audit / diff / annotate — QA audit (with objective hygiene findings), revision diff & review markup:
        maiyulao-cad audit drawing.dwg --json
        maiyulao-cad diff rev1.dwg rev2.dwg -o redline.jpg --json
+       maiyulao-cad annotate --create drawing.json -o plan.dwg --json
        maiyulao-cad annotate drawing.dwg -o reviewed.dxf --note \"100,200,Check clearance\" --include-audit --json
        maiyulao-cad mcp   # pure-Rust stdio MCP server (7 core tools by default; --profile full for 15 legacy)
 
@@ -1305,19 +1306,24 @@ AI AGENT NOTES:
         #[arg(long)]
         json: bool,
     },
-    /// Non-destructively draw AI review revision clouds & callouts on a dedicated layer to a new .dxf or .dwg file
+    /// Create an editable .dxf or .dwg from JSON, or add review notes to a copy
     #[command(after_long_help = "\
 EXAMPLES:
+  maiyulao-cad annotate --create drawing.json -o plan.dwg --json
   maiyulao-cad annotate drawing.dwg -o reviewed.dxf --note \"1200,850,Check beam depth, verify stirrups\" --json
   maiyulao-cad annotate drawing.dwg -o reviewed.dwg --notes-json notes.json --include-audit --json
 AI AGENT NOTES:
+  * --create takes JSON, see maiyulao-cad schema annotate for drawing_schema. The output must be new.
   * Supports both .dxf and .dwg output paths (via DxfWriter / DwgWriter).
   * Strictly refuses to overwrite the input CAD file (must specify a distinct -o .dxf/.dwg path).
   * --note is repeatable; parses the first 2 commas (`x,y,message`) so messages can contain commas.
   * --include-audit automatically adds overridden dimension anomalies from `audit`.")]
     Annotate {
         /// Path to source .dwg or .dxf file
-        file: String,
+        file: Option<String>,
+        /// Create an editable Model drawing from JSON (units, layers, blocks, entities). Use - for stdin.
+        #[arg(long, conflicts_with_all = ["file", "note", "notes_json", "include_audit", "layer", "layout", "no_rotate", "allow_lossy_dwg", "strict_lossless", "context", "save_context"])]
+        create: Option<String>,
         /// Output .dxf or .dwg file path (must differ from input file)
         #[arg(short = 'o', long = "out")]
         out: String,
@@ -4789,6 +4795,7 @@ fn run() -> Result<(), String> {
         }
         Commands::Annotate {
             file,
+            create,
             out,
             note,
             notes_json,
@@ -4802,6 +4809,16 @@ fn run() -> Result<(), String> {
             save_context,
             json,
         } => {
+            if let Some(spec) = create {
+                let result = _rust_core::drawing::create_from_file(&spec, &out)?;
+                if json {
+                    print_json_pretty(&result)?;
+                } else {
+                    println!("Created {} ({} model entities)", out, result["entities_created"]);
+                }
+                return Ok(());
+            }
+            let file = file.ok_or("InvalidArgs: provide a source drawing or --create <spec.json>")?;
             let (source_file, pack) = v7_bridge::resolve_rule_pack(
                 Path::new(&file),
                 context.as_deref(),

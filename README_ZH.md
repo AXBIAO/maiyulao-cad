@@ -151,7 +151,7 @@ flowchart LR
 | **`render`** | **全能高清输出器** | 按后缀自动出高清裁图 JPG/PNG、中文可搜索矢量 PDF、分层 SVG、`--split-frames` 拆图、`--tiles` 卫星地图瓦片 |
 | **`audit`** | **客观审图质检员** | 抓手改假尺寸（文本 vs 几何）、引线指向绑定、`--domain aec`（建筑轴网/表图核对/天正）、`--domain mcad`（机械公差） |
 | **`diff`** | **版本对比找茬王** | 平移不变容差 + `--auto-align` 自动配准比对增删改，直出 CAD 修订云线红线 PDF / JPG |
-| **`annotate`** | **无损批注回写器** | 把审图意见与假尺寸告警画成修订云线写进新 `.dwg` / `.dxf` 的专属图层，绝不破坏原图 |
+| **`annotate`** | **创建图纸和写入批注** | 用 `--create` 从 JSON 新建二维图纸，也可以把审图意见与假尺寸告警画成修订云线写进新 `.dwg` / `.dxf` 的专属图层，绝不破坏原图 |
 
 ---
 
@@ -258,9 +258,15 @@ maiyulao-cad audit drawing.dwg --domain aec --with-axes --json
 # 6. 两版图纸自动配准找茬并输出修订云线红线 PDF
 maiyulao-cad diff v1.dwg v2.dwg --tol 0.5 --auto-align -o redline.pdf --json
 
+# 从零创建可编辑平面图，再单独测量外轮廓
+maiyulao-cad annotate --create examples/apartment.json -o apartment.dwg --json
+maiyulao-cad measure apartment.dwg --layer AREA --loops --json
+
 # 7. 把审图批注与假尺寸告警无损写回新 .dwg 文件
 maiyulao-cad annotate drawing.dwg -o reviewed.dwg --note "1200,850,核对梁高与配筋" --include-audit --json
 ```
+
+[平面图示例](examples/apartment.json) 的外轮廓是 10 米 × 7.2 米，包含墙体，面积为 72 平方米。[绘图指南](examples/drawing.md) 包含 JSON 字段、MCP 调用和 Python 示例。
 
 ### Python SDK（超薄 PyO3 原生绑定）
 ```python

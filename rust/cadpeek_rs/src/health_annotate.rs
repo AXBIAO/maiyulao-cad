@@ -1589,6 +1589,21 @@ fn publish_annotation(
     verify: impl FnOnce(&CadDocument) -> Result<(), String>,
 ) -> Result<(), String> {
     use crate::cache_version::{check_cancelled, FileVersion};
+    let path = stage_drawing(target, is_dwg, write, verify)?;
+    if !version.same_content(FileVersion::read(source, None)?) || same_target_path(source, target) {
+        return Err("InputChanged: original drawing changed during annotation".into());
+    }
+    check_cancelled()?;
+    path.persist(target).map_err(|e| format!("Annotation replace failed: {}", e.error))
+}
+
+pub(crate) fn stage_drawing(
+    target: &Path,
+    is_dwg: bool,
+    write: impl FnOnce(&mut std::io::BufWriter<&mut fs::File>) -> Result<(), String>,
+    verify: impl FnOnce(&CadDocument) -> Result<(), String>,
+) -> Result<tempfile::TempPath, String> {
+    use crate::cache_version::check_cancelled;
     use std::io::Write;
     let parent = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     fs::create_dir_all(parent).map_err(|e| format!("Annotation directory: {e}"))?;
@@ -1616,11 +1631,7 @@ fn publish_annotation(
         verify(&reread)?;
     }
     check_cancelled()?;
-    if !version.same_content(FileVersion::read(source, None)?) || same_target_path(source, target) {
-        return Err("InputChanged: original drawing changed during annotation".into());
-    }
-    check_cancelled()?;
-    path.persist(target).map_err(|e| format!("Annotation replace failed: {}", e.error))
+    Ok(path)
 }
 
 pub fn annotate_review_dxf_rs(

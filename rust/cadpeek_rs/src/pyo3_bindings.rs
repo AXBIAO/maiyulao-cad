@@ -813,6 +813,14 @@ fn compute_health_json(
 }
 
 #[pyfunction]
+fn create_drawing_json(py: Python<'_>, spec_json: &str, out_path: &str) -> PyResult<String> {
+    compute(py, || {
+        let spec = serde_json::from_str(spec_json).map_err(|e| format!("InvalidArgs: {e}"))?;
+        crate::drawing::create(&spec, out_path).map(|value| value.to_string())
+    }).map_err(map_err)
+}
+
+#[pyfunction]
 #[pyo3(signature = (input_path, out_dxf_path, notes_json="[]", include_audit_anomalies=false, layer_name=None, layout="auto", auto_rotate=true, allow_lossy_dwg=false, strict_lossless=false))]
 #[allow(clippy::too_many_arguments)]
 fn annotate_review_dxf_json(
@@ -1046,6 +1054,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(export_svg_json, m)?)?;
     m.add_function(wrap_pyfunction!(export_labels_json, m)?)?;
     m.add_function(wrap_pyfunction!(compute_health_json, m)?)?;
+    m.add_function(wrap_pyfunction!(create_drawing_json, m)?)?;
     m.add_function(wrap_pyfunction!(annotate_review_dxf_json, m)?)?;
     Ok(())
 }

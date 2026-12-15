@@ -2388,8 +2388,14 @@ fn parse_annotations_value(val: &Value) -> Result<Vec<ReviewAnnotation>, String>
 }
 
 fn tool_cad_annotate(args: &Value) -> Result<Value, String> {
-    let file = req_str(args, "file")?;
     let out = req_str(args, "out")?;
+    if let Some(spec) = args.get("create") {
+        if args.as_object().is_none_or(|obj| obj.len() != 2) {
+            return Err("InvalidArgs: create accepts only create and out, without a source file or review options".into());
+        }
+        return crate::drawing::create(spec, out);
+    }
+    let file = req_str(args, "file")?;
     let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
     let save_context = opt_bool(args, "save_context", false);
     let (source_file, pack) =

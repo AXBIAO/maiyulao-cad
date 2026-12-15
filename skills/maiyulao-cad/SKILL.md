@@ -1,6 +1,6 @@
 ---
 name: maiyulao-cad
-description: Read, inspect, query, measure, render (PNG/JPEG/OCG-PDF/SVG/tiles/GeoJSON/DWG-split), audit (with AEC/MCAD/standards profiles), RANSAC-aligned diff, and annotate binary AutoCAD .dwg, .dxf, and .dst sheet sets using pure-Rust maiyulao-cad v11.2.1 (zero AutoCAD/ODA/Python required).
+description: Draw, inspect, query, measure, render (PNG/JPEG/OCG-PDF/SVG/tiles/GeoJSON/DWG-split), audit (with AEC/MCAD/standards profiles), RANSAC-aligned diff, and annotate binary AutoCAD .dwg, .dxf, and .dst sheet sets using pure-Rust maiyulao-cad v11.2.1 (zero AutoCAD/ODA/Python required).
 ---
 
 # `maiyulao-cad` v11.2.1 — Agent-Native CAD Blueprint Reading SOP
@@ -67,7 +67,7 @@ maiyulao-cad doctor --json
 | 4 | `maiyulao-cad render <file> -o <out>` | **Produce visuals / splits** | Auto-routes by `-o` extension or mode: `.jpg/.png` (VLM-budget crop + `--grid` + `--labels-json`), `.pdf` (searchable vector PDF with **OCG toggleable CAD layers** + `--layout all`), `.svg` (layer-grouped vector SVG), `--split-frames` / `--export-cad-dir ./sheets --cad-format dwg\|dxf`, or `--tiles [--gcp "x,y,lon,lat"...] [--format png\|jpg\|geojson]`. Honors `--allow-external-xrefs`. |
 | 5 | `maiyulao-cad audit <file>` | **Inspect quality & semantics** | Core QA audit + embedded `0-100` `health` score/grade + dimension tamper checks + leader binding + area checks. Pass `--standards <std.dws\|std.dwt\|rules.toml>` to validate directly against enterprise AutoCAD `.dws`/`.dwt` standards or TOML rule packs; `--domain aec` for AxisGrid + Door/Window schedule cross-check + TianZheng decode; `--domain mcad` for GD&T + GB/T 1800 / ISO 286 fits + threads/chamfers/roughness; `--with-axes` for grid coordinates. |
 | 6 | `maiyulao-cad diff <old> <new>` | **Compare revisions** | 3-tier geometric/semantic diff with `--auto-align` (RANSAC + Umeyama 2D similarity alignment for shifted/rotated/scaled revisions), `--with-axes`, and `-o redline.jpg\|redline.pdf`. |
-| 7 | `maiyulao-cad annotate <file> -o <out>` | **Write markups** | Sole write verb: non-destructively writes revision clouds & review notes to a new `.dxf` or native binary `.dwg` (`--note "x,y,msg"`, `--notes-json`, `--include-audit`, `--layer`). |
+| 7 | `maiyulao-cad annotate <file> -o <out>` | **Draw or annotate** | Use `--create plan.json -o new.dwg` to create new drawings. Review mode non-destructively writes revision clouds & review notes to a new `.dxf` or native binary `.dwg` (`--note "x,y,msg"`, `--notes-json`, `--include-audit`, `--layer`). |
 
 > **System & Domain Shortcuts**: `doctor --json` (environment self-check), `schema [cmd]` (typed JSON schema), `mcp [--profile core|aec|mcad|full]` (native pure-Rust JSON-RPC 2.0 stdio MCP server). Legacy & domain shortcuts (`crop`, `pdf`, `svg`, `tile`, `search`, `loops`, `stats`, `frames`, `health`, `batch`, `catalog-search`, `match-symbol`, `axes`, `cross-check`, `overlay-check`, `pmi`) remain 100% supported as hidden aliases.
 
@@ -80,6 +80,19 @@ maiyulao-cad doctor --json
   - `--include-occluded` opts in to inspect/query/measure entities otherwise hidden under `WIPEOUT` or `XCLIP` boundaries.
 - **Project Context Persistence (`.maiyulao-context.toml`)**:
   - Example: `maiyulao-cad measure plan.dwg --context '{"domain":"aec_arch","base_unit":"mm"}' --save-context --json` writes `.maiyulao-context.toml` next to the drawing for automatic reuse across all sheets in that folder.
+
+### Create editable CAD geometry
+
+Check `maiyulao-cad schema annotate` for `drawing_schema`. Use `annotate --create plan.json -o plan.dwg --json` to create a new Model drawing. The JSON file contains the value of `create` below. MCP accepts the full object as arguments to `cad_annotate`.
+
+```json
+{"out":"plan.dwg","create":{"units":"mm","entities":[
+  {"type":"rect","from":[0,0],"to":[4000,3000]},
+  {"type":"dimension","axis":"x","from":[0,0],"to":[4000,0],"offset":-500}
+]}}
+```
+
+Use explicit units and confirmed measurements. Ask for missing design dimensions before claiming site accuracy. Keep area outlines on a dedicated layer. Verify `readback_verified`, render a preview and run `measure --loops --layer AREA` if the outline is on AREA. Never infer real-world accuracy from dimensions generated from the same coordinates. Choose a fresh output path for each revision.
 
 ## 4. MCP Server Profiles (Recommended Zero-Python Integration)
 - **General CAD (`core`, default — 7 tools)**: `maiyulao-cad mcp` → `cad_inspect`, `cad_query`, `cad_measure`, `cad_render`, `cad_audit`, `cad_diff`, `cad_annotate`.

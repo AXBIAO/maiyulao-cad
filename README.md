@@ -248,9 +248,15 @@ maiyulao-cad audit drawing.dwg --domain aec --with-axes --json
 # 6. DIFF — RANSAC auto-aligned revision diff with wavy redline PDF
 maiyulao-cad diff v1.dwg v2.dwg --tol 0.5 --auto-align -o redline.pdf --json
 
+# Create a new editable drawing from the sample JSON
+maiyulao-cad annotate --create examples/apartment.json -o apartment.dwg --json
+maiyulao-cad measure apartment.dwg --layer AREA --loops --json
+
 # 7. ANNOTATE — Write AI review clouds & callouts to a new .dwg / .dxf
 maiyulao-cad annotate drawing.dwg -o reviewed.dwg --note "1200,850,Verify beam depth" --include-audit --json
 ```
+
+See the [drawing guide](examples/drawing.md) for the JSON format, inline MCP arguments and Python usage.
 
 ### Python SDK (Thin PyO3 Binding)
 ```python

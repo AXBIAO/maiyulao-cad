@@ -137,6 +137,11 @@ pub fn effective_child_layer<'a>(raw_layer: &'a str, parent_layer: &'a str, dept
     }
 }
 
+/// Wrap a new block reference for insertion into the document.
+pub fn insert_entity(reference: Insert) -> EntityType {
+    EntityType::Insert(reference)
+}
+
 /// Single workspace accessor extracting `&Insert` from an `EntityType`.
 #[inline]
 pub fn as_insert(entity: &EntityType) -> Option<&Insert> {
