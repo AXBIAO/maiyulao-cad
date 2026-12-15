@@ -33,12 +33,15 @@ use crate::render::{
 };
 use crate::{
     build_layer_states, build_text_style_map, cad_text_has_underline, compute_block_bboxes,
-    compute_block_bboxes_with_xclip, compute_smart_bbox_unrounded_rs,
-    compute_smart_bbox_with_stats,
+    compute_block_bboxes_with_xclip,
     detect_ucs_deg, entity_bbox_rotated_indexed, entity_is_visible,
     expand_insert_boxes_for_smart_bbox, insert_xclip_box_wcs, is_finite_box,
     resolve_active_layout, resolve_style_wf_h, resolve_table_cell_text,
     rot_xy, text_anchor_ocs, LayerState, SmartBBoxResult,
+};
+use crate::geometry_core::{
+    compute_smart_bbox_unrounded_with_kinds, compute_smart_bbox_with_stats_and_kinds,
+    is_text_like_entity,
 };
 use acadrust::entities::attribute_definition::{
     HorizontalAlignment as AttHAlign, VerticalAlignment as AttVAlign,
@@ -136,6 +139,7 @@ impl<'a> PreparedLayout<'a> {
         let mut visible_entities = 0usize;
         let mut visible_texts = 0usize;
         let mut boxes = Vec::new();
+        let mut box_is_text = Vec::new();
         let mut ps_viewports: Vec<&'a acadrust::entities::Viewport> = Vec::new();
         let mut has_image = false;
         let mut has_underlay = false;
@@ -185,6 +189,7 @@ impl<'a> PreparedLayout<'a> {
                             &mut xboxes,
                         );
                         if !xboxes.is_empty() {
+                            box_is_text.resize(box_is_text.len() + xboxes.len(), false);
                             boxes.extend(xboxes);
                             pushed_xref = true;
                         }
@@ -193,6 +198,7 @@ impl<'a> PreparedLayout<'a> {
                 if !pushed_xref {
                     if let Some(eb) = eb_opt {
                         boxes.push(eb);
+                        box_is_text.push(is_text_like_entity(e));
                     }
                 }
             }
@@ -200,7 +206,7 @@ impl<'a> PreparedLayout<'a> {
 
         let is_ps = !raw_layout.eq_ignore_ascii_case("Model");
         if need_bbox {
-            append_ps_viewport_boxes(is_ps, &ps_viewports, &mut boxes);
+            append_ps_viewport_boxes(is_ps, &ps_viewports, &mut boxes, &mut box_is_text);
             if visible_entities <= 4 {
                 expand_sparse_inserts_into_boxes(
                     doc,
@@ -212,12 +218,13 @@ impl<'a> PreparedLayout<'a> {
                     do_rot,
                     &blk_bboxes,
                     &mut boxes,
+                    &mut box_is_text,
                 );
             }
         }
 
         let smart_bbox = if need_bbox {
-            let mut sb_opt = compute_smart_bbox_unrounded_rs(&boxes);
+            let mut sb_opt = compute_smart_bbox_unrounded_with_kinds(&boxes, Some(&box_is_text));
             // PaperSpace viewports ARE the drawing sheet — never let the P10..P90 outlier fence
             // discard a renderable VIEWPORT just because a dense title block has more small boxes.
             if is_ps {
@@ -253,13 +260,12 @@ impl<'a> PreparedLayout<'a> {
     }
 
     /// Return the framed target bbox matching `render_file_with_options` (2.5% padding or explicit override).
-    pub fn framed_bbox(&self, bbox_override: Option<(f64, f64, f64, f64)>) -> (f64, f64, f64, f64) {
+    /// Returns `None` when neither an explicit `bbox_override` nor a non-empty layout `smart_bbox` exists.
+    pub fn framed_bbox(&self, bbox_override: Option<(f64, f64, f64, f64)>) -> Option<(f64, f64, f64, f64)> {
         if let Some(b) = bbox_override {
-            (b.0.min(b.2), b.1.min(b.3), b.0.max(b.2), b.1.max(b.3))
-        } else if let Some(bbox) = self.smart_bbox {
-            crate::render::overview_frame(bbox)
+            Some((b.0.min(b.2), b.1.min(b.3), b.0.max(b.2), b.1.max(b.3)))
         } else {
-            (0.0, 0.0, 100.0, 100.0)
+            self.smart_bbox.map(crate::render::overview_frame)
         }
     }
 }
@@ -291,10 +297,12 @@ fn append_ps_viewport_boxes(
     is_ps: bool,
     ps_viewports: &[&acadrust::entities::Viewport],
     boxes: &mut Vec<(f64, f64, f64, f64)>,
+    box_is_text: &mut Vec<bool>,
 ) {
     if is_ps {
         for vpe in ps_viewports {
             boxes.push(viewport_box_2d(vpe));
+            box_is_text.push(false);
         }
     }
 }
@@ -310,6 +318,7 @@ fn expand_sparse_inserts_into_boxes(
     do_rot: bool,
     blk_bboxes: &HashMap<String, (f64, f64, f64, f64)>,
     boxes: &mut Vec<(f64, f64, f64, f64)>,
+    box_is_text: &mut Vec<bool>,
 ) {
     let mut expanded = Vec::new();
     let mut replaced = Vec::new();
@@ -348,8 +357,12 @@ fn expand_sparse_inserts_into_boxes(
         for bound in replaced {
             if let Some(pos) = boxes.iter().position(|b| *b == bound) {
                 boxes.remove(pos);
+                if pos < box_is_text.len() {
+                    box_is_text.remove(pos);
+                }
             }
         }
+        box_is_text.resize(box_is_text.len() + expanded.len(), false);
         boxes.extend(expanded);
     }
 }
@@ -391,6 +404,7 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
     do_rot: bool,
     visible_entities: usize,
     boxes: &mut Vec<(f64, f64, f64, f64)>,
+    box_is_text: &mut Vec<bool>,
 ) -> Option<SmartBBoxResult> {
     let resolved_xrefs = resolve_xrefs_rs(doc, path, 4);
     let xref_map: HashMap<String, &ResolvedXref> = resolved_xrefs
@@ -448,8 +462,12 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
                                         && (b.3 - eb.3).abs() < 1e-9
                                 }) {
                                     boxes.swap_remove(pos);
+                                    if pos < box_is_text.len() {
+                                        box_is_text.swap_remove(pos);
+                                    }
                                 }
                             }
+                            box_is_text.resize(box_is_text.len() + xboxes.len(), false);
                             boxes.extend(xboxes);
                         }
                     }
@@ -457,7 +475,7 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
             }
         }
     }
-    append_ps_viewport_boxes(is_ps, &ps_viewports, boxes);
+    append_ps_viewport_boxes(is_ps, &ps_viewports, boxes, box_is_text);
     if visible_entities <= 4 {
         expand_sparse_inserts_into_boxes(
             doc,
@@ -469,10 +487,11 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
             do_rot,
             blk_bboxes,
             boxes,
+            box_is_text,
         );
     }
 
-    let mut res_opt = compute_smart_bbox_with_stats(boxes);
+    let mut res_opt = compute_smart_bbox_with_stats_and_kinds(boxes, Some(box_is_text));
     if is_ps {
         for vpe in &ps_viewports {
             let vb = viewport_box_2d(vpe);

@@ -205,6 +205,8 @@ fn inspect_with_rows(
     let mut warning_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut warning_samples: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut boxes: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(ents.len());
+    let mut box_is_text: Vec<bool> = Vec::with_capacity(ents.len());
+    let mut minsert_cells_truncated: usize = 0;
     let mut entity_rows: Vec<(String, String, String, u16, f64, f64, f64, f64)> =
         Vec::with_capacity(if retain_rows { ents.len() } else { 0 });
     let mut entity_rows_total = 0;
@@ -591,6 +593,7 @@ fn inspect_with_rows(
         out_anchors: &mut Option<&mut Vec<GeomAnchorEntry>>,
         proxy_banners: &crate::cad_protocol::ProxyBannerRegistry,
         proxy_banners_filtered: &mut usize,
+        minsert_cells_truncated: &mut usize,
     ) {
         if depth > MAX_BLOCK_DEPTH
             || bname.is_empty()
@@ -963,13 +966,19 @@ fn inspect_with_rows(
                     let sub_bp = cad_kernel::block_base_point(doc, &sub.block_name);
                     let local_clip = xclip_index.get(sub);
                     let mut next_clips = clips.to_vec();
-                    let (cells, _) = cad_kernel::expand_insert_cells_se3(
+                    let max_cells = (cad_kernel::MAX_MINSERT_DIM as usize)
+                        * (cad_kernel::MAX_MINSERT_DIM as usize);
+                    let (cells, truncated) = cad_kernel::expand_insert_cells_se3_capped(
                         sub,
                         sub_bp,
                         None,
                         cad_kernel::MAX_MINSERT_DIM,
+                        max_cells,
                     );
-                    for cell in cells.into_iter().take(2500) {
+                    if truncated {
+                        *minsert_cells_truncated += 1;
+                    }
+                    for cell in cells {
                         let next_mat = affine_mul(parent_mat, cell.mat2d());
                         if let Some(clip) = local_clip {
                             next_clips.truncate(clips.len());
@@ -1005,6 +1014,7 @@ fn inspect_with_rows(
                             out_anchors,
                             proxy_banners,
                             proxy_banners_filtered,
+                            minsert_cells_truncated,
                         );
                     }
                 }
@@ -1130,6 +1140,7 @@ fn inspect_with_rows(
                         &mut None,
                         &proxy_banners,
                         &mut proxy_banners_filtered,
+                        &mut minsert_cells_truncated,
                     );
                 }
             }
@@ -1158,6 +1169,7 @@ fn inspect_with_rows(
 
         if let Some(eb) = annotated_entity_bbox(doc, e, &blk_bboxes, &xclip_index, &anno_mat, cos_a, sin_a, do_rot) {
             boxes.push(eb);
+            box_is_text.push(crate::geometry_core::is_text_like_entity(e));
             entity_rows_total += 1;
             if retain_rows {
                 entity_rows.push((h_hex_str.clone(), dt.to_string(), ly.clone(), aci, eb.0, eb.1, eb.2, eb.3));
@@ -1403,13 +1415,19 @@ fn inspect_with_rows(
                 }
                 let bp = cad_kernel::block_base_point(doc, &ins.block_name);
                 let local_clip = xclip_index.get(ins);
-                let (cells, _) = cad_kernel::expand_insert_cells_se3(
+                let max_cells = (cad_kernel::MAX_MINSERT_DIM as usize)
+                    * (cad_kernel::MAX_MINSERT_DIM as usize);
+                let (cells, truncated) = cad_kernel::expand_insert_cells_se3_capped(
                     ins,
                     bp,
                     None,
                     cad_kernel::MAX_MINSERT_DIM,
+                    max_cells,
                 );
-                for cell in cells.into_iter().take(2500) {
+                if truncated {
+                    minsert_cells_truncated += 1;
+                }
+                for cell in cells {
                     let mat = cell.mat2d();
                     let top_clips = local_clip.map(|clip| crate::scene_ir::ActiveClip::new(
                         clip.placed(|x, y| cell.mat4.apply_xy(x, y)), clip.inverted,
@@ -1442,6 +1460,7 @@ fn inspect_with_rows(
                         &mut Some(&mut geom_anchors),
                         &proxy_banners,
                         &mut proxy_banners_filtered,
+                        &mut minsert_cells_truncated,
                     );
                 }
             }
@@ -1723,6 +1742,7 @@ fn inspect_with_rows(
         do_rot,
         visible_entities,
         &mut boxes,
+        &mut box_is_text,
     );
     let sheet_bbox = bbox_details
         .map(|r| BBoxDict::from_bounds(r.sheet.0, r.sheet.1, r.sheet.2, r.sheet.3));
@@ -1731,6 +1751,7 @@ fn inspect_with_rows(
     let bbox_outliers_excluded = bbox_details.map(|r| r.outliers_excluded).unwrap_or(0);
     let bbox = sheet_bbox.clone();
     drop(boxes);
+    drop(box_is_text);
     bind_dim_targets_rs(&mut dims, &geom_anchors, &dedup_texts, bbox.as_ref());
 
     // 4.3 Rotation normalization: detect dominant sheet text orientation (char-weighted mode)
@@ -2243,13 +2264,19 @@ fn inspect_with_rows(
                         }
                         let bp = cad_kernel::block_base_point(doc, &ins.block_name);
                         let local_clip = xclip_index.get(ins);
-                        let (cells, _) = cad_kernel::expand_insert_cells_se3(
+                        let max_cells = (cad_kernel::MAX_MINSERT_DIM as usize)
+                            * (cad_kernel::MAX_MINSERT_DIM as usize);
+                        let (cells, truncated) = cad_kernel::expand_insert_cells_se3_capped(
                             ins,
                             bp,
                             None,
                             cad_kernel::MAX_MINSERT_DIM,
+                            max_cells,
                         );
-                        for cell in cells.into_iter().take(2500) {
+                        if truncated {
+                            minsert_cells_truncated += 1;
+                        }
+                        for cell in cells {
                             let mat = cell.mat2d();
                             let ps_clips = local_clip.map(|clip| crate::scene_ir::ActiveClip::new(
                                 clip.placed(|x, y| cell.mat4.apply_xy(x, y)), clip.inverted,
@@ -2282,6 +2309,7 @@ fn inspect_with_rows(
                                 &mut None,
                                 &proxy_banners,
                                 &mut proxy_banners_filtered,
+                                &mut minsert_cells_truncated,
                             );
                         }
                     }
@@ -2551,6 +2579,9 @@ fn inspect_with_rows(
     if probe.minsert_clamped_count > 0 {
         warning_counts.insert("minsert_grid_clamped".to_string(), probe.minsert_clamped_count);
     }
+    if minsert_cells_truncated > 0 {
+        warning_counts.insert("minsert_cells_truncated".to_string(), minsert_cells_truncated);
+    }
     for (&err_code, &cnt) in &spline_error_counts {
         *warning_counts.entry(err_code.to_string()).or_insert(0) += cnt;
     }
@@ -2599,6 +2630,9 @@ fn inspect_with_rows(
     }
     if depth_truncated_count > 0 {
         degraded_reasons.push(format!("block_depth_truncated({depth_truncated_count})"));
+    }
+    if minsert_cells_truncated > 0 {
+        degraded_reasons.push(format!("minsert_cells_truncated({minsert_cells_truncated})"));
     }
     if cycle_refs_count > 0 {
         degraded_reasons.push(format!("block_cycle_refs({cycle_refs_count})"));

@@ -1755,7 +1755,8 @@ pub fn annotate_review_dxf_with_strict_opts(
             .map_err(|e| format!("Failed to create layer '{target_layer}': {e}"))?;
     }
 
-    let robust_bbox = compute_robust_bbox_for_doc(&doc, in_p, &raw_layout, false)?;
+    let robust_bbox = compute_robust_bbox_for_doc(&doc, in_p, &raw_layout, false)
+        .unwrap_or((0.0, 0.0, 100.0, 100.0));
     let span = (robust_bbox.2 - robust_bbox.0)
         .abs()
         .max((robust_bbox.3 - robust_bbox.1).abs())

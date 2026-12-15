@@ -494,6 +494,37 @@ pub fn export_labels_json_rs(
     rendered_height: u32,
     rendered_bbox: [f64; 4],
 ) -> Result<LabelsExportOutcome, String> {
+    export_labels_json_with_opts_rs(
+        path_str,
+        out_json_path,
+        layout_arg,
+        auto_rotate,
+        bbox_override,
+        rendered_width,
+        rendered_height,
+        rendered_bbox,
+        None,
+        None,
+        None,
+    )
+}
+
+/// Export pixel-space bounding boxes using the exact same framing, viewport projection,
+/// layer filter, TTF font, and SHX directory as `render_file_with_labels` (Issues #6.25, #6.26).
+#[allow(clippy::too_many_arguments)]
+pub fn export_labels_json_with_opts_rs(
+    path_str: &str,
+    out_json_path: &str,
+    layout_arg: &str,
+    auto_rotate: bool,
+    bbox_override: Option<(f64, f64, f64, f64)>,
+    rendered_width: u32,
+    rendered_height: u32,
+    rendered_bbox: [f64; 4],
+    layers: Option<&[String]>,
+    font_path: Option<&str>,
+    shx_dir: Option<&str>,
+) -> Result<LabelsExportOutcome, String> {
     if rendered_width == 0 || rendered_height == 0 {
         return Err("InvalidDimensions: rendered_width and rendered_height must be > 0".to_string());
     }
@@ -508,9 +539,28 @@ pub fn export_labels_json_rs(
 
     let path = Path::new(path_str);
     let (doc, _probe, _doc_hit) = load_cached_doc(path)?;
-    let prepared = PreparedLayout::prepare(&doc, path, layout_arg, auto_rotate, false)?;
-    let vp = SvgViewport::from_rendered(rendered_bbox, rendered_width, rendered_height, prepared.ucs_deg);
+    let prepared = PreparedLayout::prepare(&doc, path, layout_arg, auto_rotate, bbox_override.is_none())?;
+    let target_bbox = prepared.framed_bbox(bbox_override).ok_or_else(|| {
+        "EmptyFile: no drawable entities or non-empty bounding box in layout".to_string()
+    })?;
+    let scene_bbox = if let Some(b) = bbox_override {
+        [b.0.min(b.2), b.1.min(b.3), b.0.max(b.2), b.1.max(b.3)]
+    } else if let Some(sb) = prepared.smart_bbox {
+        [sb.0, sb.1, sb.2, sb.3]
+    } else {
+        rendered_bbox
+    };
+    let max_px = rendered_width.max(rendered_height);
+    let vp = SvgViewport::new(target_bbox, max_px, prepared.ucs_deg);
 
+    let layer_filter = layers.and_then(|ls| {
+        let s: std::collections::HashSet<String> = ls
+            .iter()
+            .map(|l| l.trim().to_ascii_lowercase())
+            .filter(|l| !l.is_empty())
+            .collect();
+        if s.is_empty() { None } else { Some(s) }
+    });
     let opts = RichBuildOptions {
         px_per_unit: vp.scale,
         cull_bbox: None,
@@ -521,16 +571,21 @@ pub fn export_labels_json_rs(
         expand_complex_linetypes: false,
         generate_hatch_patterns: false,
         decode_rasters: false,
-        shx_dir: None,
-        layer_filter: None,
+        shx_dir: shx_dir.map(|s| s.to_string()),
+        layer_filter,
     };
-    let font = load_font(None);
+    let font = load_font(font_path);
     let ir = build_rich_scene_ir_prepared_with_font(&doc, path, &prepared, &opts, font.as_deref());
     ir.check_text_layout()?;
 
     export_labels_from_scene(
-        out_json_path, &ir, vp, (rendered_width, rendered_height), rendered_bbox,
-        font, cached_shx_registry(None),
+        out_json_path,
+        &ir,
+        vp,
+        (vp.width, vp.height),
+        scene_bbox,
+        font,
+        cached_shx_registry(shx_dir.map(Path::new)),
     )
 }
 
@@ -1583,9 +1638,13 @@ pub fn export_svg_with_font(
     let scene_bbox = if let Some(b) = bbox_override {
         (b.0.min(b.2), b.1.min(b.3), b.0.max(b.2), b.1.max(b.3))
     } else {
-        prepared.smart_bbox.unwrap_or((0.0, 0.0, 100.0, 100.0))
+        prepared.smart_bbox.ok_or_else(|| {
+            "EmptyFile: no drawable entities or non-empty bounding box in layout".to_string()
+        })?
     };
-    let target_bbox = prepared.framed_bbox(bbox_override);
+    let target_bbox = prepared.framed_bbox(bbox_override).ok_or_else(|| {
+        "EmptyFile: no drawable entities or non-empty bounding box in layout".to_string()
+    })?;
 
     crate::error_classify::validate_theme(theme)?;
     let theme_mode = ThemeMode::parse(theme);

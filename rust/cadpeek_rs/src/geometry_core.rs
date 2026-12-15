@@ -1908,6 +1908,17 @@ pub(crate) struct SmartBBoxResult {
     pub outliers_excluded: usize,
 }
 
+#[inline]
+pub(crate) fn is_text_like_entity(e: &EntityType) -> bool {
+    matches!(
+        e,
+        EntityType::Text(_)
+            | EntityType::MText(_)
+            | EntityType::AttributeDefinition(_)
+            | EntityType::AttributeEntity(_)
+    )
+}
+
 pub(crate) fn compute_smart_bbox_rs(boxes: &[(f64, f64, f64, f64)]) -> Option<BBoxDict> {
     compute_smart_bbox_unrounded_rs(boxes)
         .map(|(xmin, ymin, xmax, ymax)| BBoxDict::from_bounds(xmin, ymin, xmax, ymax))
@@ -1919,8 +1930,22 @@ pub(crate) fn compute_smart_bbox_unrounded_rs(
     compute_smart_bbox_with_stats(boxes).map(|r| r.sheet)
 }
 
+pub(crate) fn compute_smart_bbox_unrounded_with_kinds(
+    boxes: &[(f64, f64, f64, f64)],
+    text_like: Option<&[bool]>,
+) -> Option<(f64, f64, f64, f64)> {
+    compute_smart_bbox_with_stats_and_kinds(boxes, text_like).map(|r| r.sheet)
+}
+
 pub(crate) fn compute_smart_bbox_with_stats(
     boxes: &[(f64, f64, f64, f64)],
+) -> Option<SmartBBoxResult> {
+    compute_smart_bbox_with_stats_and_kinds(boxes, None)
+}
+
+pub(crate) fn compute_smart_bbox_with_stats_and_kinds(
+    boxes: &[(f64, f64, f64, f64)],
+    text_like: Option<&[bool]>,
 ) -> Option<SmartBBoxResult> {
     use rstar::primitives::{GeomWithData, Rectangle};
     use rstar::{RTree, AABB};
@@ -2193,6 +2218,19 @@ pub(crate) fn compute_smart_bbox_with_stats(
             let area_ratio = full_area / rarea;
             let diag_ratio = full_diag / rdiag;
             if area_ratio > 100.0 && diag_ratio > 10.0 {
+                // Never eject a legitimate non-text outer drawing border that strictly encloses
+                // the remaining sparse sheet contents (Issue #6.16); still eject giant corrupted
+                // TEXT/MTEXT/ATTRIB (e.g. height=1e9) or stray far-away geometry outside the sheet.
+                let (cx0, cy0, cx1, cy1) = boxes[c];
+                let tol = (rdiag * 1e-6).max(1e-6);
+                let encloses_rest =
+                    cx0 <= rx0 + tol && cy0 <= ry0 + tol && cx1 >= rx1 - tol && cy1 >= ry1 - tol;
+                let is_text = text_like
+                    .and_then(|flags| flags.get(c).copied())
+                    .unwrap_or(false);
+                if encloses_rest && !is_text {
+                    continue;
+                }
                 if worst.map(|(_, r)| area_ratio > r).unwrap_or(true) {
                     worst = Some((c, area_ratio));
                 }
