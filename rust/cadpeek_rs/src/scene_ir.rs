@@ -1853,6 +1853,8 @@ pub struct QueryResult<Row = SceneEntity> {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BlockInstancesResult<Row = BlockInstanceRow> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_version: Option<String>,
     pub ok: bool,
     pub active_layout: String,
     pub units: DrawingUnits,
@@ -6819,6 +6821,7 @@ fn block_instance_page<'a, Row>(
     let has_more = slice_start + returned < total;
     let degraded_reasons = query_input_reasons(scene);
     BlockInstancesResult {
+        snapshot_version: scene.snapshot_version.as_deref().map(str::to_owned),
         ok: true,
         active_layout: scene.active_layout.clone(),
         units: scene.units.clone(),

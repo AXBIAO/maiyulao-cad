@@ -3,7 +3,10 @@ mod dimensions;
 mod document;
 mod entities;
 mod schema;
+mod transaction;
+mod transforms;
 mod validation;
+pub use transaction::edit;
 use document::build;
 use schema::Drawing;
 use serde::Deserialize;
@@ -11,6 +14,14 @@ use serde_json::{json, Value};
 use std::{io::Read, path::Path};
 
 pub fn create_from_file(input: &str, out: &str) -> Result<Value, String> {
+    create(&read_spec(input)?, out)
+}
+
+pub fn edit_from_file(file: &str, input: &str, out: &str) -> Result<Value, String> {
+    edit(file, &read_spec(input)?, out)
+}
+
+fn read_spec(input: &str) -> Result<Value, String> {
     let reader: Box<dyn Read> = if input == "-" {
         Box::new(std::io::stdin())
     } else {
@@ -26,10 +37,10 @@ pub fn create_from_file(input: &str, out: &str) -> Result<Value, String> {
     }
     let spec =
         serde_json::from_slice(&data).map_err(|e| format!("InvalidArgs: drawing JSON: {e}"))?;
-    create(&spec, out)
+    Ok(spec)
 }
 
-pub fn create(spec: &Value, out: &str) -> Result<Value, String> {
+fn new_target(out: &str) -> Result<(&Path, String), String> {
     let target = Path::new(out);
     let format = target
         .extension()
@@ -42,6 +53,11 @@ pub fn create(spec: &Value, out: &str) -> Result<Value, String> {
     if target.symlink_metadata().is_ok() {
         return Err(format!("InvalidArgs: output already exists: {out}"));
     }
+    Ok((target, format))
+}
+
+pub fn create(spec: &Value, out: &str) -> Result<Value, String> {
+    let (target, format) = new_target(out)?;
     let drawing = Drawing::deserialize(spec).map_err(|e| format!("InvalidArgs: drawing: {e}"))?;
     let result = json!({
         "ok":true, "mode":"create", "out_path":out, "format":format, "units":drawing.units,

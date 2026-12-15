@@ -22,7 +22,7 @@ use std::f64::consts::TAU;
 use std::fs;
 use std::path::Path;
 
-use crate::writeback::{same_target_path, publish_annotation, writeback_differences, enforce_writeback_publication_gate, same_review};
+use crate::writeback::{inspect_dwg_write_losses, same_target_path, publish_annotation, writeback_differences, enforce_writeback_publication_gate, same_review};
 
 // ===========================================================================
 // 1. DRAWING ENGINEERING HYGIENE (`compute_health_rs`)
@@ -946,127 +946,10 @@ fn stagger_overlapping_callouts(notes: &mut [CalloutPlacement], bbox: (f64, f64,
     }
 }
 
-/// Non-destructively clone `input_path`, draw AI revision-cloud callouts on a dedicated layer,
-/// and write an ASCII DXF to `out_dxf_path` (strictly refusing to overwrite `input_path`).
-///
-/// Convenience wrapper using `layout = "auto"` and `auto_rotate = true`.
 /// Strip custom/architecture/unknown entities and objects that `acadrust::DwgWriter`
 /// cannot encode for `doc.version` (e.g., `DATATABLE`, plugin dictionaries, or raw records
 /// from an older DWG version after upgrading to `AC1027`), and purge their dangling handle
 /// references from parent `Dictionary` objects and `BlockRecord` entity lists.
-/// Non-destructively inspect which entities/objects in `doc` cannot be encoded cleanly
-/// by `acadrust::DwgWriter` at `target_ver` without being stripped.
-fn inspect_dwg_write_losses(
-    doc: &CadDocument,
-    target_ver: DxfVersion,
-) -> (Vec<(acadrust::Handle, String)>, Vec<(acadrust::Handle, String)>) {
-    use acadrust::entities::ExtendedEntityData;
-    use acadrust::objects::{BlockPropertiesTableValue, DynamicBlockData, ObjectType};
-
-    let ver = target_ver;
-    let mut bad_entities: Vec<(acadrust::Handle, String)> = Vec::new();
-    for e in doc.entities() {
-        let h = e.common().handle;
-        let bad_reason: Option<String> = match e {
-            EntityType::Unknown(u) => {
-                if u.raw_dwg_data.is_none()
-                    || u.dwg_source_version.is_some_and(|v| v != ver)
-                    || ver == DxfVersion::AC1009
-                {
-                    Some(format!("custom entity {} (handle {:X})", u.dxf_name, h.value()))
-                } else {
-                    None
-                }
-            }
-            EntityType::Extended(ext) => match &ext.data {
-                ExtendedEntityData::Arch(d) => {
-                    if d.raw_dwg_data.is_none()
-                        || d.dwg_source_version.is_some_and(|v| v != ver)
-                        || ver == DxfVersion::AC1009
-                    {
-                        Some(format!("Arch entity {} (handle {:X})", d.dxf_name, h.value()))
-                    } else {
-                        None
-                    }
-                }
-                ExtendedEntityData::Format(d) => {
-                    if d.raw_dwg_data.is_none()
-                        || d.raw_dwg_version.is_some_and(|v| v != ver)
-                        || ver == DxfVersion::AC1009
-                    {
-                        Some(format!("SPDS format entity (handle {:X})", h.value()))
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            },
-            _ => None,
-        };
-        if let Some(r) = bad_reason {
-            bad_entities.push((h, r));
-        }
-    }
-
-    let mut bad_objects: Vec<(acadrust::Handle, String)> = Vec::new();
-    for (h, obj) in crate::iter_object_entries_deterministic(doc) {
-        let bad_reason: Option<String> = match obj {
-            ObjectType::Unknown {
-                type_name,
-                raw_dwg_data,
-                raw_dwg_version,
-                ..
-            } => {
-                if raw_dwg_data.is_none()
-                    || raw_dwg_version.is_some_and(|v| v != ver)
-                    || ver == DxfVersion::AC1009
-                {
-                    Some(format!("custom object {} (handle {:X})", type_name, h.value()))
-                } else {
-                    None
-                }
-            }
-            ObjectType::Arch(a) => {
-                if a.raw_dwg_data.is_none()
-                    || a.raw_dwg_version.is_some_and(|v| v != ver)
-                    || ver == DxfVersion::AC1009
-                {
-                    Some(format!("Arch object {} (handle {:X})", a.dxf_name, h.value()))
-                } else {
-                    None
-                }
-            }
-            ObjectType::DynamicBlock(val) => {
-                if let DynamicBlockData::PropertiesTable(tbl) = &val.data {
-                    let supported = tbl.fields.iter().all(|field| {
-                        matches!(
-                            (field.code, &field.value),
-                            (90..=99, BlockPropertiesTableValue::Integer(_))
-                                | (170..=179, BlockPropertiesTableValue::Integer(_))
-                                | (290..=299, BlockPropertiesTableValue::Boolean(_))
-                                | (140..=149, BlockPropertiesTableValue::Real(_))
-                                | (300..=309, BlockPropertiesTableValue::Text(_))
-                                | (340..=349, BlockPropertiesTableValue::Handle(_))
-                        )
-                    });
-                    if !supported {
-                        Some(format!("DynamicBlock PropertiesTable (handle {:X})", h.value()))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        };
-        if let Some(r) = bad_reason {
-            bad_objects.push((h, r));
-        }
-    }
-    (bad_entities, bad_objects)
-}
-
 pub fn sanitize_doc_for_dwg_write(doc: &mut CadDocument) -> (usize, Vec<String>) {
     use acadrust::objects::ObjectType;
     use std::collections::HashSet;
@@ -1141,6 +1024,8 @@ fn verify_review_entities(
     Ok(())
 }
 
+/// Clone the source and add review callouts on a dedicated layer.
+/// This convenience entry point selects the layout and rotation automatically.
 pub fn annotate_review_dxf_rs(
     input_path: &str,
     out_dxf_path: &str,

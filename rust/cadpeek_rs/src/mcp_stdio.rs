@@ -2396,6 +2396,12 @@ fn tool_cad_annotate(args: &Value) -> Result<Value, String> {
         return crate::drawing::create(spec, out);
     }
     let file = req_str(args, "file")?;
+    if let Some(spec) = args.get("edit") {
+        if args.as_object().is_none_or(|obj| obj.len() != 3) {
+            return Err("InvalidArgs: edit accepts only file, edit and out".into());
+        }
+        return crate::drawing::edit(file, spec, out);
+    }
     let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
     let save_context = opt_bool(args, "save_context", false);
     let (source_file, pack) =

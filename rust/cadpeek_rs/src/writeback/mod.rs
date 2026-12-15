@@ -1,6 +1,8 @@
 //! Staging, validation and publication for native drawing writers.
 mod conservation;
 mod fidelity;
+mod preflight;
+pub(crate) use preflight::{inspect_dwg_write_losses, check_encoding};
 use acadrust::{CadDocument, DwgWriter, DxfWriter};
 pub(crate) use conservation::same_review;
 pub(crate) use fidelity::writeback_differences;

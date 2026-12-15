@@ -118,7 +118,18 @@ pub(super) fn build(d: Drawing) -> Result<CadDocument, String> {
     if let Some(style) = doc.text_styles.get_mut("Standard") {
         style.font_file = "msyh.ttc".into();
     }
-    let scene = crate::scene_ir::build_normalized_scene(&doc, "Model", &[])?;
+    let [x0, y0, x1, y1] = model_extents(&doc)?;
+    if let Some(view) = doc.vports.get_mut("*Active") {
+        view.view_center = Vector2::new(x0 * 0.5 + x1 * 0.5, y0 * 0.5 + y1 * 0.5);
+        view.view_height = (x1 - x0).max(y1 - y0) * 1.12;
+    }
+    doc.header.model_space_extents_min = point([x0, y0]);
+    doc.header.model_space_extents_max = point([x1, y1]);
+    Ok(doc)
+}
+
+pub(super) fn model_extents(doc: &CadDocument) -> Result<[f64; 4], String> {
+    let scene = crate::scene_ir::build_normalized_scene(doc, "Model", &[])?;
     if scene.truncated || scene.invalid_entities_skipped != 0 || scene.entities.is_empty() {
         return Err("incomplete or invalid Model geometry".into());
     }
@@ -139,11 +150,5 @@ pub(super) fn build(d: Drawing) -> Result<CadDocument, String> {
     if !span.is_finite() || span <= 0. {
         return Err("Model has no representable extent".into());
     }
-    if let Some(view) = doc.vports.get_mut("*Active") {
-        view.view_center = Vector2::new(x0 * 0.5 + x1 * 0.5, y0 * 0.5 + y1 * 0.5);
-        view.view_height = span * 1.12;
-    }
-    doc.header.model_space_extents_min = point([x0, y0]);
-    doc.header.model_space_extents_max = point([x1, y1]);
-    Ok(doc)
+    Ok([x0, y0, x1, y1])
 }

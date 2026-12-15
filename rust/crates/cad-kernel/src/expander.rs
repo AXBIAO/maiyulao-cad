@@ -151,6 +151,14 @@ pub fn as_insert(entity: &EntityType) -> Option<&Insert> {
     }
 }
 
+/// Access a native placement in an isolated document transaction.
+pub fn as_insert_mut(entity: &mut EntityType) -> Option<&mut Insert> {
+    match entity {
+        EntityType::Insert(reference) => Some(reference),
+        _ => None,
+    }
+}
+
 /// Single workspace predicate checking whether an `EntityType` is an `INSERT`/`MINSERT`.
 #[inline]
 pub fn is_insert(entity: &EntityType) -> bool {

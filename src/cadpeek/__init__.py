@@ -13,14 +13,8 @@ def _call_json(fn: Any, *args: Any, **kwargs: Any) -> Any:
     return json.loads(fn(*args, **kwargs))
 
 
-def version() -> str:
-    """Return the native Rust engine version string."""
-    return _rust_core.version()
-
-
-def build_id() -> str:
-    """Return the deterministic `<git_head_12>-<src_sha256_16>` build identifier."""
-    return _rust_core.build_id()
+version = _rust_core.version
+build_id = _rust_core.build_id
 
 
 def clear_doc_cache() -> None:
@@ -159,6 +153,11 @@ def create_drawing(spec: dict[str, Any], out_path: str | Path) -> dict[str, Any]
     return _call_json(_rust_core.create_drawing_json, json.dumps(spec, allow_nan=False), str(out_path))
 
 
+def edit_drawing(path: str | Path, spec: dict[str, Any], out_path: str | Path) -> dict[str, Any]:
+    """Apply one versioned Model-space transaction and save to a new file."""
+    return _call_json(_rust_core.edit_drawing_json, str(path), json.dumps(spec, allow_nan=False), str(out_path))
+
+
 def annotate_drawing(
     input_path: str | Path, out_path: str | Path, *, notes: list[dict[str, Any]] | None = None,
     include_audit_anomalies: bool = False, layer_name: str | None = None,
@@ -175,6 +174,6 @@ def annotate_drawing(
 
 __all__ = [
     "__version__", "_rust_core", "annotate_drawing", "audit_drawing", "block_instances",
-    "clear_doc_cache", "create_drawing", "crop_cad", "diff_drawings", "export_pdf", "export_svg",
+    "clear_doc_cache", "create_drawing", "crop_cad", "diff_drawings", "edit_drawing", "export_pdf", "export_svg",
     "extract_loops", "inspect_cad", "probe_drawing", "query_entities", "stats_drawing", "version",
 ]

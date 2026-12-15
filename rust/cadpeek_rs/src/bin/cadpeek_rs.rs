@@ -1306,10 +1306,11 @@ AI AGENT NOTES:
         #[arg(long)]
         json: bool,
     },
-    /// Create an editable .dxf or .dwg from JSON, or add review notes to a copy
+    /// Create CAD geometry, edit native inserts or add review notes to a copy
     #[command(after_long_help = "\
 EXAMPLES:
   maiyulao-cad annotate --create drawing.json -o plan.dwg --json
+  maiyulao-cad annotate plan.dwg --edit moves.json -o moved.dwg --json
   maiyulao-cad annotate drawing.dwg -o reviewed.dxf --note \"1200,850,Check beam depth, verify stirrups\" --json
   maiyulao-cad annotate drawing.dwg -o reviewed.dwg --notes-json notes.json --include-audit --json
 AI AGENT NOTES:
@@ -1324,6 +1325,9 @@ AI AGENT NOTES:
         /// Create an editable Model drawing from JSON (units, layers, blocks, entities). Use - for stdin.
         #[arg(long, conflicts_with_all = ["file", "note", "notes_json", "include_audit", "layer", "layout", "no_rotate", "allow_lossy_dwg", "strict_lossless", "context", "save_context"])]
         create: Option<String>,
+        /// Apply a JSON transaction to Model inserts. Use - for stdin. See schema annotate.
+        #[arg(long, requires = "file", conflicts_with_all = ["create", "note", "notes_json", "include_audit", "layer", "layout", "no_rotate", "allow_lossy_dwg", "strict_lossless", "context", "save_context"])]
+        edit: Option<String>,
         /// Output .dxf or .dwg file path (must differ from input file)
         #[arg(short = 'o', long = "out")]
         out: String,
@@ -4796,6 +4800,7 @@ fn run() -> Result<(), String> {
         Commands::Annotate {
             file,
             create,
+            edit,
             out,
             note,
             notes_json,
@@ -4819,6 +4824,15 @@ fn run() -> Result<(), String> {
                 return Ok(());
             }
             let file = file.ok_or("InvalidArgs: provide a source drawing or --create <spec.json>")?;
+            if let Some(spec) = edit {
+                let result = _rust_core::drawing::edit_from_file(&file, &spec, &out)?;
+                if json {
+                    print_json_pretty(&result)?;
+                } else {
+                    println!("Saved edits to {out} (Model inserts only, no association updates)");
+                }
+                return Ok(());
+            }
             let (source_file, pack) = v7_bridge::resolve_rule_pack(
                 Path::new(&file),
                 context.as_deref(),
