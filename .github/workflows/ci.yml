@@ -12,7 +12,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.98.0
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust/cadpeek_rs
@@ -23,7 +23,7 @@ jobs:
           cargo test --workspace --exclude maiyulao-cad
       - name: Build standalone CLI
         working-directory: rust/cadpeek_rs
-        run: cargo build --release --no-default-features --features cli --bin maiyulao-cad
+        run: cargo build --locked --release --no-default-features --features cli --bin maiyulao-cad
       - name: Check version sync, kernel boundaries & release binary size (<= 23 MiB)
         run: |
           python3 scripts/ci/sync_versions.py --check
@@ -53,7 +53,7 @@ jobs:
             binary: maiyulao-cad
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.98.0
         with:
           targets: ${{ matrix.target }}
       - uses: actions/setup-python@v5
@@ -77,7 +77,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.98.0
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -91,7 +91,7 @@ jobs:
           .venv/bin/pip install --upgrade pip maturin pytest ezdxf pikepdf pymupdf Pillow numpy 'shapely>=2' 'networkx>=3' scipy
       - name: Build standalone CLI for CLI/agent integration tests
         working-directory: rust/cadpeek_rs
-        run: cargo build --release --no-default-features --features cli --bin maiyulao-cad
+        run: cargo build --locked --release --no-default-features --features cli --bin maiyulao-cad
       - name: Check curve topology, area, elapsed time and peak memory
         run: .venv/bin/python scripts/eval/curve_regression.py rust/cadpeek_rs/target/release/maiyulao-cad
       - name: Build & install PyO3 extension into .venv

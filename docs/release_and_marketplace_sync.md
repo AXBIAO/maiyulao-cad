@@ -25,7 +25,7 @@
    - `install.ps1`（`$FallbackVersion` + `$BuiltinSha256`）
    - `npm/scripts/postinstall.js`（`BUILTIN_SHA256`）
 
-发布资产齐全后，核对 `SHA256SUMS.txt`，补齐单独上传的 MCPB 校验值，再运行 `python3 scripts/ci/sync_versions.py --sync-release-sha256 SHA256SUMS.txt --version X.Y.Z`。用 `--check --require-tag-match` 核对安装器与源码版本。
+发布资产齐全后，核对 `SHA256SUMS.txt`，确认包含 Linux x86_64 MCPB、各平台 CLI、wheel 与源码包的校验值，再运行 `python3 scripts/ci/sync_versions.py --sync-release-sha256 SHA256SUMS.txt --version X.Y.Z`。用 `--check --require-tag-match` 核对安装器与源码版本。
 
 ---
 
@@ -45,11 +45,11 @@
 
 1. **PyPI（`pip install maiyulao-cad`）**
    - **机制**：已绑定 PyPI OIDC Trusted Publisher（`release.yml` / environment `pypi`）。
-   - 推送 `vX.Y.Z` 标签会触发 GitHub 构建和发布。PyPI、npm 和 crates.io 分别读取 `ENABLE_PYPI_PUBLISH`、`ENABLE_NPM_PUBLISH` 和 `ENABLE_CRATES_PUBLISH`。当前手动派发会同时尝试三个渠道，单独发布 GitHub 版本时使用标签触发。
+   - 推送 `vX.Y.Z` 标签会触发 GitHub 构建和发布。PyPI、npm 和 crates.io 分别读取 `ENABLE_PYPI_PUBLISH`、`ENABLE_NPM_PUBLISH` 和 `ENABLE_CRATES_PUBLISH`。已启用 PyPI 的标签发布。手动派发需要填写已有标签，且会同时尝试三个渠道。
 2. **Official MCP Registry（`registry.modelcontextprotocol.io`）**
    - **机制**：版本不可变（immutable），每次发版需更新 `server.json` 中的 `version`、`.mcpb` 下载 URL 与 `fileSha256`。
    - **同步方式**：
-     1. 将新版本 `maiyulao-cad-X.Y.Z.mcpb` 上传至对应 GitHub Release；
+     1. 核对 Release 工作流生成的 `maiyulao-cad-X.Y.Z.mcpb` 与 `SHA256SUMS.txt`；
      2. 更新 `server.json` 并推送到 `main`；
      3. 运行 `gh workflow run mcp-registry.yml`（通过 GitHub OIDC 免密发布到 Official MCP Registry）。
 3. **GitHub Copilot / VS Code MCP Gallery**
