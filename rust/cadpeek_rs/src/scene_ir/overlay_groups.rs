@@ -109,7 +109,16 @@ pub(super) fn evaluate(
     #[cfg(test)] mut trace: Option<&mut area_trace::Component>,
     #[cfg(test)] depth: usize,
 ) -> Option<(f64, usize, bool)> {
-    let groups = partition_by_bounds(nodes.len(), 0.0, |i| nodes[i].bbox);
+    let groups: Vec<Vec<usize>> = partition_by_bounds(nodes.len(), 0.0, |i| nodes[i].bbox)
+        .into_iter()
+        .flat_map(|g| {
+            if g.len() <= 1 {
+                vec![g]
+            } else {
+                refine_overlapping_subgroups(nodes, &g)
+            }
+        })
+        .collect();
     let mut total = 0.;
     let mut count = 0;
     let mut curved = false;

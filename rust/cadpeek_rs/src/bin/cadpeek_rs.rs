@@ -793,7 +793,7 @@ AI AGENT NOTES:
         /// Minimum geometric similarity score in [0..1] for --like-bbox (default: 0.85)
         #[arg(long, default_value_t = 0.85)]
         min_score: f64,
-        /// Allow scaled copies (0.5x..2.0x) when matching --like-bbox
+        /// Allow scaled copies (0.25x..4.0x) when matching --like-bbox
         #[arg(long)]
         allow_scale: bool,
         /// Allow mirrored copies when matching --like-bbox
@@ -841,7 +841,7 @@ AI AGENT NOTES:
         /// Minimum geometric similarity score in [0..1] (default: 0.85)
         #[arg(long, default_value_t = 0.85)]
         min_score: f64,
-        /// Allow scaled copies (0.5x..2.0x)
+        /// Allow scaled copies (0.25x..4.0x)
         #[arg(long)]
         allow_scale: bool,
         /// Allow mirrored copies
@@ -3474,8 +3474,7 @@ fn run() -> Result<(), String> {
                 let layer_csv = (!layers.is_empty()).then(|| layers.join(","));
                 let mut layouts_data: Vec<Value> = Vec::with_capacity(layout_names.len());
                 let mut layout_loops = Vec::new();
-                let mut total_net_area_cad: Option<f64> = Some(0.0);
-                let mut total_linear_length = 0.0_f64;
+                let mut agg = _rust_core::command_dispatch::MultiLayoutMeasureAggregator::new(loops);
                 if instances && !loops {
                     let mut val = query_layouts_paged(
                         &file, &layout_names, !no_rotate, &layers, &[], block.as_deref(),
@@ -3530,10 +3529,7 @@ fn run() -> Result<(), String> {
                                 gap_tol,
                                 include_occluded,
                             )?;
-                            total_net_area_cad = match (total_net_area_cad, res.total_net_area) {
-                                (Some(acc), Some(v)) => Some(acc + v),
-                                _ => None,
-                            };
+                            agg.push_layout(lay, res.total_net_area, None);
                             if json {
                                 layout_loops.push(std::mem::take(&mut res.loops));
                                 layouts_data.push(serde_json::to_value(res).map_err(|e| e.to_string())?);
@@ -3551,25 +3547,15 @@ fn run() -> Result<(), String> {
                                 gap_tol,
                                 include_occluded,
                             )?;
-                            total_net_area_cad = match (total_net_area_cad, res.total_net_area) {
-                                (Some(acc), Some(v)) => Some(acc + v),
-                                _ => None,
-                            };
-                            total_linear_length += res.total_linear_length;
+                            agg.push_layout(lay, res.total_net_area, Some(res.total_linear_length));
                             if json {
                                 layouts_data.push(serde_json::to_value(res).map_err(|e| e.to_string())?);
                             }
                         }
                     }
-                    let mut val = json!({
-                        "ok": true,
-                        "multi_layout": true,
-                        "active_layout": "all",
-                        "layout_count": layouts_data.len(),
-                        "total_net_area": total_net_area_cad,
-                        "total_linear_length": total_linear_length,
-                        "layouts_data": [],
-                    });
+                    let (summary_net_area, _) = agg.resolved_net_area();
+                    let (summary_linear_len, _) = agg.resolved_linear_length();
+                    let mut val = agg.into_json(Vec::new());
                     if json {
                         val["layouts_data"] = Value::Array(layouts_data);
                         finalize_measure_json(
@@ -3598,10 +3584,10 @@ fn run() -> Result<(), String> {
                     } else {
                         v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
                         println!(
-                            "Measure Layout: all ({} layouts) | total_linear_length={:.2} | total_net_area={:?}",
+                            "Measure Layout: all ({} layouts) | total_linear_length={:?} | total_net_area={:?}",
                             layout_names.len(),
-                            total_linear_length,
-                            total_net_area_cad
+                            summary_linear_len,
+                            summary_net_area
                         );
                     }
                 }

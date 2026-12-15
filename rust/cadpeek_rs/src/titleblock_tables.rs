@@ -215,14 +215,17 @@ pub(crate) fn extract_grid_tables_rs(
                 }
                 if let Some(br) = cad_kernel::resolve_insert_block(doc, ins) {
                     if br.entity_handles.len() <= 4000 {
-                        let (cells, _) = cad_kernel::expand_insert_cells_se3(
+                        let max_cells = (cad_kernel::MAX_MINSERT_DIM as usize)
+                            * (cad_kernel::MAX_MINSERT_DIM as usize);
+                        let (cells, _) = cad_kernel::expand_insert_cells_se3_capped(
                             ins,
                             br.base_point,
                             None,
                             cad_kernel::MAX_MINSERT_DIM,
+                            max_cells,
                         );
                         stack.push(ins.block_name.clone());
-                        for cell in cells.into_iter().take(2500) {
+                        for cell in cells {
                             let next_mat = cad_kernel::compose_mat2d(parent_mat, cell.mat2d());
                             for &bh in &br.entity_handles {
                                 if let Some(be) = doc.get_entity(bh) {

@@ -1266,7 +1266,10 @@ impl CadGeoMapper {
                             ux: gd.north_direction[0] / len,
                             uy: gd.north_direction[1] / len,
                             scale: gd.scale_factor,
-                            is_geo_deg: matches!(ep, 4326 | 4490 | 4269 | 4258),
+                            is_geo_deg: matches!(
+                                resolve_crs_kind(ep, Some(gd.reference_point[0])),
+                                Some(CrsKind::GeographicDeg)
+                            ),
                         },
                         epsg: Some(ep),
                         epsg_source: "override",
@@ -2474,7 +2477,9 @@ pub fn generate_tiles_with_opts_and_layers_rs(
 
     // Unrotated prepared layout first so geographic-degree detection works cleanly
     let raw_prepared = PreparedLayout::prepare(&doc, path, layout_arg, false, true)?;
-    let raw_cad_bbox = raw_prepared.smart_bbox.unwrap_or((0.0, 0.0, 100.0, 100.0));
+    let raw_cad_bbox = raw_prepared.smart_bbox.ok_or_else(|| {
+        "EmptyFile: no drawable entities or non-empty bounding box in layout".to_string()
+    })?;
 
     let mapper = CadGeoMapper::from_inputs(
         geodata.as_ref(),

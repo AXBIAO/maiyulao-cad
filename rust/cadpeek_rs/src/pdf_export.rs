@@ -1053,16 +1053,20 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                                 }
                                 let pat_stream = sb.finish();
                                 // Offset origin by -0.5*sp along rotated Y normal so line passes through origin,
-                                // then reduce translation modulo tile period `sp` in rotated basis so identical
-                                // hatches across the drawing deduplicate into ONE `/Pattern` object in krilla.
-                                let raw_tx = (ox_pt as f32) + sa * (sp * 0.5);
-                                let raw_ty = (oy_pt as f32) - ca * (sp * 0.5);
-                                let (tx, ty) = if sp > 1e-4 {
-                                    let u = (raw_tx * ca + raw_ty * sa).rem_euclid(sp);
-                                    let v = (-raw_tx * sa + raw_ty * ca).rem_euclid(sp);
-                                    (u * ca - v * sa, u * sa + v * ca)
+                                // then reduce translation modulo tile period `sp` in rotated basis IN F64
+                                // before casting to f32 so far-from-origin coordinates (e.g. UTM) never lose
+                                // phase precision (#5.22).
+                                let ca64 = ca as f64;
+                                let sa64 = sa as f64;
+                                let sp64 = sp as f64;
+                                let raw_tx = ox_pt + sa64 * (sp64 * 0.5);
+                                let raw_ty = oy_pt - ca64 * (sp64 * 0.5);
+                                let (tx, ty) = if sp64 > 1e-4 {
+                                    let u = (raw_tx * ca64 + raw_ty * sa64).rem_euclid(sp64);
+                                    let v = (-raw_tx * sa64 + raw_ty * ca64).rem_euclid(sp64);
+                                    ((u * ca64 - v * sa64) as f32, (u * sa64 + v * ca64) as f32)
                                 } else {
-                                    (raw_tx, raw_ty)
+                                    (raw_tx as f32, raw_ty as f32)
                                 };
                                 let pattern = Pattern {
                                     stream: pat_stream,

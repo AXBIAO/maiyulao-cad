@@ -61,7 +61,12 @@ pub fn emit(node: &str, fields: Value) {
                 "node": node,
                 "data": fields,
             });
-            let _ = writeln!(f, "{}", rec);
+            // Serialize the entire JSONL record + newline into one buffer and issue a single
+            // `write_all` call so O_APPEND stays atomic across concurrent processes (#5.24).
+            if let Ok(mut buf) = serde_json::to_vec(&rec) {
+                buf.push(b'\n');
+                let _ = f.write_all(&buf);
+            }
         }
     }
 }

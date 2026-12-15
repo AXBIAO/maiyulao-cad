@@ -307,3 +307,97 @@ pub fn execute_health(req: HealthRequest<'_>) -> Result<(DrawingHealthReport, Va
         .map_err(|e| format!("Failed serializing health result: {e}"))?;
     Ok((res, val))
 }
+
+/// Shared multi-layout measure aggregator used by both CLI (`measure --layout all`) and MCP
+/// (`cad_measure` / `cad_loops` with `layout="all"`) so neither sums incompatible ModelSpace
+/// world coordinates with PaperSpace sheet coordinates (#6.24) nor fabricates
+/// `total_linear_length: 0.0` in `--loops` mode (#6.23).
+#[derive(Debug, Clone)]
+pub struct MultiLayoutMeasureAggregator {
+    pub is_loops_mode: bool,
+    pub layout_count: usize,
+    pub has_model: bool,
+    pub has_paper: bool,
+    pub net_area_acc: Option<f64>,
+    pub linear_length_acc: f64,
+}
+
+impl MultiLayoutMeasureAggregator {
+    pub fn new(is_loops_mode: bool) -> Self {
+        Self {
+            is_loops_mode,
+            layout_count: 0,
+            has_model: false,
+            has_paper: false,
+            net_area_acc: Some(0.0),
+            linear_length_acc: 0.0,
+        }
+    }
+
+    pub fn push_layout(&mut self, layout_name: &str, net_area: Option<f64>, linear_length: Option<f64>) {
+        self.layout_count += 1;
+        if layout_name.eq_ignore_ascii_case("Model") {
+            self.has_model = true;
+        } else {
+            self.has_paper = true;
+        }
+        self.net_area_acc = match (self.net_area_acc, net_area) {
+            (Some(acc), Some(v)) => Some(acc + v),
+            _ => None,
+        };
+        if let Some(len) = linear_length {
+            self.linear_length_acc += len;
+        }
+    }
+
+    pub fn mixed_coordinate_systems(&self) -> bool {
+        self.has_model && self.has_paper
+    }
+
+    pub fn resolved_net_area(&self) -> (Option<f64>, Option<&'static str>) {
+        if self.mixed_coordinate_systems() {
+            (None, Some("mixed_layout_coordinate_systems"))
+        } else {
+            (self.net_area_acc.map(crate::round_sig12), None)
+        }
+    }
+
+    pub fn resolved_linear_length(&self) -> (Option<f64>, Option<&'static str>) {
+        if self.is_loops_mode {
+            (None, Some("not_computed_in_loops_mode"))
+        } else if self.mixed_coordinate_systems() {
+            (None, Some("mixed_layout_coordinate_systems"))
+        } else {
+            (Some(crate::round_sig12(self.linear_length_acc)), None)
+        }
+    }
+
+    pub fn into_json(self, layouts_data: Vec<Value>) -> Value {
+        let (total_net_area, net_reason) = self.resolved_net_area();
+        let (total_linear_length, len_reason) = self.resolved_linear_length();
+        let mut val = json!({
+            "ok": true,
+            "multi_layout": true,
+            "active_layout": "all",
+            "layout_count": self.layout_count,
+            "total_net_area": total_net_area,
+            "total_linear_length": total_linear_length,
+            "layouts_data": layouts_data,
+        });
+        if let Some(obj) = val.as_object_mut() {
+            if let Some(reason) = net_reason {
+                obj.insert(
+                    "total_net_area_unavailable_reason".to_string(),
+                    Value::String(reason.to_string()),
+                );
+            }
+            if let Some(reason) = len_reason {
+                obj.insert(
+                    "total_linear_length_unavailable_reason".to_string(),
+                    Value::String(reason.to_string()),
+                );
+            }
+        }
+        val
+    }
+}

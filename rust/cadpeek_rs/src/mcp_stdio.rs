@@ -1512,8 +1512,7 @@ fn run_stats_or_instances_tool(
             );
         }
         let mut layouts_data = Vec::with_capacity(layout_names.len());
-        let mut total_net_area: Option<f64> = Some(0.0);
-        let mut total_linear_length = 0.0_f64;
+        let mut agg = crate::command_dispatch::MultiLayoutMeasureAggregator::new(false);
         for lay in &layout_names {
             let bbox = resolve_bbox_or_norm_cached_opts(args, file, lay, !no_rotate, true)?;
             let res = crate::stats_impl_with_all_opts(
@@ -1528,22 +1527,10 @@ fn run_stats_or_instances_tool(
                 gap_tol,
                 include_occluded,
             )?;
-            total_net_area = match (total_net_area, res.total_net_area) {
-                (Some(acc), Some(v)) => Some(acc + v),
-                _ => None,
-            };
-            total_linear_length += res.total_linear_length;
+            agg.push_layout(lay, res.total_net_area, Some(res.total_linear_length));
             layouts_data.push(serde_json::to_value(&res).unwrap_or_else(|_| json!({})));
         }
-        return Ok(json!({
-            "ok": true,
-            "multi_layout": true,
-            "active_layout": "all",
-            "layout_count": layouts_data.len(),
-            "total_net_area": total_net_area,
-            "total_linear_length": total_linear_length,
-            "layouts_data": layouts_data,
-        }));
+        return Ok(agg.into_json(layouts_data));
     }
 
     let (norm_layout, layout_selection_reason): (String, Option<String>) =
@@ -1629,7 +1616,7 @@ fn tool_cad_loops(args: &Value) -> Result<Value, String> {
     if layout.eq_ignore_ascii_case("all") {
         let layout_names = list_target_layouts_for_all_file(file)?;
         let mut layouts_data = Vec::with_capacity(layout_names.len());
-        let mut total_net_area: Option<f64> = Some(0.0);
+        let mut agg = crate::command_dispatch::MultiLayoutMeasureAggregator::new(true);
         for lay in &layout_names {
             let bbox = resolve_bbox_or_norm_cached_opts(args, file, lay, !no_rotate, true)?
                 .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
@@ -1648,20 +1635,10 @@ fn tool_cad_loops(args: &Value) -> Result<Value, String> {
                 gap_tol,
                 include_occluded,
             )?;
-            total_net_area = match (total_net_area, res.total_net_area) {
-                (Some(acc), Some(v)) => Some(acc + v),
-                _ => None,
-            };
+            agg.push_layout(lay, res.total_net_area, None);
             layouts_data.push(serde_json::to_value(&res).unwrap_or_else(|_| json!({})));
         }
-        return Ok(json!({
-            "ok": true,
-            "multi_layout": true,
-            "active_layout": "all",
-            "layout_count": layouts_data.len(),
-            "total_net_area": total_net_area,
-            "layouts_data": layouts_data,
-        }));
+        return Ok(agg.into_json(layouts_data));
     }
 
     let norm_layout: String = if layout.eq_ignore_ascii_case("auto") {

@@ -2074,6 +2074,8 @@ pub struct ClosedLoopsResult {
     pub total_net_area_m2_declared: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calibrated_scale: Option<crate::CalibratedScale>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measure_scale: Option<f64>,
     #[serde(default)]
     pub scale_source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4049,12 +4051,54 @@ impl<'a> BuildCtx<'a> {
                 return Some(bbox);
             }
             EntityType::Table(tbl) => {
-                let (wx, wy) = mat.apply(tbl.insertion_point.x, tbl.insertion_point.y);
-                let w: f64 = tbl.columns.iter().map(|col| col.width.max(0.0)).sum();
-                let h: f64 = tbl.rows.iter().map(|row| row.height.max(0.0)).sum();
-                let (wx2, wy2) = mat.apply(tbl.insertion_point.x + w, tbl.insertion_point.y - h);
-                let pts = vec![[wx, wy], [wx2, wy2]];
-                let bbox = bbox_from_points(&pts)?;
+                // Use the exact same `MergedTableLayout` (honoring `horizontal_direction`,
+                // row flow direction, and merges) for BOTH `ACAD_TABLE` extent bbox and
+                // `ACAD_TABLE_CELL` boxes so query/inspect/render agree (#5.5).
+                let layout_opt =
+                    crate::hatch_table::MergedTableLayout::from_table_with_doc(Some(self.doc), tbl);
+                let (pts, bbox) = if let Some(ref layout) = layout_opt {
+                    let nr = layout.ys.len().saturating_sub(1);
+                    let nc = layout.xs.len().saturating_sub(1);
+                    let mut x0 = f64::INFINITY;
+                    let mut y0 = f64::INFINITY;
+                    let mut x1 = f64::NEG_INFINITY;
+                    let mut y1 = f64::NEG_INFINITY;
+                    if nr > 0 && nc > 0 {
+                        for &(r, c) in &[
+                            (0, 0),
+                            (0, nc - 1),
+                            (nr - 1, 0),
+                            (nr - 1, nc - 1),
+                        ] {
+                            let cb = layout.cell_bounds(r, c, |x, y| mat.apply(x, y));
+                            x0 = x0.min(cb[0]);
+                            y0 = y0.min(cb[1]);
+                            x1 = x1.max(cb[2]);
+                            y1 = y1.max(cb[3]);
+                        }
+                    }
+                    if x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite() {
+                        (vec![[x0, y0], [x1, y1]], [x0, y0, x1, y1])
+                    } else {
+                        let (wx, wy) = mat.apply(tbl.insertion_point.x, tbl.insertion_point.y);
+                        let w: f64 = tbl.columns.iter().map(|col| col.width.max(0.0)).sum();
+                        let h: f64 = tbl.rows.iter().map(|row| row.height.max(0.0)).sum();
+                        let (wx2, wy2) =
+                            mat.apply(tbl.insertion_point.x + w, tbl.insertion_point.y - h);
+                        let pts = vec![[wx, wy], [wx2, wy2]];
+                        let bb = bbox_from_points(&pts)?;
+                        (pts, bb)
+                    }
+                } else {
+                    let (wx, wy) = mat.apply(tbl.insertion_point.x, tbl.insertion_point.y);
+                    let w: f64 = tbl.columns.iter().map(|col| col.width.max(0.0)).sum();
+                    let h: f64 = tbl.rows.iter().map(|row| row.height.max(0.0)).sum();
+                    let (wx2, wy2) =
+                        mat.apply(tbl.insertion_point.x + w, tbl.insertion_point.y - h);
+                    let pts = vec![[wx, wy], [wx2, wy2]];
+                    let bb = bbox_from_points(&pts)?;
+                    (pts, bb)
+                };
                 self.push_entity(
                     SceneEntity {
                         representation: Representation::TableExtent,
@@ -4078,7 +4122,7 @@ impl<'a> BuildCtx<'a> {
                 );
                 // Emit individual non-empty table cells as ACAD_TABLE_CELL text entities so
                 // `query --type ANY_TEXT` matches `inspect.texts_total` losslessly.
-                let Some(layout) = crate::hatch_table::MergedTableLayout::from_table_with_doc(Some(self.doc), tbl) else {
+                let Some(layout) = layout_opt else {
                     return Some(bbox);
                 };
                 for (r_idx, row) in tbl.rows.iter().enumerate() {
@@ -8791,36 +8835,10 @@ fn snap_open_segments_with_tol_local(
         connected[ei] = is_conn;
     }
 
-    let mut new_eps = eps.clone();
-    let mut snapped_to_conn = vec![false; n * 2];
-    for (ei, &p) in eps.iter().enumerate() {
-        if connected[ei] {
-            continue;
-        }
-        let si = ei / 2;
-        let env = AABB::from_corners([p.0 - gap_tol, p.1 - gap_tol], [p.0 + gap_tol, p.1 + gap_tol]);
-        let mut best_d = gap_tol;
-        let mut best_pt: Option<(f64, f64)> = None;
-        for cand in ep_tree.locate_in_envelope_intersecting(env) {
-            let oj = cand.data;
-            if oj / 2 == si || !connected[oj] {
-                continue;
-            }
-            let q = eps[oj];
-            let d = (p.0 - q.0).hypot(p.1 - q.1);
-            if d <= best_d {
-                best_d = d;
-                best_pt = Some(q);
-            }
-        }
-        if let Some(q) = best_pt {
-            new_eps[ei] = q;
-            snapped_to_conn[ei] = true;
-        }
-    }
-
     // Helper: reject 180-degree parallel foldback endcap welds between two parallel open segments
     // (e.g., double-line wall tracks separated by wall thickness <= gap_tol).
+    // Applied uniformly across Pass 2 (connected-endpoint snap), Pass 3 (dangling-to-dangling),
+    // and Pass 4 (T-junction projection) so nearby unrelated branch walls cannot distort gaps (#6.21).
     let is_parallel_foldback = |si: usize, sj: usize, p: (f64, f64), q: (f64, f64)| -> bool {
         let sa = &segments[si];
         let sb = &segments[sj];
@@ -8844,6 +8862,53 @@ fn snap_open_segments_with_tol_local(
         // Parallel segments separated laterally (perpendicular bridge) -> do NOT weld across wall width.
         dot_bridge < 0.35
     };
+
+    let mut new_eps = eps.clone();
+    let mut snapped_to_conn = vec![false; n * 2];
+    for (ei, &p) in eps.iter().enumerate() {
+        if connected[ei] {
+            continue;
+        }
+        let si = ei / 2;
+        let env = AABB::from_corners([p.0 - gap_tol, p.1 - gap_tol], [p.0 + gap_tol, p.1 + gap_tol]);
+        let mut best_conn_d = gap_tol;
+        let mut best_conn_pt: Option<(f64, f64)> = None;
+        let mut best_dangling_d = f64::INFINITY;
+        let sa = &segments[si];
+        for cand in ep_tree.locate_in_envelope_intersecting(env) {
+            let oj = cand.data;
+            if oj / 2 == si {
+                continue;
+            }
+            let q = eps[oj];
+            let d = (p.0 - q.0).hypot(p.1 - q.1);
+            if d > gap_tol || is_parallel_foldback(si, oj / 2, p, q) {
+                continue;
+            }
+            if connected[oj] {
+                // Never snap an endpoint of segment `si` back onto its own interior (e.g. a
+                // T-junction branch sitting on `si`): that truncates `si` instead of closing a gap.
+                let proj = closest_point_on_segment(q, sa.a, sa.b);
+                if (q.0 - proj.0).hypot(q.1 - proj.1) <= conn_tol {
+                    continue;
+                }
+                if d <= best_conn_d {
+                    best_conn_d = d;
+                    best_conn_pt = Some(q);
+                }
+            } else if d < best_dangling_d {
+                best_dangling_d = d;
+            }
+        }
+        // Only snap to an already-connected endpoint if it is strictly closer than any valid
+        // dangling partner; otherwise defer to Pass 3 so dangling gap pairs weld cleanly (#6.21).
+        if let Some(q) = best_conn_pt {
+            if best_conn_d + conn_tol < best_dangling_d {
+                new_eps[ei] = q;
+                snapped_to_conn[ei] = true;
+            }
+        }
+    }
 
     let mut uf = UnionFind::new(n * 2);
     for (ei, &p) in eps.iter().enumerate() {
@@ -10295,6 +10360,142 @@ fn batched_curve_union(
     }
     let shapes = overlay_error::batch_union(&pending, stats);
     Some((area + shapes_net_area_local(&shapes), count + shapes.len()))
+}
+
+/// Exact support-interval projection of a `ContourNode` along unit direction `(dx, dy)`.
+/// For a full `ProjectedArc` (circle or arbitrarily sheared ellipse), the projection is exact:
+/// `[c·d - hypot(u·d, v·d), c·d + hypot(u·d, v·d)]`.
+/// For a non-curved polygon, the projection over its vertices is exact.
+/// For any other curved contour (e.g. bulge polyline / spline), falls back to its conservative
+/// exact bounding box projection so separating-axis tests never produce a false negative.
+fn contour_node_support_interval(node: &ContourNode, dx: f64, dy: f64) -> (f64, f64) {
+    if let Some(arc) = &node.arc {
+        if arc.full() {
+            let c = arc.center.0 * dx + arc.center.1 * dy;
+            let h = (arc.u.0 * dx + arc.u.1 * dy).hypot(arc.v.0 * dx + arc.v.1 * dy);
+            return (c - h, c + h);
+        }
+    }
+    if !node.is_curved && !node.pts.is_empty() {
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        for &[x, y] in &node.pts {
+            let p = x * dx + y * dy;
+            if p < lo {
+                lo = p;
+            }
+            if p > hi {
+                hi = p;
+            }
+        }
+        return (lo, hi);
+    }
+    let [x0, y0, x1, y1] = node.bbox;
+    let cx = 0.5 * (x0 + x1);
+    let cy = 0.5 * (y0 + y1);
+    let hw = 0.5 * (x1 - x0).abs();
+    let hh = 0.5 * (y1 - y0).abs();
+    let c = cx * dx + cy * dy;
+    let h = dx.abs() * hw + dy.abs() * hh;
+    (c - h, c + h)
+}
+
+/// Conservative O(1) pairwise interior-overlap test between two `ContourNode`s whose bboxes overlap.
+/// Returns `false` ONLY when a strict mathematical separating axis proves the two contours are
+/// strictly disjoint with positive clearance (Issue #6.20: prevents bbox-chained disjoint
+/// circles/ellipses/holes from entering polygonal overlay and exhausting `MAX_OVERLAY_CONIC_POINTS`,
+/// while keeping boundary-touching pairs intact for downstream touching-contour handling).
+fn contour_nodes_may_overlap_interior(a: &ContourNode, b: &ContourNode) -> bool {
+    if a.bbox[2] < b.bbox[0]
+        || b.bbox[2] < a.bbox[0]
+        || a.bbox[3] < b.bbox[1]
+        || b.bbox[3] < a.bbox[1]
+    {
+        return false;
+    }
+    let ca = if let Some(arc) = &a.arc {
+        arc.center
+    } else {
+        (0.5 * (a.bbox[0] + a.bbox[2]), 0.5 * (a.bbox[1] + a.bbox[3]))
+    };
+    let cb = if let Some(arc) = &b.arc {
+        arc.center
+    } else {
+        (0.5 * (b.bbox[0] + b.bbox[2]), 0.5 * (b.bbox[1] + b.bbox[3]))
+    };
+    let mut axes: [(f64, f64); 6] = [(0.0, 0.0); 6];
+    let mut n_axes = 0usize;
+    let mut push_axis = |ax: f64, ay: f64| {
+        let len = ax.hypot(ay);
+        if len > 1e-12 && n_axes < axes.len() {
+            axes[n_axes] = (ax / len, ay / len);
+            n_axes += 1;
+        }
+    };
+    push_axis(cb.0 - ca.0, cb.1 - ca.1);
+    if let Some(arc) = &a.arc {
+        if arc.full() {
+            push_axis(-arc.u.1, arc.u.0);
+            push_axis(-arc.v.1, arc.v.0);
+        }
+    }
+    if let Some(arc) = &b.arc {
+        if arc.full() {
+            push_axis(-arc.u.1, arc.u.0);
+            push_axis(-arc.v.1, arc.v.0);
+        }
+    }
+    for &(dx, dy) in &axes[..n_axes] {
+        let (alo, ahi) = contour_node_support_interval(a, dx, dy);
+        let (blo, bhi) = contour_node_support_interval(b, dx, dy);
+        let span = (ahi - alo).abs().max((bhi - blo).abs()).max(1.0);
+        let eps = span * 1e-11;
+        if ahi + eps < blo || bhi + eps < alo {
+            return false;
+        }
+    }
+    true
+}
+
+/// Refine a bbox-connected component into truly intersecting subcomponents via R-tree + SAT.
+fn refine_overlapping_subgroups(nodes: &[&ContourNode], group: &[usize]) -> Vec<Vec<usize>> {
+    let m = group.len();
+    if m <= 1 {
+        return vec![group.to_vec()];
+    }
+    let items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = group
+        .iter()
+        .enumerate()
+        .map(|(local_idx, &node_idx)| {
+            let [x0, y0, x1, y1] = nodes[node_idx].bbox;
+            GeomWithData::new(Rectangle::from_corners([x0, y0], [x1, y1]), local_idx)
+        })
+        .collect();
+    let tree = RTree::bulk_load(items);
+    let mut uf = UnionFind::new(m);
+    for (local_i, &node_i) in group.iter().enumerate() {
+        let [x0, y0, x1, y1] = nodes[node_i].bbox;
+        let env = AABB::from_corners([x0, y0], [x1, y1]);
+        for hit in tree.locate_in_envelope_intersecting(env) {
+            let local_j = hit.data;
+            if local_j <= local_i {
+                continue;
+            }
+            if contour_nodes_may_overlap_interior(nodes[node_i], nodes[group[local_j]]) {
+                uf.union(local_i, local_j);
+            }
+        }
+    }
+    let mut buckets: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (local_i, &node_idx) in group.iter().enumerate() {
+        buckets.entry(uf.find(local_i)).or_default().push(node_idx);
+    }
+    let mut out: Vec<Vec<usize>> = buckets.into_values().collect();
+    for b in &mut out {
+        b.sort_unstable();
+    }
+    out.sort_unstable_by_key(|b| b[0]);
+    out
 }
 
 /// Keep analytic areas for every disjoint component, regardless of hole count.
@@ -12293,6 +12494,7 @@ fn scaled_closed_loops(
         scale_zones,
         total_net_area_m2_declared,
         calibrated_scale,
+        measure_scale: scale_arg,
         scale_source,
         area_m2_unavailable_reason,
         loops,
@@ -13149,8 +13351,75 @@ pub(crate) fn paperspace_measure_with_visibility(
             None,
         );
 
-    let mut viewport_entries: Vec<ViewportMeasureEntry> = Vec::with_capacity(active_vps.len());
-    let mut vp_clips = Vec::with_capacity(active_vps.len());
+    // Clip each viewport's paper clip polygon against `bbox_filter` (Issue #6.22) so
+    // `viewports[]` and `model_visible_union` strictly obey `--bbox`.
+    let norm_bbox_filter = bbox_filter.map(normalize_bbox);
+    let clip_polygon_with_rect_2d = |poly: &[[f64; 2]], rect: [f64; 4]| -> Vec<Vec<[f64; 2]>> {
+        if poly.len() < 3 {
+            return Vec::new();
+        }
+        let mut px0 = f64::INFINITY;
+        let mut py0 = f64::INFINITY;
+        let mut px1 = f64::NEG_INFINITY;
+        let mut py1 = f64::NEG_INFINITY;
+        for &[x, y] in poly {
+            px0 = px0.min(x);
+            py0 = py0.min(y);
+            px1 = px1.max(x);
+            py1 = py1.max(y);
+        }
+        if px1 <= rect[0] || px0 >= rect[2] || py1 <= rect[1] || py0 >= rect[3] {
+            return Vec::new();
+        }
+        if px0 >= rect[0] && py0 >= rect[1] && px1 <= rect[2] && py1 <= rect[3] {
+            return vec![poly.to_vec()];
+        }
+        let ox = 0.5 * (rect[0] + rect[2]);
+        let oy = 0.5 * (rect[1] + rect[3]);
+        let subj: Vec<[f64; 2]> = poly.iter().map(|&[x, y]| [x - ox, y - oy]).collect();
+        let clip_rect = vec![
+            [rect[0] - ox, rect[1] - oy],
+            [rect[2] - ox, rect[1] - oy],
+            [rect[2] - ox, rect[3] - oy],
+            [rect[0] - ox, rect[3] - oy],
+        ];
+        let shapes = FloatOverlay::<[f64; 2], i64>::from_subj_and_clip(&[subj], &[clip_rect])
+            .overlay(OverlayRule::Intersect, FillRule::EvenOdd);
+        let mut out = Vec::new();
+        for shape in shapes {
+            if let Some(outer) = shape.into_iter().next() {
+                if outer.len() >= 3 && contour_signed_area(&outer).abs() > 1e-12 {
+                    out.push(outer.into_iter().map(|[x, y]| [x + ox, y + oy]).collect());
+                }
+            }
+        }
+        out
+    };
+    let active_vps_clipped: Vec<(&Viewport, Vec<Vec<[f64; 2]>>)> = active_vps
+        .into_iter()
+        .filter_map(|vp| {
+            let clip_paper = extract_vp_clip_polygon_paper(doc, vp).unwrap_or_else(|| {
+                let x0 = vp.center.x - 0.5 * vp.width;
+                let y0 = vp.center.y - 0.5 * vp.height;
+                let x1 = vp.center.x + 0.5 * vp.width;
+                let y1 = vp.center.y + 0.5 * vp.height;
+                vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+            });
+            let polys = if let Some(rect) = norm_bbox_filter {
+                clip_polygon_with_rect_2d(&clip_paper, rect)
+            } else {
+                vec![clip_paper]
+            };
+            if polys.is_empty() {
+                None
+            } else {
+                Some((vp, polys))
+            }
+        })
+        .collect();
+
+    let mut viewport_entries: Vec<ViewportMeasureEntry> = Vec::with_capacity(active_vps_clipped.len());
+    let mut vp_clips = Vec::with_capacity(active_vps_clipped.len());
     let mut vp_gross_contours_world: Vec<Vec<[f64; 2]>> = Vec::new();
     let mut vp_net_contours_world: Vec<Vec<[f64; 2]>> = Vec::new();
     let mut any_vp_noding_degraded = false;
@@ -13159,9 +13428,9 @@ pub(crate) fn paperspace_measure_with_visibility(
     // Precompute per-viewport frozen-layer sets & request-scoped prepared contour cache so
     // multiple viewports and `model_visible_union` sharing identical visibility reuse a single
     // open-segment stitching pass (zero unbounded cross-request caching).
-    let vp_frozen_sets: Vec<(HashSet<String>, Vec<String>)> = active_vps
+    let vp_frozen_sets: Vec<(HashSet<String>, Vec<String>)> = active_vps_clipped
         .iter()
-        .map(|vp| {
+        .map(|(vp, _)| {
             let set = build_vp_frozen_set(doc, vp);
             let mut key: Vec<String> = set.iter().cloned().collect();
             key.sort();
@@ -13169,7 +13438,7 @@ pub(crate) fn paperspace_measure_with_visibility(
         })
         .collect();
     let all_same_frozen = vp_frozen_sets.windows(2).all(|w| w[0].1 == w[1].1);
-    let need_world_contours = !all_same_frozen && active_vps.len() > 1;
+    let need_world_contours = !all_same_frozen && active_vps_clipped.len() > 1;
     let mut last_use = HashMap::new();
     for (index, (_, key)) in vp_frozen_sets.iter().enumerate() {
         last_use.insert(key, index);
@@ -13180,20 +13449,13 @@ pub(crate) fn paperspace_measure_with_visibility(
     let workspace = model_scene.estimate_loops_pre_bytes();
     let mut first_vp_raw: Option<(Option<f64>, Option<f64>, AreaCertainty)> = None;
 
-    for (vp_idx, vp) in active_vps.iter().enumerate() {
+    for (vp_idx, (vp, clip_paper_polys)) in active_vps_clipped.iter().enumerate() {
         let lambda = if vp.view_height.abs() > 1e-9 {
             (vp.height / vp.view_height).abs()
         } else {
             1.0
         };
         let twist_deg = crate::round_sig12(vp.twist_angle.to_degrees());
-        let clip_paper = extract_vp_clip_polygon_paper(doc, vp).unwrap_or_else(|| {
-            let x0 = vp.center.x - 0.5 * vp.width;
-            let y0 = vp.center.y - 0.5 * vp.height;
-            let x1 = vp.center.x + 0.5 * vp.width;
-            let y1 = vp.center.y + 0.5 * vp.height;
-            vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
-        });
 
         let (ref vp_frozen, ref frozen_key) = vp_frozen_sets[vp_idx];
         let mut frozen_names: Vec<String> = vp_frozen
@@ -13211,16 +13473,19 @@ pub(crate) fn paperspace_measure_with_visibility(
         if is_perspective {
             vp_degraded.push("perspective_viewport".to_string());
         }
-        let clip_model = if is_non_plan || is_perspective {
+        let clip_model_polys: Option<Vec<Vec<[f64; 2]>>> = if is_non_plan || is_perspective {
             None
         } else {
-            viewport_model_clip(vp, &clip_paper)
+            clip_paper_polys
+                .iter()
+                .map(|poly| viewport_model_clip(vp, poly))
+                .collect()
         };
-        if clip_model.is_none() {
+        if clip_model_polys.as_ref().is_none_or(|v| v.is_empty()) {
             vp_degraded.push("viewport_model_clip_unavailable".to_string());
         }
 
-        let (vp_gross_raw, vp_net_raw, vp_certainty) = if let Some(clip) = &clip_model {
+        let (vp_gross_raw, vp_net_raw, vp_certainty) = if let Some(clips) = clip_model_polys.as_deref().filter(|v| !v.is_empty()) {
             crate::cache_version::check_cancelled()?;
             if !prepared_cache.contains_key(frozen_key) {
                 let guard = crate::memory_budget::reserve("viewport contours", workspace)?;
@@ -13233,7 +13498,7 @@ pub(crate) fn paperspace_measure_with_visibility(
             }
             let vp_region = evaluate_clipped_model_region(
                 &prepared_cache[frozen_key].0,
-                std::slice::from_ref(clip),
+                clips,
                 need_world_contours,
             );
             any_vp_curved_world_contours |= vp_region.has_curved_world_contours;
@@ -13244,7 +13509,7 @@ pub(crate) fn paperspace_measure_with_visibility(
         } else {
             (None, None, AreaCertainty::Partial)
         };
-        let clip_model = clip_model.unwrap_or_default();
+        let clip_model_polys = clip_model_polys.unwrap_or_default();
         if need_world_contours && last_use[frozen_key] == vp_idx {
             prepared_cache.remove(frozen_key);
         }
@@ -13287,11 +13552,15 @@ pub(crate) fn paperspace_measure_with_visibility(
             )
         };
 
-        let clip_model_out: Vec<[f64; 2]> = clip_model
-            .iter()
-            .map(|&[x, y]| [crate::round_sig12(x), crate::round_sig12(y)])
-            .collect();
-        vp_clips.push(clip_model);
+        let clip_model_out: Vec<[f64; 2]> = clip_model_polys
+            .first()
+            .map(|c| {
+                c.iter()
+                    .map(|&[x, y]| [crate::round_sig12(x), crate::round_sig12(y)])
+                    .collect()
+            })
+            .unwrap_or_default();
+        vp_clips.extend(clip_model_polys);
 
         viewport_entries.push(ViewportMeasureEntry {
             handle: format!("{:X}", vp.common.handle.value()),
@@ -13324,14 +13593,14 @@ pub(crate) fn paperspace_measure_with_visibility(
         "preparations" => preparations,
         "peak_sets" => peak_sets,
     );
-    let (union_gross_raw, union_net_raw, union_certainty) = if vp_clips.is_empty() {
+    let (union_gross_raw, union_net_raw, union_certainty) = if viewport_entries.is_empty() {
         (Some(0.0), Some(0.0), AreaCertainty::Exact)
     } else if any_vp_noding_degraded {
         let worst_vp = viewport_entries
             .iter()
             .fold(AreaCertainty::Exact, |acc, vp| acc.combine(vp.model.area_certainty));
         (None, None, worst_vp.combine(AreaCertainty::Partial))
-    } else if vp_clips.len() == 1 {
+    } else if viewport_entries.len() == 1 {
         first_vp_raw.unwrap_or((Some(0.0), Some(0.0), AreaCertainty::Exact))
     } else if all_same_frozen {
         let prepared = &prepared_cache[&vp_frozen_sets[0].1].0;
@@ -13621,6 +13890,7 @@ pub fn extract_closed_loops_rs_with_all_opts(
             total_net_area_m2: None,
             total_net_area_m2_declared: None,
             calibrated_scale: None,
+            measure_scale: scale_arg,
             scale_source: bd.paper.units_source.clone(),
             header_insunits_area_m2: None,
             area_m2_confidence: "unavailable".to_string(),

@@ -3041,7 +3041,9 @@ pub fn compute_robust_bbox_for_doc(
     auto_rotate: bool,
 ) -> Result<(f64, f64, f64, f64), String> {
     let prepared = PreparedLayout::prepare(doc, path, layout_arg, auto_rotate, true)?;
-    Ok(prepared.smart_bbox.unwrap_or((0.0, 0.0, 100.0, 100.0)))
+    prepared.smart_bbox.ok_or_else(|| {
+        "EmptyFile: no drawable entities or non-empty bounding box in layout".to_string()
+    })
 }
 
 pub fn render_file_impl(
@@ -3219,9 +3221,13 @@ pub fn render_file_with_labels(
     let scene_bbox = if let Some(b) = bbox_override {
         (b.0.min(b.2), b.1.min(b.3), b.0.max(b.2), b.1.max(b.3))
     } else {
-        prepared.smart_bbox.unwrap_or((0.0, 0.0, 100.0, 100.0))
+        prepared.smart_bbox.ok_or_else(|| {
+            "EmptyFile: no drawable entities or non-empty bounding box in layout".to_string()
+        })?
     };
-    let target_bbox = prepared.framed_bbox(bbox_override);
+    let target_bbox = prepared.framed_bbox(bbox_override).ok_or_else(|| {
+        "EmptyFile: no drawable entities or non-empty bounding box in layout".to_string()
+    })?;
 
     let mut fallback_reason: Option<String> = None;
     if probe.tianzheng_suspected {

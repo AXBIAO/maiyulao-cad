@@ -172,8 +172,9 @@ pub struct StyleEntry {
     pub lineweight_mm_x100: Option<u16>,
     /// Resolved lowercase linetype name (`"continuous"`, `"dashed"`, etc.).
     pub linetype_name: String,
-    /// Quantized world linetype scale (`ent_scale * global_lt_scale * mat_scale * 1000`).
-    /// Backends multiply by `vp.scale` to get pixel/point dash lengths.
+    /// Quantized world linetype scale (`ent_scale * $LTSCALE * vp_lt_scale * 1000`,
+    /// where `vp_lt_scale` applies only when `$PSLTSCALE == 0`; excludes INSERT matrix
+    /// scale to match AutoCAD). Backends multiply by `vp.scale` to get pixel/point dash lengths.
     pub linetype_scale_x1000: u32,
 }
 

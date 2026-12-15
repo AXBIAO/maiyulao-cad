@@ -956,11 +956,12 @@ pub fn collect_scene_ambiguities_into(
     }
 
     // -----------------------------------------------------------------------
-    // Scenario 5: Missing General Engineering Standard (`general_standard`)
-    // Triggered on Audit for MCAD untoleranced dims without GB/T 1804 / ISO 2768
-    // note, OR AEC structural drawing missing seismic grade note.
+    // Scenario 5: Missing General Engineering Standard (`general_standard`) or
+    // Structural Seismic Fortification Grade (`seismic_grade`) (#5.26).
+    // Checked independently so setting `seismic_grade` never suppresses MCAD
+    // `general_standard` and vice versa.
     // -----------------------------------------------------------------------
-    if verb == VerbKind::Audit && context.general_standard.is_none() {
+    if verb == VerbKind::Audit && (context.general_standard.is_none() || context.seismic_grade.is_none()) {
         let inferred_domain = context.domain.as_deref().or_else(|| {
             scene
                 .domain_scores
@@ -995,7 +996,8 @@ pub fn collect_scene_ambiguities_into(
                 && scene.calibrating_dim_stats.has_untoleranced_dims
                 && !scene.calibrating_dim_stats.has_general_tolerance_note);
 
-        if is_mcad
+        if context.general_standard.is_none()
+            && is_mcad
             && scene.calibrating_dim_stats.has_untoleranced_dims
             && !scene.calibrating_dim_stats.has_general_tolerance_note
         {
@@ -1074,13 +1076,13 @@ pub fn collect_scene_ambiguities_into(
                 "Structural drawing (aec_struct) lacks a seismic fortification grade note on this sheet"
                     .to_string();
             let schema = build_flat_enum_schema(
-                "general_standard",
+                "seismic_grade",
                 &enum_vals,
                 "二级",
                 "Structural seismic fortification grade from general structural notes",
             );
             collector.push(ElicitationQuestion {
-                id: "general_standard".to_string(),
+                id: "seismic_grade".to_string(),
                 question_zh: "结构单图缺少抗震等级说明，请从《结构设计总说明》确认抗震等级：".to_string(),
                 question_en: "Structural sheet lacks a seismic grade note. Confirm seismic fortification grade from project general notes:".to_string(),
                 evidence_summary,
@@ -1343,7 +1345,7 @@ pub fn collect_scene_ambiguities_into(
             });
 
             collector.push(ElicitationQuestion {
-                id: "multi_frame_target".to_string(),
+                id: "titleblock_slot_map".to_string(),
                 question_zh: "检测到无表头极简标题栏格子，请确认各格对应的语义字段（图名/图号/比例/日期）：".to_string(),
                 question_en: "Minimal title block has headerless cells without explicit labels. Confirm slot bindings:".to_string(),
                 evidence_summary,

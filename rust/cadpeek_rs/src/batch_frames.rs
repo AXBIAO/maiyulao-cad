@@ -3633,13 +3633,32 @@ impl QueryMatcher {
         match self {
             QueryMatcher::Substring(needle_lower) => {
                 // Match case-insensitively on char-safe lowercased text via byte search when lengths match,
-                // falling back to char-boundary scan for multi-byte Unicode case folding.
+                // or map lowercased byte offsets back to original text byte offsets by walking chars
+                // when Unicode case folding changes UTF-8 byte length (e.g. `İ` U+0130 -> `i\u{307}`) (#5.28).
                 let hay_lower = text.to_lowercase();
                 if let Some(pos) = hay_lower.find(needle_lower.as_str()) {
                     if hay_lower.len() == text.len() {
                         return Some((pos, (pos + needle_lower.len()).min(text.len())));
                     }
-                    return Some((0, text.len()));
+                    let match_end_lower = pos + needle_lower.len();
+                    let mut lower_byte = 0usize;
+                    let mut orig_start: Option<usize> = None;
+                    let mut orig_end: Option<usize> = None;
+                    for (orig_b, ch) in text.char_indices() {
+                        let ch_lower_len: usize = ch.to_lowercase().map(char::len_utf8).sum();
+                        let next_lower = lower_byte + ch_lower_len;
+                        if orig_start.is_none() && next_lower > pos {
+                            orig_start = Some(orig_b);
+                        }
+                        if next_lower >= match_end_lower {
+                            orig_end = Some(orig_b + ch.len_utf8());
+                            break;
+                        }
+                        lower_byte = next_lower;
+                    }
+                    let s = orig_start.unwrap_or(0);
+                    let e = orig_end.unwrap_or(text.len()).max(s);
+                    return Some((s, e));
                 }
                 None
             }

@@ -649,6 +649,21 @@ mod win {
         peak_job_memory_used: usize,
     }
 
+    const PROCESS_QUERY_LIMITED_INFORMATION: Dword = 0x1000;
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Default)]
+    struct FileTime {
+        dw_low_date_time: Dword,
+        dw_high_date_time: Dword,
+    }
+
+    impl FileTime {
+        fn as_u64(self) -> u64 {
+            ((self.dw_high_date_time as u64) << 32) | (self.dw_low_date_time as u64)
+        }
+    }
+
     #[repr(C)]
     struct ProcessEntry32W {
         dw_size: Dword,
@@ -683,7 +698,35 @@ mod win {
             b_inherit_handle: Bool,
             dw_process_id: Dword,
         ) -> Handle;
+        fn GetProcessTimes(
+            h_process: Handle,
+            lp_creation_time: *mut FileTime,
+            lp_exit_time: *mut FileTime,
+            lp_kernel_time: *mut FileTime,
+            lp_user_time: *mut FileTime,
+        ) -> Bool;
         fn TerminateProcess(h_process: Handle, u_exit_code: u32) -> Bool;
+    }
+
+    fn process_creation_time(pid: u32) -> Option<u64> {
+        // SAFETY: Querying process creation time with limited-info access and closing handle.
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return None;
+            }
+            let mut creation = FileTime::default();
+            let mut exit = FileTime::default();
+            let mut kernel = FileTime::default();
+            let mut user = FileTime::default();
+            let ok = GetProcessTimes(h, &mut creation, &mut exit, &mut kernel, &mut user);
+            let _ = CloseHandle(h);
+            if ok != 0 {
+                Some(creation.as_u64())
+            } else {
+                None
+            }
+        }
     }
 
     pub(crate) struct JobHandle(Handle);
@@ -772,12 +815,15 @@ mod win {
         })
     }
 
-    /// Fallback for Win7 environments where parent Job policy disallows nested or breakaway jobs:
-    /// enumerate all live processes and terminate every descendant of `root_pid`.
+    /// Fallback for environments where parent Job policy disallows nested jobs:
+    /// enumerate all live processes and terminate every verified descendant of `root_pid`.
+    /// Verifies Win32 process creation times (`child_created >= parent_created`) so PID reuse
+    /// cannot misclassify an older unrelated process as a descendant (#5.27).
     pub(crate) fn kill_descendants_snapshot(root_pid: u32) {
         if root_pid == 0 {
             return;
         }
+        let root_created = process_creation_time(root_pid);
         // SAFETY: Standard Win32 Toolhelp snapshot enumeration.
         let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         if snap.is_null() || snap == INVALID_HANDLE_VALUE {
@@ -800,15 +846,22 @@ mod win {
         }
 
         let mut to_kill: Vec<u32> = Vec::new();
-        let mut queue: Vec<u32> = vec![root_pid];
+        let mut queue: Vec<(u32, Option<u64>)> = vec![(root_pid, root_created)];
         let mut head = 0usize;
         while head < queue.len() && to_kill.len() < 256 {
-            let parent = queue[head];
+            let (parent, parent_ct) = queue[head];
             head += 1;
             for &(ppid, pid) in &edges {
                 if ppid == parent && pid != root_pid && !to_kill.contains(&pid) {
+                    let child_ct = process_creation_time(pid);
+                    // Reject recycled PPIDs: a true child cannot be created before its parent.
+                    if let (Some(pct), Some(cct)) = (parent_ct, child_ct) {
+                        if cct < pct {
+                            continue;
+                        }
+                    }
                     to_kill.push(pid);
-                    queue.push(pid);
+                    queue.push((pid, child_ct));
                 }
             }
         }

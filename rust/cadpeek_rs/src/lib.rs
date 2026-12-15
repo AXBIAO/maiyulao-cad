@@ -109,7 +109,7 @@ pub(crate) use dimensions_scale::*;
 pub use dimensions_scale::{DimBoundTarget, DimItem, DimScaleSample, NativeTableItem, DesignNoteBlock, TitleCandidate, CalibratedScale, OtherLayoutHint, RejectedTitleField, TitleBlockInfo, VerticalLabelItem, CalloutClusterItem, TextRowItem, GridCellItem, GridTableItem, UnitMismatchWarning, detect_unit_mismatch_from_texts, ScaleZoneRow, detect_unit_mismatch_for_doc, DynamicFieldItem, PaperLayoutSummary, InspectOutput, BlockStatRow, LayerStatRow, StatsOutput, rule_telemetry};
 pub(crate) mod inspect_engine;
 pub(crate) use inspect_engine::*;
-pub use inspect_engine::{inspect_for_output, inspect_for_output_scoped, inspect_impl, inspect_impl_with_opts, inspect_doc_rs, inspect_doc_rs_with_opts, truncate_json_array, cap_text_rows_byte_budget, format_inspect_obj_value, attach_frames_to_inspect_obj, apply_inspect_token_budget, apply_multi_layout_inspect_token_budget};
+pub use inspect_engine::{inspect_for_output, inspect_for_output_scoped, inspect_impl, inspect_impl_with_opts, inspect_doc_rs, inspect_doc_rs_with_opts, truncate_json_array, format_inspect_obj_value, attach_frames_to_inspect_obj, apply_inspect_token_budget, apply_multi_layout_inspect_token_budget};
 pub(crate) mod titleblock_tables;
 pub(crate) use titleblock_tables::*;
 pub(crate) mod measure_search;

@@ -36,12 +36,15 @@ pub struct VirtualRoom {
     pub name: Option<String>,
     pub labels: Vec<String>,
     pub area_cad: f64,
+    pub gross_area_cad: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub area_m2: Option<f64>,
     pub perimeter_cad: f64,
     pub centroid: [f64; 2],
     pub bbox: [f64; 4],
     pub vertices: Vec<[f64; 2]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub holes: Vec<Vec<[f64; 2]>>,
     pub virtual_bridges_used: usize,
     pub subtracted_islands: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1875,6 +1878,7 @@ pub(super) fn extract_rooms_on_layers_with_tarch(
         pts: &'a [[f64; 2]],
         vcount: usize,
         net_area: f64,
+        gross_area: f64,
         perim: f64,
         bb: [f64; 4],
         centroid: [f64; 2],
@@ -2015,6 +2019,7 @@ pub(super) fn extract_rooms_on_layers_with_tarch(
             pts: &cf.pts,
             vcount: cf.vcount,
             net_area: net_area_cad,
+            gross_area: cf.gross_area,
             perim: cf.perim,
             bb,
             centroid,
@@ -2075,16 +2080,27 @@ pub(super) fn extract_rooms_on_layers_with_tarch(
             axis_grid.and_then(|g| format_room_axis_location(g, centroid, bb, mm_to_unit));
         let area_m2 = (!unit_inferred).then(|| r3(kr.net_area * area_to_m2));
 
+        let mut holes: Vec<Vec<[f64; 2]>> =
+            Vec::with_capacity(kr.direct_child_polys.len() + kr.enclosed_islands.len());
+        for cp in &kr.direct_child_polys {
+            holes.push(cp.iter().map(|p| [r2(p[0]), r2(p[1])]).collect());
+        }
+        for ip in &kr.enclosed_islands {
+            holes.push(ip.iter().map(|p| [r2(p[0]), r2(p[1])]).collect());
+        }
+
         virtual_rooms.push(VirtualRoom {
             id: virtual_rooms.len() + 1,
             name,
             labels,
             area_cad: r2(kr.net_area),
+            gross_area_cad: r2(kr.gross_area),
             area_m2,
             perimeter_cad: r2(kr.perim),
             centroid: [r2(centroid[0]), r2(centroid[1])],
             bbox: [r2(bb[0]), r2(bb[1]), r2(bb[2]), r2(bb[3])],
             vertices: kr.pts.iter().map(|p| [r2(p[0]), r2(p[1])]).collect(),
+            holes,
             virtual_bridges_used: kr.vcount,
             subtracted_islands: kr.subtracted_count,
             axis_location,

@@ -1,5 +1,5 @@
 //! `cad-kernel`: Domain-agnostic CAD geometry, SE(3) transforms, analytic curves,
-//! dimensional unit parsing, unified `CanonicalScene` contract, and the single
+//! dimensional unit parsing, `CanonicalScene` projection contract, and the single
 //! authoritative `INSERT` / `MINSERT` block expander for the entire workspace.
 //!
 //! Architectural boundary (enforced by Cargo at compile time):

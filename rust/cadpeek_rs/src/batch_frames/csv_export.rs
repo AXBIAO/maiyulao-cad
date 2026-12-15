@@ -9,11 +9,36 @@ use std::path::Path;
 use tempfile::{NamedTempFile, TempPath};
 
 fn escape(field: &str) -> Cow<'_, str> {
-    if field.contains([',', '"', '\n']) {
-        Cow::Owned(format!("\"{}\"", field.replace('"', "\"\"")))
-    } else {
-        Cow::Borrowed(field)
+    // Neutralize Excel/spreadsheet formula injection prefixes (`=`, `+`, `-`, `@`, `\t`, `\r`)
+    // on exported CAD names/cells, and quote fields containing commas, quotes, `\n`, or bare `\r` (#5.23).
+    let needs_formula_guard = field
+        .as_bytes()
+        .first()
+        .is_some_and(|&b| matches!(b, b'=' | b'+' | b'-' | b'@' | b'\t' | b'\r'));
+    let needs_quote = field.contains([',', '"', '\n', '\r']);
+    if !needs_formula_guard && !needs_quote {
+        return Cow::Borrowed(field);
     }
+    let mut owned = String::with_capacity(field.len() + 4);
+    if needs_quote {
+        owned.push('"');
+    }
+    if needs_formula_guard {
+        owned.push('\'');
+    }
+    if needs_quote {
+        for ch in field.chars() {
+            if ch == '"' {
+                owned.push_str("\"\"");
+            } else {
+                owned.push(ch);
+            }
+        }
+        owned.push('"');
+    } else {
+        owned.push_str(field);
+    }
+    Cow::Owned(owned)
 }
 
 fn blocks(out: &mut impl Write, rows: &[BlockStatRow]) -> io::Result<()> {

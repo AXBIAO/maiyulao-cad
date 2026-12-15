@@ -847,7 +847,7 @@ pub fn match_symbol_in_ir(
         }
     }
 
-    // Deterministic reading order (top-to-bottom, left-to-right) after NMS
+    // Deterministic ordering after NMS: score desc, center_x asc, center_y asc (#5.20).
     kept.sort_by(|a, b| {
         b.score
             .total_cmp(&a.score)
@@ -906,7 +906,33 @@ pub fn match_symbol_file_rs(
     let path = Path::new(path_str);
     let (doc, _probe, _hit) = load_cached_doc(path)?;
     let prepared = PreparedLayout::prepare(&doc, path, layout_arg, auto_rotate, true)?;
-    let sb = prepared.smart_bbox.unwrap_or((0.0, 0.0, 100.0, 100.0));
+    let Some(sb) = prepared.smart_bbox else {
+        let sx0 = sample_bbox[0].min(sample_bbox[2]);
+        let sy0 = sample_bbox[1].min(sample_bbox[3]);
+        let sx1 = sample_bbox[0].max(sample_bbox[2]);
+        let sy1 = sample_bbox[1].max(sample_bbox[3]);
+        let r3 = |v: f64| (v * 1000.0).round() / 1000.0;
+        return Ok(SymbolMatchOutcome {
+            ok: true,
+            layout: prepared.decoded_layout,
+            template: SymbolTemplateStats {
+                sample_bbox: [r3(sx0), r3(sy0), r3(sx1), r3(sy1)],
+                width: r3((sx1 - sx0).abs()),
+                height: r3((sy1 - sy0).abs()),
+                segment_count: 0,
+                circle_count: 0,
+                sample_points: 0,
+            },
+            min_score,
+            allow_scale,
+            allow_mirror,
+            total_matches: 0,
+            returned: 0,
+            truncated: false,
+            degraded_reasons: vec!["empty_drawing"],
+            matches: Vec::new(),
+        });
+    };
     let span = (sb.2 - sb.0).abs().max((sb.3 - sb.1).abs()).max(1.0);
     let opts = RichBuildOptions {
         px_per_unit: (1600.0 / span).max(1e-4),

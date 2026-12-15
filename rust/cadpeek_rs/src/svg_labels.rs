@@ -133,12 +133,20 @@ impl SvgViewport {
 // XML / Formatting Helpers
 // ---------------------------------------------------------------------------
 
-/// Escapes XML 1.0 special characters and strips invalid control characters.
+#[inline]
+fn is_valid_xml10_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\t' | '\n' | '\r' | '\u{0020}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..='\u{10FFFF}'
+    )
+}
+
+/// Escapes XML 1.0 special characters (including attribute whitespace `\t`/`\n`/`\r`)
+/// and strips all XML 1.0 forbidden characters (C0 controls, U+FFFE, U+FFFF) (#5.9).
 pub fn escape_xml(s: &str) -> String {
-    if !s
-        .bytes()
-        .any(|b| matches!(b, b'&' | b'<' | b'>' | b'"' | b'\'') || (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r')))
-    {
+    if !s.chars().any(|c| {
+        matches!(c, '&' | '<' | '>' | '"' | '\'' | '\t' | '\n' | '\r') || !is_valid_xml10_char(c)
+    }) {
         return s.to_string();
     }
     let mut out = String::with_capacity(s.len() + 8);
@@ -149,7 +157,10 @@ pub fn escape_xml(s: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
-            c if (c as u32) < 0x20 && c != '\t' && c != '\n' && c != '\r' => {}
+            '\t' => out.push_str("&#9;"),
+            '\n' => out.push_str("&#10;"),
+            '\r' => out.push_str("&#13;"),
+            c if !is_valid_xml10_char(c) => {}
             c => out.push(c),
         }
     }
@@ -494,6 +505,37 @@ pub fn export_labels_json_rs(
     rendered_height: u32,
     rendered_bbox: [f64; 4],
 ) -> Result<LabelsExportOutcome, String> {
+    export_labels_json_with_opts_rs(
+        path_str,
+        out_json_path,
+        layout_arg,
+        auto_rotate,
+        bbox_override,
+        rendered_width,
+        rendered_height,
+        rendered_bbox,
+        None,
+        None,
+        None,
+    )
+}
+
+/// Export pixel-space bounding boxes using the exact same framing, viewport projection,
+/// layer filter, TTF font, and SHX directory as `render_file_with_labels` (Issues #6.25, #6.26).
+#[allow(clippy::too_many_arguments)]
+pub fn export_labels_json_with_opts_rs(
+    path_str: &str,
+    out_json_path: &str,
+    layout_arg: &str,
+    auto_rotate: bool,
+    bbox_override: Option<(f64, f64, f64, f64)>,
+    rendered_width: u32,
+    rendered_height: u32,
+    rendered_bbox: [f64; 4],
+    layers: Option<&[String]>,
+    font_path: Option<&str>,
+    shx_dir: Option<&str>,
+) -> Result<LabelsExportOutcome, String> {
     if rendered_width == 0 || rendered_height == 0 {
         return Err("InvalidDimensions: rendered_width and rendered_height must be > 0".to_string());
     }
@@ -508,9 +550,28 @@ pub fn export_labels_json_rs(
 
     let path = Path::new(path_str);
     let (doc, _probe, _doc_hit) = load_cached_doc(path)?;
-    let prepared = PreparedLayout::prepare(&doc, path, layout_arg, auto_rotate, false)?;
-    let vp = SvgViewport::from_rendered(rendered_bbox, rendered_width, rendered_height, prepared.ucs_deg);
+    let prepared = PreparedLayout::prepare(&doc, path, layout_arg, auto_rotate, bbox_override.is_none())?;
+    let target_bbox = prepared.framed_bbox(bbox_override).ok_or_else(|| {
+        "EmptyFile: no drawable entities or non-empty bounding box in layout".to_string()
+    })?;
+    let scene_bbox = if let Some(b) = bbox_override {
+        [b.0.min(b.2), b.1.min(b.3), b.0.max(b.2), b.1.max(b.3)]
+    } else if let Some(sb) = prepared.smart_bbox {
+        [sb.0, sb.1, sb.2, sb.3]
+    } else {
+        rendered_bbox
+    };
+    let max_px = rendered_width.max(rendered_height);
+    let vp = SvgViewport::new(target_bbox, max_px, prepared.ucs_deg);
 
+    let layer_filter = layers.and_then(|ls| {
+        let s: std::collections::HashSet<String> = ls
+            .iter()
+            .map(|l| l.trim().to_ascii_lowercase())
+            .filter(|l| !l.is_empty())
+            .collect();
+        if s.is_empty() { None } else { Some(s) }
+    });
     let opts = RichBuildOptions {
         px_per_unit: vp.scale,
         cull_bbox: None,
@@ -521,16 +582,21 @@ pub fn export_labels_json_rs(
         expand_complex_linetypes: false,
         generate_hatch_patterns: false,
         decode_rasters: false,
-        shx_dir: None,
-        layer_filter: None,
+        shx_dir: shx_dir.map(|s| s.to_string()),
+        layer_filter,
     };
-    let font = load_font(None);
+    let font = load_font(font_path);
     let ir = build_rich_scene_ir_prepared_with_font(&doc, path, &prepared, &opts, font.as_deref());
     ir.check_text_layout()?;
 
     export_labels_from_scene(
-        out_json_path, &ir, vp, (rendered_width, rendered_height), rendered_bbox,
-        font, cached_shx_registry(None),
+        out_json_path,
+        &ir,
+        vp,
+        (vp.width, vp.height),
+        scene_bbox,
+        font,
+        cached_shx_registry(shx_dir.map(Path::new)),
     )
 }
 
@@ -836,19 +902,17 @@ impl<'a> SvgEmitter<'a> {
                 .map(|p| format!(" clip-path=\"url(#{p})\""))
                 .unwrap_or_default();
             let mut d = String::new();
-            for (i, pt) in reg.polygon_world.iter().enumerate() {
-                let (px, py) = vp.to_svg_px(pt[0], pt[1]);
-                if !px.is_finite() || !py.is_finite() {
-                    continue;
-                }
-                if i == 0 {
-                    let _ = write!(d, "M{} {}", fmt_coord(px), fmt_coord(py));
-                } else {
-                    let _ = write!(d, " L{} {}", fmt_coord(px), fmt_coord(py));
-                }
+            let raw_poly: Vec<(f64, f64)> = reg
+                .polygon_world
+                .iter()
+                .map(|pt| vp.to_px_f64(pt[0], pt[1]))
+                .filter(|&(x, y)| x.is_finite() && y.is_finite())
+                .collect();
+            let clipped = crate::render::clip_polygon_f64(&raw_poly, vp.clip_rect());
+            if clipped.len() >= 3 {
+                let _ = push_compact_svg_subpath(&mut d, &clipped, true);
             }
             if !d.is_empty() {
-                d.push('Z');
                 if reg.inverted {
                     let outer = format!(
                         "M0 0 H{} V{} H0 Z ",
@@ -1371,12 +1435,15 @@ impl<'a> SvgEmitter<'a> {
                     clip_id,
                     ..
                 } => {
-                    let r_px = radius.abs() * self.vp.scale;
+                    let r = radius.abs();
+                    let r_px = r * self.vp.scale;
                     if (self.subpixel_cull || self.mega_guard) && r_px < 0.25 {
                         continue;
                     }
-                    let (cx, cy) = self.vp.to_svg_px(center[0], center[1]);
-                    if !cx.is_finite() || !cy.is_finite() || !r_px.is_finite() {
+                    // Use unclamped f64 coordinates (#5.10) so giant-radius circles viewed in a
+                    // local `--bbox` crop never suffer ±100,000 px center clamping distortion.
+                    let (cx, cy) = self.vp.to_px_f64(center[0], center[1]);
+                    if !cx.is_finite() || !cy.is_finite() || !r_px.is_finite() || r <= 0.0 {
                         continue;
                     }
                     let wf = self.vp.width as f64;
@@ -1385,24 +1452,74 @@ impl<'a> SvgEmitter<'a> {
                         continue;
                     }
                     let rgb = self.lut.resolve_resolved(style.color);
-                    let hex = fmt_hex(rgb);
-                    let sw = (self.base_stroke_w * base_lw * *width_mul).max(0.45);
                     let dash = self.resolve_dash(style, *force_solid, None);
-                    let dash_attr = Self::fmt_dash_attr(dash.as_deref());
-                    let op_attr = if style.alpha < 255 {
-                        format!(" stroke-opacity=\"{:.2}\"", (style.alpha as f32) / 255.0)
+                    let fully_in_view = cx - r_px >= -32.0
+                        && cx + r_px <= wf + 32.0
+                        && cy - r_px >= -32.0
+                        && cy + r_px <= hf + 32.0
+                        && cx.abs() < 50_000.0
+                        && cy.abs() < 50_000.0
+                        && r_px < 50_000.0;
+                    if fully_in_view {
+                        let hex = fmt_hex(rgb);
+                        let sw = (self.base_stroke_w * base_lw * *width_mul).max(0.45);
+                        let dash_attr = Self::fmt_dash_attr(dash.as_deref());
+                        let op_attr = if style.alpha < 255 {
+                            format!(" stroke-opacity=\"{:.2}\"", (style.alpha as f32) / 255.0)
+                        } else {
+                            String::new()
+                        };
+                        let clip_attr = self.clip_attr(*clip_id, None);
+                        let elem = format!(
+                            "  <circle cx=\"{}\" cy=\"{}\" r=\"{}\" stroke=\"{hex}\" stroke-width=\"{sw:.2}\"{dash_attr}{op_attr}{clip_attr}/>\n",
+                            fmt_coord(cx),
+                            fmt_coord(cy),
+                            fmt_coord(r_px),
+                        );
+                        self.layer_buf_mut(layer).push_str(&elem);
+                        self.elements_written += 1;
                     } else {
-                        String::new()
-                    };
-                    let clip_attr = self.clip_attr(*clip_id, None);
-                    let elem = format!(
-                        "  <circle cx=\"{}\" cy=\"{}\" r=\"{}\" stroke=\"{hex}\" stroke-width=\"{sw:.2}\"{dash_attr}{op_attr}{clip_attr}/>\n",
-                        fmt_coord(cx),
-                        fmt_coord(cy),
-                        fmt_coord(r_px),
-                    );
-                    self.layer_buf_mut(layer).push_str(&elem);
-                    self.elements_written += 1;
+                        // Circle extends outside viewport (or has huge radius): tessellate only
+                        // the angular span intersecting the viewport and emit via clipped polyline.
+                        let vp_cx = 0.5 * wf;
+                        let vp_cy = 0.5 * hf;
+                        let vp_half_diag = 0.5 * wf.hypot(hf) + 64.0;
+                        let dx = vp_cx - cx;
+                        let dy = vp_cy - cy;
+                        let dist = dx.hypot(dy);
+                        if dist > r_px + vp_half_diag || (r_px > vp_half_diag && dist < r_px - vp_half_diag) {
+                            continue;
+                        }
+                        let (a_start, a_span, closed_ring) = if dist > vp_half_diag * 1.25 {
+                            // Map viewport center back to world direction (note Y flip in SVG px and -ucs_deg rotation)
+                            let a_mid = (-dy).atan2(dx) + self.ir.ucs_deg.to_radians();
+                            let half_ang = (vp_half_diag / dist.max(1.0)).asin().min(std::f64::consts::PI) + 0.02;
+                            if half_ang * 2.0 >= std::f64::consts::TAU - 0.05 {
+                                (0.0, std::f64::consts::TAU, true)
+                            } else {
+                                (a_mid - half_ang, half_ang * 2.0, false)
+                            }
+                        } else {
+                            (0.0, std::f64::consts::TAU, true)
+                        };
+                        let steps = ((r_px * a_span / 3.0).ceil() as usize).clamp(24, 256);
+                        let mut pts = Vec::with_capacity(steps + 1);
+                        let end_i = if closed_ring { steps } else { steps + 1 };
+                        for i in 0..end_i {
+                            let a = a_start + a_span * (i as f64) / (steps as f64);
+                            pts.push([center[0] + r * a.cos(), center[1] + r * a.sin()]);
+                        }
+                        self.emit_polyline(
+                            layer,
+                            &pts,
+                            closed_ring,
+                            rgb,
+                            base_lw * *width_mul,
+                            dash.as_deref(),
+                            style.alpha,
+                            *clip_id,
+                        );
+                    }
                 }
                 RichPrimitive::StrokeSegments(seg_data) => {
                     let crate::rich_ir::StrokeSegmentsData {
@@ -1583,9 +1700,13 @@ pub fn export_svg_with_font(
     let scene_bbox = if let Some(b) = bbox_override {
         (b.0.min(b.2), b.1.min(b.3), b.0.max(b.2), b.1.max(b.3))
     } else {
-        prepared.smart_bbox.unwrap_or((0.0, 0.0, 100.0, 100.0))
+        prepared.smart_bbox.ok_or_else(|| {
+            "EmptyFile: no drawable entities or non-empty bounding box in layout".to_string()
+        })?
     };
-    let target_bbox = prepared.framed_bbox(bbox_override);
+    let target_bbox = prepared.framed_bbox(bbox_override).ok_or_else(|| {
+        "EmptyFile: no drawable entities or non-empty bounding box in layout".to_string()
+    })?;
 
     crate::error_classify::validate_theme(theme)?;
     let theme_mode = ThemeMode::parse(theme);

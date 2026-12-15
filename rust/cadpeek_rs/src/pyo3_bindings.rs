@@ -753,7 +753,7 @@ fn export_svg_json(
 }
 
 #[pyfunction]
-#[pyo3(signature = (path, out_json_path, rendered_width, rendered_height, rendered_bbox, layout="auto", auto_rotate=true, bbox=None))]
+#[pyo3(signature = (path, out_json_path, rendered_width, rendered_height, rendered_bbox, layout="auto", auto_rotate=true, bbox=None, layers=None, font_path=None, shx_dir=None))]
 #[allow(clippy::too_many_arguments)]
 fn export_labels_json(
     py: Python<'_>,
@@ -765,6 +765,9 @@ fn export_labels_json(
     layout: &str,
     auto_rotate: bool,
     bbox: Option<(f64, f64, f64, f64)>,
+    layers: Option<Vec<String>>,
+    font_path: Option<String>,
+    shx_dir: Option<String>,
 ) -> PyResult<String> {
     if rendered_width == 0 || rendered_height == 0 {
         return Err(map_err(
@@ -782,7 +785,7 @@ fn export_labels_json(
     let layout_owned = layout.to_string();
     let out = compute(py, || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
-            svg_labels::export_labels_json_rs(
+            svg_labels::export_labels_json_with_opts_rs(
                 &path,
                 &out_json_path,
                 &layout_owned,
@@ -791,6 +794,9 @@ fn export_labels_json(
                 rendered_width,
                 rendered_height,
                 rb,
+                layers.as_deref(),
+                font_path.as_deref(),
+                shx_dir.as_deref(),
             )
         }));
         match res {
