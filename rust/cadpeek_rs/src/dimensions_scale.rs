@@ -938,6 +938,8 @@ pub struct TitleBlockInfo {
     pub drawing_no: Option<String>,
     pub scale: Option<String>,
     pub date: Option<String>,
+    #[serde(default)]
+    pub author: Option<String>,
     pub fields: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fields_rejected: Vec<RejectedTitleField>,
@@ -3029,11 +3031,11 @@ pub(crate) fn has_axis_aligned_outer_border(
 pub(crate) fn validate_title_drawing_no<F, G>(
     val: &str,
     is_date_fn: F,
-    is_boilerplate_fn: G,
+    boilerplate_reason_fn: G,
 ) -> Option<&'static str>
 where
     F: Fn(&str) -> bool,
-    G: Fn(&str) -> bool,
+    G: Fn(&str) -> Option<&'static str>,
 {
     let t = val.trim();
     if t.is_empty() {
@@ -3042,8 +3044,8 @@ where
     if is_date_fn(t) {
         return Some("matches_date_format");
     }
-    if is_boilerplate_fn(t) {
-        return Some("sheet_count_boilerplate");
+    if let Some(reason) = boilerplate_reason_fn(t) {
+        return Some(reason);
     }
     if t.chars().count() > 48 {
         return Some("too_long");

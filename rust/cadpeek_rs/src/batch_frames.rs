@@ -4203,6 +4203,7 @@ mod tests {
                 drawing_no: Some(no.to_string()),
                 scale: Some("1:100".to_string()),
                 date: Some("2026.10".to_string()),
+                author: None,
                 fields,
                 fields_rejected: vec![],
                 raw_rows: vec![],

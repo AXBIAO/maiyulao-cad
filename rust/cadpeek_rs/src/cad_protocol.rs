@@ -31,6 +31,7 @@ pub enum CanonicalTbSlot {
     DrawingNo,
     Scale,
     Date,
+    Author,
 }
 
 /// Optional domain-registered hook table keeping `cad_protocol.rs` and `titleblock_tables.rs`
@@ -43,7 +44,7 @@ pub struct TitleBlockDomainHooks {
     pub classify_attrib_slot: fn(&str, &str) -> AttribSlot,
     pub is_label: fn(&str) -> bool,
     pub is_explicit_title_label: fn(&str) -> bool,
-    pub is_boilerplate: fn(&str) -> bool,
+    pub boilerplate_reason: fn(&str) -> Option<&'static str>,
     pub match_canonical_label: fn(&str) -> Option<(&'static str, bool)>,
     pub match_inline_prefix: fn(&str) -> Option<(&'static str, bool, String)>,
     pub strip_scale_prefix: for<'a> fn(&'a str) -> Option<&'a str>,
@@ -78,8 +79,16 @@ pub(crate) fn tb_ablated() -> bool {
 }
 
 #[inline]
+pub(crate) fn tb_boilerplate_reason(s: &str) -> Option<&'static str> {
+    if s.trim().is_empty() {
+        return Some("empty");
+    }
+    tb_hooks().and_then(|h| (h.boilerplate_reason)(s))
+}
+
+#[inline]
 pub(crate) fn tb_is_boilerplate(s: &str) -> bool {
-    s.trim().is_empty() || tb_hooks().is_some_and(|h| (h.is_boilerplate)(s))
+    tb_boilerplate_reason(s).is_some()
 }
 
 #[inline]
@@ -434,7 +443,10 @@ pub fn parse_scale_bnf(raw: &str) -> Option<ParsedScale> {
     if trimmed.is_empty() {
         return None;
     }
-    // Support comma/semicolon-separated multi-scale lists such as "1:50, 1:100"
+    // Support comma/semicolon-separated multi-scale lists such as "1:50, 1:100".
+    // Only return as a multi-scale list when EVERY split part parses as a valid scale;
+    // otherwise fall through to single-scale parsing so thousands separators like "1:1,000"
+    // reach the single-ratio branch (#4.8).
     if trimmed.contains([',', '，', ';', '；']) {
         let parts: Vec<&str> = trimmed
             .split([',', '，', ';', '；'])
@@ -443,15 +455,22 @@ pub fn parse_scale_bnf(raw: &str) -> Option<ParsedScale> {
             .collect();
         if parts.len() >= 2 && parts.len() <= 6 {
             let mut first_factor: Option<f64> = None;
+            let mut all_ok = true;
             for p in &parts {
-                let parsed = parse_scale_bnf(p)?;
-                if first_factor.is_none() {
-                    first_factor = parsed.factor;
+                if let Some(parsed) = parse_scale_bnf(p) {
+                    if first_factor.is_none() {
+                        first_factor = parsed.factor;
+                    }
+                } else {
+                    all_ok = false;
+                    break;
                 }
             }
-            return Some(ParsedScale {
-                factor: first_factor,
-            });
+            if all_ok {
+                return Some(ParsedScale {
+                    factor: first_factor,
+                });
+            }
         }
     }
     // Strip optional leading localized scale prefix (via domain hook) or ASCII "SCALE:" / "SCALE "
@@ -1176,7 +1195,8 @@ pub fn extract_protocol_title_block(
             y1 = y1.max(ja.xy.1);
         }
         let ins_area_ratio = if let Some(&(bx0, by0, bx1, by1)) = blk_bboxes.get(&ins.block_name) {
-            let m = Mat4::from_insert_cell(ins, br.base_point, 0, 0, None);
+            let base_pt = cad_kernel::block_base_point(doc, &ins.block_name);
+            let m = Mat4::from_insert_cell(ins, base_pt, 0, 0, None);
             let mut ix0 = f64::INFINITY;
             let mut iy0 = f64::INFINITY;
             let mut ix1 = f64::NEG_INFINITY;
@@ -1188,6 +1208,14 @@ pub fn extract_protocol_title_block(
                 iy0 = iy0.min(ry);
                 ix1 = ix1.max(rx);
                 iy1 = iy1.max(ry);
+            }
+            // Union transformed block extents into title-block bbox so left-aligned attributes
+            // never yield a degenerate zero-width box (#4.6).
+            if ix0.is_finite() && iy0.is_finite() && ix1.is_finite() && iy1.is_finite() {
+                x0 = x0.min(ix0);
+                y0 = y0.min(iy0);
+                x1 = x1.max(ix1);
+                y1 = y1.max(iy1);
             }
             if let Some(sb) = sheet_bbox {
                 let sa = (sb.width * sb.height).max(1e-9);
@@ -1254,7 +1282,13 @@ pub fn extract_protocol_title_block(
         };
         match eff_slot {
             AttribSlot::DrawingTitle => {
-                if !tb_is_boilerplate(&ja.value) {
+                if let Some(reason) = tb_boilerplate_reason(&ja.value) {
+                    fields_rejected.push(RejectedTitleField {
+                        field: "drawing_title".to_string(),
+                        value: ja.value.clone(),
+                        reason,
+                    });
+                } else {
                     title_parts.push((ja.tag.to_ascii_uppercase(), ja.value.clone()));
                 }
             }
@@ -1262,8 +1296,8 @@ pub fn extract_protocol_title_block(
                 if drawing_no.is_none() {
                     if let Some(reason) = crate::validate_title_drawing_no(
                         &ja.value,
-                        is_valid_date_bnf,
-                        tb_is_boilerplate,
+                        crate::is_strict_calendar_date,
+                        tb_boilerplate_reason,
                     ) {
                         fields_rejected.push(RejectedTitleField {
                             field: "drawing_no".to_string(),
@@ -1330,16 +1364,29 @@ pub fn extract_protocol_title_block(
         None
     };
 
-    // Document-level SummaryInfo (`DWGPROPS`) cross-check / fallback
-    let drawing_title = drawing_title.or_else(|| {
+    // Document-level SummaryInfo (`DWGPROPS`) is exposed ONLY under `SUMMARY_*` fields and
+    // as a low-priority candidate (never populating structured `drawing_title`/`project`, #4.9).
+    let summary_title_cand = {
         let st = doc.summary_info.title.trim();
-        (!st.is_empty() && !tb_is_boilerplate(st))
-            .then(|| st.to_string())
-    });
-    let project = project.or_else(|| {
-        let sub = doc.summary_info.subject.trim();
-        (!sub.is_empty()).then(|| sub.to_string())
-    });
+        if !st.is_empty() {
+            fields
+                .entry("SUMMARY_TITLE".to_string())
+                .or_insert_with(|| st.to_string());
+            (!tb_is_boilerplate(st)).then(|| TitleCandidate {
+                text: st.to_string(),
+                cell: [0, 0],
+                score: 3.0,
+                reasons: vec!["dwgprops_summary".to_string()],
+            })
+        } else {
+            None
+        }
+    };
+    if !doc.summary_info.subject.trim().is_empty() {
+        fields
+            .entry("SUMMARY_SUBJECT".to_string())
+            .or_insert_with(|| doc.summary_info.subject.trim().to_string());
+    }
     if !doc.summary_info.author.trim().is_empty() {
         fields
             .entry("SUMMARY_AUTHOR".to_string())
@@ -1382,6 +1429,7 @@ pub fn extract_protocol_title_block(
             score: 10.0,
             reasons: vec!["native_attrib_attdef_schema".to_string()],
         })
+        .or(summary_title_cand)
         .or_else(|| {
             crate::score_title_block_candidate_unified(
                 &grid,
@@ -1401,6 +1449,12 @@ pub fn extract_protocol_title_block(
         "has_title" => drawing_title.is_some(),
         "has_scale" => scale.is_some()
     );
+    let author = if ablated {
+        None
+    } else {
+        tb_lookup_slot(&fields, CanonicalTbSlot::Author)
+    };
+
     Some(TitleBlockInfo {
         source: "attrib_attdef_schema",
         bbox: cand.bbox,
@@ -1411,6 +1465,7 @@ pub fn extract_protocol_title_block(
         drawing_no,
         scale,
         date,
+        author,
         fields,
         fields_rejected,
         raw_rows,
@@ -1733,12 +1788,12 @@ pub fn extract_pslg_title_block(
         if strictly_center {
             return;
         }
-        let on_outer_h = dy <= len * 0.035
-            && len > bb.width * 0.70
-            && ((s_y0 - bb.ymin).abs() <= border_eps || (s_y1 - bb.ymax).abs() <= border_eps);
-        let on_outer_v = dx <= len * 0.035
-            && len > bb.height * 0.70
-            && ((s_x0 - bb.xmin).abs() <= border_eps || (s_x1 - bb.xmax).abs() <= border_eps);
+        // Classify ANY full-span orthogonal line (>70% sheet width or height) as a border candidate
+        // so inner neatline borders (e.g. 10mm margin inside A3) don't merge into the title-block
+        // cluster and trigger the 65%x65% full-frame rejection (#4.15).
+        let _ = border_eps;
+        let on_outer_h = dy <= len * 0.035 && len > bb.width * 0.70;
+        let on_outer_v = dx <= len * 0.035 && len > bb.height * 0.70;
         if on_outer_h || on_outer_v {
             if border_segs.len() < 128 {
                 border_segs.push((p0, p1));
@@ -2505,25 +2560,60 @@ pub fn extract_pslg_title_block(
                 }
                 continue;
             }
-            // Case B: Inline explicit delimiter `KEY: VALUE` / `KEY; VALUE`
+            // Case B: Inline explicit delimiter `KEY: VALUE` / `KEY; VALUE` OR space-prefixed inline
+            // label such as `SCALE 1:100` / `比例 1:100` (#4.16). Never split numeric ratios/times
+            // (`1:100`, `SCALE 1:100`) into pseudo-KV pairs like `SCALE 1 -> 100`.
+            let mut matched_inline_b = false;
             if let Some((kp, vp)) = line.split_once([':', '：', ';', '；']) {
-                let vp = vp.trim();
-                if !vp.is_empty() {
-                    if let Some((kl, is_dt)) = exact_tb_label(kp) {
-                        if !is_dt || is_valid_date_bnf(vp) {
-                            fields.entry(kl.to_string()).or_insert_with(|| vp.to_string());
-                            raw_cells.push((kl.to_string(), vp.to_string()));
+                let kp_t = kp.trim();
+                let vp_t = vp.trim();
+                if !vp_t.is_empty() {
+                    if let Some((kl, is_dt)) = exact_tb_label(kp_t) {
+                        if !is_dt || is_valid_date_bnf(vp_t) {
+                            fields.entry(kl.to_string()).or_insert_with(|| vp_t.to_string());
+                            raw_cells.push((kl.to_string(), vp_t.to_string()));
                             used_as_kv_face.insert(fi);
-                            continue;
+                            matched_inline_b = true;
                         }
-                    } else if kp.trim().chars().count() >= 2 && kp.trim().chars().count() <= 12 {
-                        let key_str = kp.trim().to_string();
-                        fields.entry(key_str.clone()).or_insert_with(|| vp.to_string());
-                        raw_cells.push((key_str, vp.to_string()));
-                        used_as_kv_face.insert(fi);
-                        continue;
                     }
                 }
+            }
+            if !matched_inline_b {
+                if let Some((kl, is_dt, val)) =
+                    tb_hooks().and_then(|h| (h.match_inline_prefix)(line))
+                {
+                    if !is_dt || is_valid_date_bnf(&val) {
+                        fields.entry(kl.to_string()).or_insert_with(|| val.clone());
+                        raw_cells.push((kl.to_string(), val));
+                        used_as_kv_face.insert(fi);
+                        matched_inline_b = true;
+                    }
+                }
+            }
+            if !matched_inline_b {
+                if let Some((kp, vp)) = line.split_once([':', '：', ';', '；']) {
+                    let kp_t = kp.trim();
+                    let vp_t = vp.trim();
+                    let looks_like_ratio_or_time = kp_t
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_ascii_digit())
+                        && vp_t.chars().next().is_some_and(|c| c.is_ascii_digit());
+                    if !vp_t.is_empty()
+                        && !looks_like_ratio_or_time
+                        && kp_t.chars().count() >= 2
+                        && kp_t.chars().count() <= 12
+                    {
+                        let key_str = kp_t.to_string();
+                        fields.entry(key_str.clone()).or_insert_with(|| vp_t.to_string());
+                        raw_cells.push((key_str, vp_t.to_string()));
+                        used_as_kv_face.insert(fi);
+                        matched_inline_b = true;
+                    }
+                }
+            }
+            if matched_inline_b {
+                continue;
             }
             // Case B2 (Lexicon-free topological adjacency): unlisted short label face directly
             // left of an unused value face (e.g. `施工单位`, `监理单位`, `审定人`, custom headers).
@@ -2775,16 +2865,20 @@ fn build_tb_from_fields(
         None
     } else {
         match tb_lookup_slot(&fields, CanonicalTbSlot::DrawingTitle) {
-            Some(v) if tb_is_boilerplate(&v) => {
-                crate::rule_telemetry::record_hit("titleblock.reject_title_boilerplate");
-                fields_rejected.push(RejectedTitleField {
-                    field: "drawing_title".to_string(),
-                    value: v,
-                    reason: "sheet_count_boilerplate",
-                });
-                None
+            Some(v) => {
+                if let Some(reason) = tb_boilerplate_reason(&v) {
+                    crate::rule_telemetry::record_hit("titleblock.reject_title_boilerplate");
+                    fields_rejected.push(RejectedTitleField {
+                        field: "drawing_title".to_string(),
+                        value: v,
+                        reason,
+                    });
+                    None
+                } else {
+                    Some(v)
+                }
             }
-            other => other,
+            None => None,
         }
     };
     let drawing_no = if ablated {
@@ -2795,7 +2889,7 @@ fn build_tb_from_fields(
                 if let Some(reason) = crate::validate_title_drawing_no(
                     &v,
                     crate::is_strict_calendar_date,
-                    tb_is_boilerplate,
+                    tb_boilerplate_reason,
                 ) {
                     crate::rule_telemetry::record_hit("titleblock.reject_drawing_no");
                     fields_rejected.push(RejectedTitleField {
@@ -2858,6 +2952,12 @@ fn build_tb_from_fields(
         })
         .or(pslg_candidate);
 
+    let author = if ablated {
+        None
+    } else {
+        tb_lookup_slot(&fields, CanonicalTbSlot::Author)
+    };
+
     Some(TitleBlockInfo {
         source,
         bbox,
@@ -2868,6 +2968,7 @@ fn build_tb_from_fields(
         drawing_no,
         scale,
         date,
+        author,
         fields,
         fields_rejected,
         raw_rows,
