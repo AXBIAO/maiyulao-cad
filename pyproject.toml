@@ -4,8 +4,8 @@ build-backend = "maturin"
 
 [project]
 name = "maiyulao-cad"
-version = "11.3.0"
-description = "卖鱼佬看图王 (Maiyulao CAD) — Pure-Rust Scene-IR CAD (.dwg/.dxf) viewer, vector PDF/SVG exporter, closed-loop & engineering audit CLI/SDK/MCP."
+version = "11.3.1"
+description = "卖鱼佬看图王 (Maiyulao CAD) — Draw and edit DWG/DXF, Pure-Rust Scene-IR CAD (.dwg/.dxf) viewer, vector PDF/SVG exporter, closed-loop & engineering audit CLI/SDK/MCP."
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "MIT"}
@@ -52,7 +52,12 @@ manifest-path = "rust/cadpeek_rs/Cargo.toml"
 module-name = "cadpeek._rust_core"
 python-source = "src"
 features = ["python"]
-include = ["README.md", "README_ZH.md", "LICENSE"]
+include = [
+    "README.md", "README_ZH.md", "LICENSE",
+    { path = "rust/crates/geo-compat/Cargo.toml", format = "sdist" },
+    { path = "rust/crates/geo-compat/src/*.rs", format = "sdist" },
+    { path = "examples/*", format = "sdist" },
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -1,7 +1,7 @@
 {
   "name": "maiyulao-cad",
-  "version": "11.3.0",
-  "description": "CAD DWG/DXF Blueprint Reader, BOM Takeoff & Audit (Maiyulao CAD) — Zero AutoCAD/ODA (~21 MB Pure-Rust): exact closed-room area, fake-dimension audit, searchable vector PDF, RANSAC diff & GIS tiles.",
+  "version": "11.3.1",
+  "description": "CAD DWG/DXF Drawing, Editing, Inspection, BOM Takeoff & Audit (Maiyulao CAD) — Zero AutoCAD/ODA (~21 MB Pure-Rust): exact closed-room area, fake-dimension audit, searchable vector PDF, RANSAC diff & GIS tiles.",
   "author": {
     "name": "Maiyulao CAD Contributors",
     "url": "https://github.com/daugf2527/maiyulao-cad"
@@ -29,14 +29,14 @@
   "skills": "./skills/",
   "mcpServers": "./.mcp.json",
   "interface": {
-    "displayName": "CAD DWG/DXF Viewer & Audit (Maiyulao CAD)",
-    "shortDescription": "AutoCAD DWG/DXF reader, BOM takeoff, fake-dim audit & searchable vector PDF MCP",
-    "longDescription": "Zero-dependency ~21 MB pure-Rust engine for binary AutoCAD .dwg and .dxf drawings. Extracts title blocks, schedules, nested block BOMs, curved closed-room net areas, catches tampered DIMOVERRIDE dimensions, runs RANSAC-aligned revision diffs with wavy redline PDFs, and exports searchable CJK vector PDFs and GIS slippy tiles. Community QQ Group: 450053762",
+    "displayName": "Maiyulao CAD · DWG/DXF Drawing & Audit",
+    "shortDescription": "Draw and edit DWG/DXF, measure areas, audit dimensions and export PDFs",
+    "longDescription": "Draw plans with layers, blocks and dimensions. Edit existing Model geometry. Zero-dependency ~21 MB pure-Rust engine for binary AutoCAD .dwg and .dxf drawings. Extracts title blocks, schedules, nested block BOMs, curved closed-room net areas, catches tampered DIMOVERRIDE dimensions, runs RANSAC-aligned revision diffs with wavy redline PDFs, and exports searchable CJK vector PDFs and GIS slippy tiles. Community QQ Group: 450053762",
     "developerName": "Maiyulao CAD Contributors",
     "category": "Engineering",
     "logo": "./assets/logo-400.png",
     "defaultPrompt": [
-      "Inspect drawing.dwg, extract its title block and design notes, and export a BOM CSV + room net areas.",
+      "Draw a 4 m by 3 m room with dimensions, save it as room.dwg, render a preview and verify its area.",
       "Audit revised.dwg for tampered dimensions (DIMOVERRIDE) and run an auto-aligned diff against old.dwg.",
       "Convert all ModelSpace frames in drawing.dwg into searchable CJK vector PDFs and a 98 KB overview JPG."
     ]

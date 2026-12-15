@@ -1,7 +1,7 @@
 {
   "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
   "name": "maiyulao-cad",
-  "description": "CAD DWG/DXF Blueprint Reader, BOM Takeoff, Vector PDF & Engineering Audit Plugin (Maiyulao CAD / 卖鱼佬看图王) for Claude Code and AI Agents.",
+  "description": "CAD DWG/DXF Drawing, Editing, Inspection, BOM Takeoff, Vector PDF & Engineering Audit Plugin (Maiyulao CAD / 卖鱼佬看图王) for Claude Code and AI Agents.",
   "owner": {
     "name": "Maiyulao CAD Contributors",
     "url": "https://github.com/daugf2527/maiyulao-cad"
@@ -10,8 +10,8 @@
     {
       "name": "maiyulao-cad",
       "source": "./",
-      "description": "CAD DWG/DXF reader, BOM takeoff, closed-room area, fake-dimension audit, searchable vector PDF, RANSAC diff & GIS tiles via 7 MCP tools + SOP skill. QQ Group: 450053762",
-      "version": "11.3.0",
+      "description": "CAD DWG/DXF drawing, editing, inspection, BOM takeoff, closed-room area, fake-dimension audit, searchable vector PDF, RANSAC diff & GIS tiles via 7 MCP tools + SOP skill. QQ Group: 450053762",
+      "version": "11.3.1",
       "author": {
         "name": "Maiyulao CAD Contributors",
         "url": "https://github.com/daugf2527/maiyulao-cad"

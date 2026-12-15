@@ -2,11 +2,20 @@
 
 All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are documented here.
 
-## [11.3.0] - 2026-12-16
+## [11.3.1] - 2026-12-16
+
+**绘图与编辑 · Draw and edit DWG / DXF**
+
+用 `maiyulao-cad annotate --create examples/apartment.json -o apartment.dwg --json` 绘制可编辑户型图。把输出后缀换成 `.dxf` 可生成 DXF。每个 CLI 压缩包都附带户型图和详图示例。
+
+Create editable drawings from JSON with the CLI, MCP or Python. Use snapshot-checked edits to modify existing Model entities. The included plans demonstrate layers, dimensions, blocks, native curves, hatch fills and paper-space detail sheets.
+
+[Drawing guide](https://github.com/daugf2527/maiyulao-cad/blob/v11.3.1/examples/drawing.md) · [Preview](https://github.com/daugf2527/maiyulao-cad/blob/v11.3.1/examples/apartment.jpg)
+
+This release includes the changes from the unpublished 11.3.0 build and restores the missing geometry dependency in the Python source distribution.
 
 - Count blocks with `measure --only blocks` or total Model lengths with `measure --only lengths`. Both CLI and MCP can skip the area solver for these requests.
 - Reuse default Model geometry across measurements, loops and audits. Concurrent requests can share the same computation. Set `CADPEEK_MEASURE_CACHE_DIR` to a private directory to opt into cross-process CLI report caching.
-- Create editable DWG and DXF drawings and apply snapshot-checked edits through the CLI, MCP and Python. Drawing plans support native curves, hatch fills and paper-space detail sheets.
 - Improve spline and arc calculations, area unions and coordinate handling. Report incomplete results and missing fonts more consistently.
 - Fix XREF classification, scope title blocks and schedules to their sheets, preserve sheet notes and improve table stitching, room extraction and mechanical tolerances.
 - Restore Intel Mac CLI and Python wheels. The Linux x86_64 MCP bundle now ships in the same checksum list as the other downloads.

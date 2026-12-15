@@ -2,9 +2,9 @@
 
 # 🐟 Maiyulao CAD (卖鱼佬看图王)
 
-### Give Your AI Agent Real CAD "Eyes + Precision Caliper + Quantity Calculator"
+### Draw, edit, measure and review DWG and DXF files with your AI agent
 **No AutoCAD · No ODA · Standalone Rust Binary · 100% Local & Air-Gapped · Native Built-in MCP Server**
-**免装 AutoCAD / 免 ODA · 一个纯 Rust 单文件 · 精准算量 BOM / 抓假尺寸审图 / 矢量 PDF / 红线对比**
+**免装 AutoCAD / 免 ODA · 一个纯 Rust 单文件 · 原生绘图与编辑 / 算量 BOM / 抓假尺寸审图 / 矢量 PDF / 红线对比**
 
 [![Release](https://img.shields.io/github/v/release/daugf2527/maiyulao-cad?include_prereleases&color=2ea44f)](https://github.com/daugf2527/maiyulao-cad/releases)
 [![Downloads](https://img.shields.io/github/downloads/daugf2527/maiyulao-cad/total?color=2ea44f)](https://github.com/daugf2527/maiyulao-cad/releases)
@@ -20,13 +20,27 @@
 
 </div>
 
-## What's new in v11.3.0
+## What's new in v11.3.1
+
+**Create an editable CAD drawing from scratch.** From the extracted CLI archive, run the commands below to draw walls, doors, windows, furniture, room labels and dimensions. Measure the exterior outline including walls on the AREA layer. If the binary is outside PATH, use `./maiyulao-cad` on Linux or macOS and `.\maiyulao-cad.exe` in PowerShell.
+
+```sh
+maiyulao-cad annotate --create examples/apartment.json -o apartment.dwg --json
+maiyulao-cad render apartment.dwg -o plan.jpg --theme dark --max-px 1000
+maiyulao-cad measure apartment.dwg --layer AREA --loops --json
+```
+
+Change the output suffix to `.dxf` for DXF. MCP exposes `cad_annotate` and Python exposes `create_drawing`. For edits, query a snapshot first and save the result to a new file.
+
+[Floor plan JSON](./examples/apartment.json) · [Detail sheet](./examples/detail-sheet.json) · [Drawing and editing guide](./examples/drawing.md)
+
+![Rendered apartment drawing with a 72 m² exterior outline](./examples/apartment.jpg)
+
 
 - **Request just the quantities you need.** Use `measure drawing.dwg --only blocks` for block counts or `measure drawing.dwg --layout Model --only lengths` for Model lengths. Both skip area solving.
 - **Reuse geometry on repeated requests.** Default Model measurements, loops and audits can share work in one process. To reuse eligible reports across CLI runs, set `CADPEEK_MEASURE_CACHE_DIR` to a private directory. Disk caching is off by default.
-- **Create and edit drawings.** Try `annotate --create examples/apartment.json -o apartment.dwg` to create an editable drawing. For existing drawings, query a snapshot first and write edits to a new file.
 
-[Full changelog](./CHANGELOG.md#1130---2026-12-16) · [Downloads and checksums](https://github.com/daugf2527/maiyulao-cad/releases/latest)
+[Full changelog](./CHANGELOG.md#1131---2026-12-16) · [Downloads and checksums](https://github.com/daugf2527/maiyulao-cad/releases/latest)
 
 ---
 
@@ -146,7 +160,7 @@ flowchart LR
   INS --> AUD["5. audit<br/>Fake-Dim Check / AEC Axes / MCAD GD&T"]
   DWG --> DIF["6. diff<br/>Auto-Aligned Diff + Redline Clouds"]
   QRY & MEA & AUD --> REN["4. render<br/>HD Crop / Searchable PDF / SVG / GIS Tiles"]
-  AUD & DIF --> ANN["7. annotate<br/>Non-Destructive .dwg / .dxf Markup"]
+  AUD & DIF --> ANN["7. annotate<br/>Create, edit and annotate DWG / DXF"]
 ```
 
 ---
@@ -170,11 +184,11 @@ curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/daugf2527/maiy
 irm https://raw.githubusercontent.com/daugf2527/maiyulao-cad/main/install.ps1 | iex
 ```
 
-**[Download v11.3.0](https://github.com/daugf2527/maiyulao-cad/releases/tag/v11.3.0)**
+**[Download v11.3.1](https://github.com/daugf2527/maiyulao-cad/releases/tag/v11.3.1)**
 
-[Windows x64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.0/maiyulao-cad-v11.3.0-windows-x86_64.zip) · [Windows 7 SP1 x64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.0/maiyulao-cad-v11.3.0-windows-x86_64-win7.zip) · [macOS Apple Silicon](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.0/maiyulao-cad-v11.3.0-darwin-arm64.tar.gz) · [macOS Intel](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.0/maiyulao-cad-v11.3.0-darwin-x86_64.tar.gz) · [Linux x64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.0/maiyulao-cad-v11.3.0-linux-x86_64.tar.gz) · [Linux ARM64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.0/maiyulao-cad-v11.3.0-linux-aarch64.tar.gz) · [Android ARM64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.0/maiyulao-cad-v11.3.0-android-aarch64.tar.gz)
+[Windows x64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.1/maiyulao-cad-v11.3.1-windows-x86_64.zip) · [Windows 7 SP1 x64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.1/maiyulao-cad-v11.3.1-windows-x86_64-win7.zip) · [macOS Apple Silicon](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.1/maiyulao-cad-v11.3.1-darwin-arm64.tar.gz) · [macOS Intel](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.1/maiyulao-cad-v11.3.1-darwin-x86_64.tar.gz) · [Linux x64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.1/maiyulao-cad-v11.3.1-linux-x86_64.tar.gz) · [Linux ARM64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.1/maiyulao-cad-v11.3.1-linux-aarch64.tar.gz) · [Android ARM64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.1/maiyulao-cad-v11.3.1-android-aarch64.tar.gz)
 
-[Linux x64 MCPB](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.0/maiyulao-cad-11.3.0.mcpb) · [SHA-256](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.0/SHA256SUMS.txt)
+[Linux x64 MCPB](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.1/maiyulao-cad-11.3.1.mcpb) · [SHA-256](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.1/SHA256SUMS.txt)
 
 ### Option 2: `npx` / `pip` / `cargo` / `Docker`
 

@@ -117,6 +117,16 @@ def verify(binary, work):
         check_drawing(run, work, PARITY, [0, 0, 80, 65], 3200 - 208 * math.pi,
                       [("33", ()), ("34", ()), ("39", ("3A",)), ("39", ("3C",))]),
     ]
+    plan = FIXTURES.parents[1] / "examples" / "apartment.json"
+    shutil.copyfile(plan, work / plan.name)
+    for ext in ("dwg", "dxf"):
+        output = f"apartment.{ext}"
+        created = run("annotate", "--create", plan.name, "-o", output)
+        require(created["readback_verified"] and created["blocks_created"] == 3,
+                f"{output} drawing creation or readback failed")
+        area = run("measure", output, "--layer", "AREA", "--loops")
+        require(area["total_net_area_m2"] == 72 and area["area_m2_confidence"] == "verified",
+                f"{output} expected a verified 72 m² outline")
     note = run("annotate", CIRCLE.name, "-o", "review.dxf", "--note", "5,5,check")
     require(note["annotations_added"] == 1 and
             (work / CIRCLE.name).read_bytes() == CIRCLE.read_bytes(), "annotation changed input")

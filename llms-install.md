@@ -1,6 +1,6 @@
 # Installing Maiyulao CAD (`maiyulao-cad`) MCP Server
 
-`maiyulao-cad` is a zero-dependency pure-Rust single binary (~21 MB) with a built-in JSON-RPC 2.0 `stdio` MCP server (`maiyulao-cad mcp`) for reading, querying, measuring, rendering, auditing, diffing, and annotating `.dwg` and `.dxf` drawings.
+`maiyulao-cad` is a zero-dependency pure-Rust single binary (~21 MB) with a built-in JSON-RPC 2.0 `stdio` MCP server (`maiyulao-cad mcp`) for drawing, editing, reading, querying, measuring, rendering, auditing, diffing, and annotating `.dwg` and `.dxf` drawings.
 
 ## Step 1: Install the `maiyulao-cad` Binary
 

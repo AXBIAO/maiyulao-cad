@@ -1,6 +1,6 @@
 # Create an editable 2D drawing
 
-Run these commands from the repository root with a build that lists `--create` in `maiyulao-cad schema annotate`.
+Run these commands from the extracted CLI archive or the repository root with a build that lists `--create` in `maiyulao-cad schema annotate`.
 
 ```sh
 maiyulao-cad annotate --create examples/apartment.json -o apartment.dwg --json
