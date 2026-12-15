@@ -474,7 +474,10 @@ pub fn extract_arrow_attributions_from_doc(
                     let (cx, cy) = ocs_to_wcs_xy(a.normal, a.center.x, a.center.y, a.center.z);
                     let r = a.radius.abs();
                     if r > 1e-6 {
-                        if uniform_pos {
+                        let wcs_angles =
+                            crate::ocs_arc_wcs_angles_xy(a.normal, a.start_angle, a.end_angle);
+                        if uniform_pos && wcs_angles.is_some() {
+                            let (w_sa, w_ea) = wcs_angles.unwrap();
                             let center = xf_pt(cx, cy);
                             let r_w = r * 0.5 * (col_x + col_y);
                             if r_w > 1e-6 {
@@ -488,8 +491,8 @@ pub fn extract_arrow_attributions_from_doc(
                                     TargetShape::Arc(
                                         center,
                                         r_w,
-                                        a.start_angle + extra_rot,
-                                        a.end_angle + extra_rot,
+                                        w_sa + extra_rot,
+                                        w_ea + extra_rot,
                                     ),
                                 );
                             }
@@ -500,13 +503,14 @@ pub fn extract_arrow_attributions_from_doc(
                                 sweep = tau;
                             }
                             let n = ((sweep.to_degrees() / 15.0).ceil() as usize).clamp(4, 24);
-                            let mut prev = xf_pt(
-                                cx + r * a.start_angle.cos(),
-                                cy + r * a.start_angle.sin(),
-                            );
+                            let (sx, sy) =
+                                crate::ocs_arc_point_wcs(a.normal, a.center, r, a.start_angle);
+                            let mut prev = xf_pt(sx, sy);
                             for k in 1..=n {
                                 let ang = a.start_angle + sweep * (k as f64) / (n as f64);
-                                let cur_p = xf_pt(cx + r * ang.cos(), cy + r * ang.sin());
+                                let (px, py) =
+                                    crate::ocs_arc_point_wcs(a.normal, a.center, r, ang);
+                                let cur_p = xf_pt(px, py);
                                 if (cur_p[0] - prev[0]).hypot(cur_p[1] - prev[1]) > 1e-6 {
                                     emit_shape(top_handle, top_layer, targets, nodes, acc_bb, TargetShape::Segment(prev, cur_p));
                                 }
@@ -690,16 +694,47 @@ pub fn extract_arrow_attributions_from_doc(
                 let center = xf(wx, wy);
                 let r = a.radius.abs();
                 if r > 1e-6 {
-                    let sa = if do_rot { a.start_angle + rad } else { a.start_angle };
-                    let ea = if do_rot { a.end_angle + rad } else { a.end_angle };
-                    push_target(
-                        &mut targets,
-                        &mut target_nodes,
-                        &handle,
-                        etype,
-                        &layer,
-                        TargetShape::Arc(center, r, sa, ea),
-                    );
+                    if let Some((w_sa, w_ea)) =
+                        crate::ocs_arc_wcs_angles_xy(a.normal, a.start_angle, a.end_angle)
+                    {
+                        let sa = if do_rot { w_sa + rad } else { w_sa };
+                        let ea = if do_rot { w_ea + rad } else { w_ea };
+                        push_target(
+                            &mut targets,
+                            &mut target_nodes,
+                            &handle,
+                            etype,
+                            &layer,
+                            TargetShape::Arc(center, r, sa, ea),
+                        );
+                    } else {
+                        let tau = std::f64::consts::TAU;
+                        let mut sweep = (a.end_angle - a.start_angle).rem_euclid(tau);
+                        if sweep <= 1e-9 {
+                            sweep = tau;
+                        }
+                        let n = ((sweep.to_degrees() / 15.0).ceil() as usize).clamp(4, 24);
+                        let (sx, sy) =
+                            crate::ocs_arc_point_wcs(a.normal, a.center, r, a.start_angle);
+                        let mut prev = xf(sx, sy);
+                        for k in 1..=n {
+                            let ang = a.start_angle + sweep * (k as f64) / (n as f64);
+                            let (px, py) =
+                                crate::ocs_arc_point_wcs(a.normal, a.center, r, ang);
+                            let cur_p = xf(px, py);
+                            if (cur_p[0] - prev[0]).hypot(cur_p[1] - prev[1]) > 1e-6 {
+                                push_target(
+                                    &mut targets,
+                                    &mut target_nodes,
+                                    &handle,
+                                    etype,
+                                    &layer,
+                                    TargetShape::Segment(prev, cur_p),
+                                );
+                            }
+                            prev = cur_p;
+                        }
+                    }
                 }
             }
             other if cad_kernel::is_insert(other) => {

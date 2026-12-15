@@ -320,6 +320,9 @@ pub fn is_titleblock_label(raw: &str) -> bool {
 
 /// True when `raw` is an explicit title label (`图名` / `TITLE` / `DRAWING TITLE` / `BENENNUNG` / `図面名称` / `도면명`).
 pub fn is_explicit_title_label(raw: &str) -> bool {
+    if lexicon_ablation_enabled() {
+        return false;
+    }
     if match_canonical_tb_label(raw)
         .is_some_and(|(canon, _)| matches!(canon, "图名" | "DRAWING TITLE" | "TITLE"))
     {
@@ -362,6 +365,9 @@ pub fn is_titleblock_boilerplate(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return true;
+    }
+    if lexicon_ablation_enabled() {
+        return false;
     }
     let zh = compact_zh(trimmed);
     let zh_inner = zh.trim_matches(|c| matches!(c, '(' | ')' | '（' | '）' | '[' | ']' | '【' | '】'));
@@ -793,7 +799,13 @@ pub fn count_tb_label_hits_in_cells<'a>(cells: impl IntoIterator<Item = &'a str>
 }
 
 /// Domain hook for localized CJK linetype fallback names when `LTYPE` lacks dash elements.
+/// Match AutoCAD standard (`acad.lin` / `acadiso.lin` / `jis`) linetype name families
+/// by exact/prefix family name (never loose substrings like `chain` in `FENCE_CHAINLINK`)
+/// plus CJK linetype fallbacks, gated by `lexicon_ablation_enabled()`.
 pub fn cjk_linetype_fallback(base_lower: &str) -> Option<Option<Vec<f32>>> {
+    if lexicon_ablation_enabled() {
+        return None;
+    }
     if base_lower.contains("实线") {
         crate::rule_telemetry::record_hit("titleblock.cjk_linetype_solid");
         return Some(None);
@@ -808,6 +820,61 @@ pub fn cjk_linetype_fallback(base_lower: &str) -> Option<Option<Vec<f32>>> {
     }
     if base_lower.contains("虚线") {
         crate::rule_telemetry::record_hit("titleblock.cjk_linetype_dashed");
+        return Some(Some(vec![7.0, 4.0]));
+    }
+    // Standard AutoCAD linetype family matcher (exact family name or standard scale suffix
+    // `2` / `x2` / `_` / `-`, or `acad_isoNN*` / `isoNN*` / `jis_*`).
+    let matches_family = |prefix: &str| -> bool {
+        if base_lower == prefix {
+            return true;
+        }
+        if let Some(rest) = base_lower.strip_prefix(prefix) {
+            matches!(rest, "2" | "x2" | "0.5" | "_2" | "_x2")
+                || rest.starts_with('_')
+                || rest.starts_with('-')
+                || rest.chars().all(|c| c.is_ascii_digit())
+        } else {
+            false
+        }
+    };
+    let iso_code = base_lower
+        .strip_prefix("acad_")
+        .unwrap_or(base_lower);
+    if iso_code.starts_with("iso01") {
+        return Some(None);
+    }
+    if matches_family("phantom")
+        || matches_family("divide")
+        || iso_code.starts_with("iso05")
+        || iso_code.starts_with("iso09")
+    {
+        return Some(Some(vec![11.0, 3.0, 2.0, 3.0, 2.0, 3.0]));
+    }
+    if matches_family("center")
+        || matches_family("centre")
+        || matches_family("axis")
+        || matches_family("axes")
+        || iso_code.starts_with("iso04")
+        || iso_code.starts_with("iso08")
+    {
+        return Some(Some(vec![12.0, 3.2, 2.4, 3.2]));
+    }
+    if matches_family("dashdot")
+        || matches_family("border")
+        || iso_code.starts_with("iso10")
+    {
+        return Some(Some(vec![9.0, 3.2, 1.6, 3.2]));
+    }
+    if matches_family("dot") || matches_family("dotted") || iso_code.starts_with("iso07") {
+        return Some(Some(vec![1.5, 3.6]));
+    }
+    if matches_family("dashed")
+        || matches_family("dash")
+        || matches_family("hidden")
+        || iso_code.starts_with("iso02")
+        || iso_code.starts_with("iso03")
+        || base_lower.starts_with("jis_")
+    {
         return Some(Some(vec![7.0, 4.0]));
     }
     None
@@ -879,6 +946,9 @@ pub fn lookup_canonical_tb_field(
     fields: &std::collections::BTreeMap<String, String>,
     slot: crate::cad_protocol::CanonicalTbSlot,
 ) -> Option<String> {
+    if lexicon_ablation_enabled() {
+        return None;
+    }
     let keys: &[&str] = match slot {
         crate::cad_protocol::CanonicalTbSlot::Company => {
             &["设计单位", "建设单位", "COMPANY", "FIRM", "CLIENT"]
@@ -907,6 +977,9 @@ pub fn lookup_canonical_tb_field(
 }
 
 pub fn is_canonical_title_key(k: &str) -> bool {
+    if lexicon_ablation_enabled() {
+        return false;
+    }
     matches!(k, "图名" | "DRAWING TITLE" | "TITLE")
 }
 
@@ -914,6 +987,9 @@ pub fn is_canonical_title_key(k: &str) -> bool {
 pub fn extract_frame_tb_csv_roles(
     tb: Option<&crate::TitleBlockInfo>,
 ) -> [String; 8] {
+    if lexicon_ablation_enabled() {
+        return Default::default();
+    }
     let get_field_any = |keys: &[&str]| -> String {
         if let Some(t) = tb {
             for want in keys {
@@ -954,6 +1030,9 @@ pub fn extract_frame_tb_csv_roles(
 }
 
 fn strip_scale_prefix_zh(body: &str) -> Option<&str> {
+    if lexicon_ablation_enabled() {
+        return None;
+    }
     for pre in ["比例：", "比例:", "比例 "] {
         if let Some(rest) = body.strip_prefix(pre) {
             let r = rest.trim();
@@ -965,7 +1044,26 @@ fn strip_scale_prefix_zh(body: &str) -> Option<&str> {
     None
 }
 
+fn strip_title_prefix_domain(body: &str) -> Option<&str> {
+    if lexicon_ablation_enabled() {
+        return None;
+    }
+    let upper = body.to_ascii_uppercase();
+    for prefix in ["DRAWING TITLE:", "DRAWING TITLE ", "TITLE:", "TITLE "] {
+        if upper.starts_with(prefix) && body.len() > prefix.len() + 2 {
+            let rest = body[prefix.len()..].trim();
+            if !rest.is_empty() {
+                return Some(rest);
+            }
+        }
+    }
+    None
+}
+
 fn is_non_numeric_scale_zh(compact_cjk: &str) -> bool {
+    if lexicon_ablation_enabled() {
+        return false;
+    }
     matches!(
         compact_cjk,
         "不按比例"
@@ -986,6 +1084,9 @@ fn is_non_numeric_scale_zh(compact_cjk: &str) -> bool {
 }
 
 fn is_zh_date_token(t: &str) -> bool {
+    if lexicon_ablation_enabled() {
+        return false;
+    }
     if t.contains('年') {
         let digits: String = t.chars().filter(|c| c.is_ascii_digit()).collect();
         if digits.len() >= 4 {
@@ -1020,9 +1121,12 @@ pub fn titleblock_domain_hooks() -> crate::cad_protocol::TitleBlockDomainHooks {
     crate::cad_protocol::TitleBlockDomainHooks {
         lexicon_ablation_enabled,
         classify_attrib_slot: classify_attrib_slot_bridge,
+        is_label: is_titleblock_label,
+        is_explicit_title_label,
         is_boilerplate: is_titleblock_boilerplate,
         match_canonical_label: match_canonical_tb_label,
         strip_scale_prefix: strip_scale_prefix_zh,
+        strip_title_prefix: strip_title_prefix_domain,
         is_non_numeric_scale_token: is_non_numeric_scale_zh,
         is_localized_date: is_zh_date_token,
         lookup_canonical_field: lookup_canonical_tb_field,

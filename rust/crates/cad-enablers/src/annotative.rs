@@ -58,6 +58,10 @@ pub struct AnnotativeEval {
     pub is_annotative: bool,
     pub visible: bool,
     pub anno_all_visible_fallback: bool,
+    /// True when `ANNOALLVISIBLE` was absent in the drawing and AutoCAD's default (`1`)
+    /// was applied for fallback visibility rather than an explicit `ANNOALLVISIBLE=1`.
+    #[serde(default)]
+    pub anno_all_visible_defaulted: bool,
     pub scale_matched: Option<String>,
     pub matched_scale_factor: Option<f64>,
     pub available_scales: Vec<String>,
@@ -151,10 +155,11 @@ pub fn document_annotation_scale(doc: &CadDocument) -> AnnotativeScaleInfo {
     }
 }
 
-/// Read the `ANNOALLVISIBLE` setting from `AcDbVariableDictionary` or header custom properties.
-pub fn document_anno_all_visible(doc: &CadDocument) -> bool {
+/// Read the explicit `ANNOALLVISIBLE` setting from `AcDbVariableDictionary` or header custom
+/// properties. Returns `None` when the variable is absent in the document.
+pub fn document_anno_all_visible_opt(doc: &CadDocument) -> Option<bool> {
     if let Some(val) = doc.drawing_variable("ANNOALLVISIBLE") {
-        return parse_cad_bool(val);
+        return Some(parse_cad_bool(val));
     }
     if let Some((_, val)) = doc
         .summary_info
@@ -162,9 +167,15 @@ pub fn document_anno_all_visible(doc: &CadDocument) -> bool {
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("ANNOALLVISIBLE"))
     {
-        return parse_cad_bool(val);
+        return Some(parse_cad_bool(val));
     }
-    false
+    None
+}
+
+/// Read the effective `ANNOALLVISIBLE` setting, defaulting to `true` (AutoCAD initial value `1`)
+/// when the variable is not stored in the document.
+pub fn document_anno_all_visible(doc: &CadDocument) -> bool {
+    document_anno_all_visible_opt(doc).unwrap_or(true)
 }
 
 /// Evaluate whether an entity is visible at `target_scale_name_or_ratio` and
@@ -186,6 +197,7 @@ pub fn evaluate_annotative_visibility_and_transform(
             is_annotative: false,
             visible: true,
             anno_all_visible_fallback: false,
+            anno_all_visible_defaulted: false,
             scale_matched: None,
             matched_scale_factor: None,
             available_scales: Vec::new(),
@@ -225,6 +237,7 @@ pub fn evaluate_annotative_visibility_and_transform(
             is_annotative: true,
             visible: true,
             anno_all_visible_fallback: false,
+            anno_all_visible_defaulted: false,
             scale_matched: scale_info
                 .as_ref()
                 .map(|s| s.name.clone())
@@ -239,7 +252,10 @@ pub fn evaluate_annotative_visibility_and_transform(
     }
 
     // Target scale not present on this annotative entity: honor ANNOALLVISIBLE fallback.
-    if document_anno_all_visible(doc) {
+    // Distinguish explicit `0` (hide) from missing (AutoCAD default `1`, visible + defaulted flag).
+    let explicit_anno_all_visible = document_anno_all_visible_opt(doc);
+    let effective_anno_all_visible = explicit_anno_all_visible.unwrap_or(true);
+    if effective_anno_all_visible {
         let fallback = default_leaf.or_else(|| {
             leaves
                 .first()
@@ -263,6 +279,7 @@ pub fn evaluate_annotative_visibility_and_transform(
             is_annotative: true,
             visible: true,
             anno_all_visible_fallback: true,
+            anno_all_visible_defaulted: explicit_anno_all_visible.is_none(),
             scale_matched: matched_name,
             matched_scale_factor: matched_factor,
             available_scales,
@@ -277,6 +294,7 @@ pub fn evaluate_annotative_visibility_and_transform(
         is_annotative: true,
         visible: false,
         anno_all_visible_fallback: false,
+        anno_all_visible_defaulted: false,
         scale_matched: None,
         matched_scale_factor: None,
         available_scales,

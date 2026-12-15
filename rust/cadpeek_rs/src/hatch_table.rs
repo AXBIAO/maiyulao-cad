@@ -97,16 +97,21 @@ impl MergedTableLayout {
         let avg_rh = tb
             .rows
             .iter()
-            .filter(|r| r.height.is_finite() && r.height > 1e-6)
+            .filter(|r| r.height.is_finite() && r.height > 1e-12)
             .map(|r| r.height)
             .next()
             .unwrap_or_else(|| {
                 tb.columns
                     .iter()
-                    .filter(|c| c.width.is_finite() && c.width > 1e-6)
+                    .filter(|c| c.width.is_finite() && c.width > 1e-12)
                     .map(|c| c.width * 0.25)
                     .next()
-                    .unwrap_or(5.0)
+                    .unwrap_or_else(|| {
+                        let th = doc
+                            .map(|d| d.header.text_height)
+                            .filter(|&h| h.is_finite() && h > 1e-12);
+                        th.map(|h| h * 2.0).unwrap_or(1.0)
+                    })
             });
         let fallback_cw = avg_rh * 4.0;
         let mut xs = Vec::with_capacity(n_cols + 1);
@@ -323,11 +328,21 @@ impl MergedTableLayout {
     pub(crate) fn base_text_height(&self, tb: &Table) -> f64 {
         let mut rhs: Vec<f64> = (0..self.n_rows)
             .map(|ri| (self.ys[ri] - self.ys[ri + 1]).abs())
-            .filter(|&v| v > 1e-6)
+            .filter(|&v| v > 1e-12)
             .collect();
         rhs.sort_by(|a, b| a.total_cmp(b));
-        let min_rh = rhs.first().copied().unwrap_or(6.0);
+        let total_w = (self.xs[self.n_cols] - self.xs[0]).abs();
+        let avg_cw = if total_w > 1e-12 {
+            total_w / (self.n_cols.max(1) as f64)
+        } else {
+            0.0
+        };
+        let min_rh = rhs
+            .first()
+            .copied()
+            .unwrap_or_else(|| if avg_cw > 1e-12 { avg_cw * 0.25 } else { 1e-6 });
         let max_rh = rhs.last().copied().unwrap_or(min_rh);
+        let floor_h = (min_rh * 0.05).max(1e-12);
         let mut explicit: Vec<f64> = Vec::new();
         for row in &tb.rows {
             for cell in &row.cells {
@@ -345,11 +360,10 @@ impl MergedTableLayout {
         }
         if !explicit.is_empty() {
             explicit.sort_by(|a, b| a.total_cmp(b));
-            return explicit[explicit.len() / 2].max(0.5);
+            return explicit[explicit.len() / 2].max(floor_h);
         }
-        let total_w = (self.xs[self.n_cols] - self.xs[0]).abs().max(1.0);
-        let avg_cw = total_w / (self.n_cols.max(1) as f64);
-        (min_rh * 0.36).min(avg_cw * 0.16).max(0.5)
+        let by_col = if avg_cw > 1e-12 { avg_cw * 0.16 } else { f64::INFINITY };
+        (min_rh * 0.36).min(by_col).max(floor_h)
     }
 }
 

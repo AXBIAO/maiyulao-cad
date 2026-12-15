@@ -23,7 +23,10 @@
       "extra_area": 0.0,
       "extra_pct": 0.0,
       "top_missing_regions": [],
-      "top_extra_regions": []
+      "top_extra_regions": [],
+      "delta_vs_prev_snapshot": {
+        "drawing_regime": "scaled_detail -> unknown (#10.14: 0 dimensions -> unknown regime instead of fabricated 1.0 scaled_detail)"
+      }
     },
     "architectural_example-imperial.dwg": {
       "measure_layout": "Model",
@@ -89,7 +92,8 @@
         "has_title_block": "False -> True",
         "title_block_title": "None -> FLOOR PLANS",
         "total_net_area": "97.467 -> 148.356",
-        "total_gross_area": "114.791 -> 238.226"
+        "total_gross_area": "114.791 -> 238.226",
+        "drawing_regime": "scaled_detail -> unknown (#10.14: 0 dimensions -> unknown regime instead of fabricated 1.0 scaled_detail)"
       },
       "oracle_gross": 238.232,
       "tool_gross": 238.225835571,
@@ -263,7 +267,8 @@
         "active_layout": "Model -> Letter Size",
         "visible_entities": "95 -> 2",
         "total_net_area": "63.547 -> 20.453",
-        "total_gross_area": "84.0 -> 20.453"
+        "total_gross_area": "84.0 -> 20.453",
+        "drawing_regime": "scaled_detail -> unknown (#10.14: 0 dimensions -> unknown regime instead of fabricated 1.0 scaled_detail)"
       },
       "oracle_gross": 20.453,
       "tool_gross": 20.453125,
@@ -290,7 +295,8 @@
       "units": "Millimeters",
       "units_source": "insunits",
       "delta_vs_prev_snapshot": {
-        "total_net_area": "19832648.058 -> 19893116.854"
+        "total_net_area": "19832648.058 -> 19893116.854",
+        "drawing_regime": "scaled_detail -> unknown (#10.14: 0 dimensions -> unknown regime instead of fabricated 1.0 scaled_detail)"
       },
       "oracle_gross": 19933246.534,
       "tool_gross": 19933306.6103,
@@ -446,7 +452,8 @@
       "delta_vs_prev_snapshot": {
         "active_layout": "Model -> Screening 100%",
         "visible_entities": "322 -> 2",
-        "texts_count": "58 -> 1"
+        "texts_count": "58 -> 1",
+        "drawing_regime": "scaled_detail -> unknown (#10.14: 0 dimensions -> unknown regime instead of fabricated 1.0 scaled_detail)"
       },
       "oracle_gross": 0.0,
       "tool_gross": 0.0,
@@ -715,7 +722,8 @@
       "units": "Millimeters",
       "units_source": "insunits",
       "delta_vs_prev_snapshot": {
-        "total_net_area": "45946.695 -> 45938.791"
+        "total_net_area": "45946.695 -> 45938.791",
+        "drawing_regime": "scaled_detail -> unknown (#10.14: 0 dimensions -> unknown regime instead of fabricated 1.0 scaled_detail)"
       },
       "oracle_gross": 499554.0,
       "tool_gross": 499554.0,
@@ -799,7 +807,10 @@
             7375.35
           ]
         }
-      ]
+      ],
+      "delta_vs_prev_snapshot": {
+        "drawing_regime": "scaled_detail -> unknown (#10.14: 0 dimensions -> unknown regime instead of fabricated 1.0 scaled_detail)"
+      }
     },
     "xref_office/new-office-layout-with-xref.dwg": {
       "measure_layout": "Model",
@@ -811,7 +822,8 @@
         "title_block_title": "None -> Office Layout",
         "total_gross_area": "60322196.029 -> 60526977.022 (+204780.99 mm², recovering 99.87% of 205049.271 missing PLANTS fit-point SPLINE oracle area via v6 curves.rs Natural C2 spline)",
         "total_net_area": "47203390.597 -> 47412216.647",
-        "total_linear_length": "369700.021 -> 378304.510 (+2.33% across 1520 PLANTS fit-point SPLINEs)"
+        "total_linear_length": "369700.021 -> 378304.510 (+2.33% across 1520 PLANTS fit-point SPLINEs)",
+        "drawing_regime": "scaled_detail -> unknown (#10.14: 0 dimensions -> unknown regime instead of fabricated 1.0 scaled_detail)"
       },
       "oracle_gross": 52905029.204,
       "tool_gross": 60322196.0287,
@@ -915,7 +927,10 @@
             1384.67
           ]
         }
-      ]
+      ],
+      "delta_vs_prev_snapshot": {
+        "drawing_regime": "scaled_detail -> unknown (#10.14: 0 dimensions -> unknown regime instead of fabricated 1.0 scaled_detail)"
+      }
     }
   },
   "count": 15,
@@ -936,7 +951,7 @@
       "total_net_area": 0.0,
       "total_linear_length": 0.0,
       "audit_total_dims": 0,
-      "drawing_regime": "scaled_detail",
+      "drawing_regime": "unknown",
       "total_gross_area": 0.0
     },
     {
@@ -974,7 +989,7 @@
       "total_net_area": 148.356,
       "total_linear_length": 869.68,
       "audit_total_dims": 0,
-      "drawing_regime": "scaled_detail",
+      "drawing_regime": "unknown",
       "total_gross_area": 238.226
     },
     {
@@ -1012,7 +1027,7 @@
       "total_net_area": 20.453,
       "total_linear_length": 162.5,
       "audit_total_dims": 0,
-      "drawing_regime": "scaled_detail",
+      "drawing_regime": "unknown",
       "total_gross_area": 20.453
     },
     {
@@ -1031,7 +1046,7 @@
       "total_net_area": 19893116.854,
       "total_linear_length": 73289.492,
       "audit_total_dims": 0,
-      "drawing_regime": "scaled_detail",
+      "drawing_regime": "unknown",
       "total_gross_area": 19933306.61
     },
     {
@@ -1069,7 +1084,7 @@
       "total_net_area": 0.0,
       "total_linear_length": 0.0,
       "audit_total_dims": 0,
-      "drawing_regime": "scaled_detail",
+      "drawing_regime": "unknown",
       "total_gross_area": 0.0
     },
     {
@@ -1145,7 +1160,7 @@
       "total_net_area": 45938.791,
       "total_linear_length": 9080.21,
       "audit_total_dims": 0,
-      "drawing_regime": "scaled_detail",
+      "drawing_regime": "unknown",
       "total_gross_area": 499554.0
     },
     {
@@ -1164,7 +1179,7 @@
       "total_net_area": 7621203.225,
       "total_linear_length": 19735.297,
       "audit_total_dims": 0,
-      "drawing_regime": "scaled_detail",
+      "drawing_regime": "unknown",
       "total_gross_area": 7621203.225
     },
     {
@@ -1183,7 +1198,7 @@
       "total_net_area": 47412216.647,
       "total_linear_length": 378304.51,
       "audit_total_dims": 0,
-      "drawing_regime": "scaled_detail",
+      "drawing_regime": "unknown",
       "total_gross_area": 60526977.022
     },
     {
@@ -1202,7 +1217,7 @@
       "total_net_area": 4359.611,
       "total_linear_length": 8004.138,
       "audit_total_dims": 0,
-      "drawing_regime": "scaled_detail",
+      "drawing_regime": "unknown",
       "total_gross_area": 124430.922
     }
   ]

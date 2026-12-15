@@ -830,12 +830,16 @@ pub(crate) fn resolve_style_wf_h(
         .get(&style_name.to_ascii_lowercase())
         .copied()
         .unwrap_or((1.0, 0.0));
-    let h = if ent_h.is_finite() && ent_h.abs() > 1e-6 {
+    let h = if ent_h.is_finite() && ent_h.abs() > 1e-12 {
         ent_h.abs()
-    } else if st_h > 1e-6 {
+    } else if st_h.is_finite() && st_h > 1e-12 {
         st_h
     } else {
-        2.5
+        styles
+            .get("__doc_textsize__")
+            .map(|&(_, dh)| dh)
+            .filter(|&dh| dh.is_finite() && dh > 1e-12)
+            .unwrap_or(0.0)
     };
     let wf = match ent_wf {
         Some(w) if w.is_finite() && w > 0.1 => {
@@ -892,7 +896,9 @@ pub(crate) fn parse_mtext_leading_hw(raw: &str, base_h: f64, base_wf: f64) -> (f
                                     }
                                 }
                             } else if let Ok(hv) = tok.parse::<f64>() {
-                                if hv > (base_h * 0.15).max(1e-6) && hv <= (base_h * 60.0).max(500.0) {
+                                let lo = if base_h > 1e-12 { base_h * 0.15 } else { 1e-12 };
+                                let hi = if base_h > 1e-12 { base_h * 60.0 } else { f64::INFINITY };
+                                if hv.is_finite() && hv > lo && hv <= hi {
                                     h_eff = hv;
                                     got_h = true;
                                 }

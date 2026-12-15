@@ -619,9 +619,9 @@ fn compute_cluster_segment_ratios(
     if n == 0 {
         return (0.0, 0.0);
     }
-    let long_thresh = (0.25 * sheet_diag).max(1e-3);
-    let min_sep = (0.5 * med_h).max(20.0);
-    let max_sep = (8.0 * med_h).max(600.0);
+    let long_thresh = (0.25 * sheet_diag).max(1e-9);
+    let min_sep = (0.5 * med_h).max(1e-9);
+    let max_sep = (8.0 * med_h).max(min_sep * 2.0);
 
     let mut long_count = 0usize;
     let mut lengths = Vec::with_capacity(n);
@@ -1195,9 +1195,32 @@ fn scene_summary(
 
     let sheet_diag = sheet_bbox
         .map(|b| (b[2] - b[0]).hypot(b[3] - b[1]))
-        .filter(|d| d.is_finite() && *d > 1e-6)
-        .unwrap_or(1000.0);
-    let eff_med_h = median_text_height.unwrap_or(sheet_diag * 0.005).max(1.0);
+        .filter(|d| d.is_finite() && *d > 1e-12)
+        .unwrap_or_else(|| {
+            let (mut x0, mut y0, mut x1, mut y1) =
+                (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+            for samples in styles.values() {
+                for &(a, b) in &samples.segments {
+                    x0 = x0.min(a[0]).min(b[0]);
+                    y0 = y0.min(a[1]).min(b[1]);
+                    x1 = x1.max(a[0]).max(b[0]);
+                    y1 = y1.max(a[1]).max(b[1]);
+                }
+            }
+            let d = if x0.is_finite() && x1 >= x0 && y1 >= y0 {
+                (x1 - x0).hypot(y1 - y0)
+            } else {
+                0.0
+            };
+            if d.is_finite() && d > 1e-12 {
+                d
+            } else {
+                median_text_height.map(|h| h * 200.0).unwrap_or(1.0)
+            }
+        });
+    let eff_med_h = median_text_height
+        .filter(|&h| h.is_finite() && h > 1e-12)
+        .unwrap_or_else(|| (sheet_diag * 0.005).max(1e-9));
 
     let mut zero_layer_style_histogram: Vec<ZeroLayerStyleCluster> = styles
         .into_iter()

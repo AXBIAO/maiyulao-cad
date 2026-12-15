@@ -1177,44 +1177,8 @@ pub(crate) fn name_fallback_dash_px(lt_lower: &str) -> Option<Vec<f32>> {
         || base == "solid"
         || base == "bylayer"
         || base == "byblock"
-        || base.contains("iso01")
-        || base.contains("solid")
     {
         return None;
-    }
-    if base.contains("phantom")
-        || base.contains("divide")
-        || base.contains("iso05")
-        || base.contains("iso09")
-    {
-        return Some(vec![11.0, 3.0, 2.0, 3.0, 2.0, 3.0]);
-    }
-    if base.contains("center")
-        || base.contains("centre")
-        || base.contains("axis")
-        || base.contains("axes")
-        || base.contains("iso04")
-        || base.contains("iso08")
-    {
-        return Some(vec![12.0, 3.2, 2.4, 3.2]);
-    }
-    if base.contains("dashdot")
-        || base.contains("border")
-        || base.contains("chain")
-        || base.contains("iso10")
-    {
-        return Some(vec![9.0, 3.2, 1.6, 3.2]);
-    }
-    if base.contains("dot") || base.contains("iso07") {
-        return Some(vec![1.5, 3.6]);
-    }
-    if base.contains("dash")
-        || base.contains("hidden")
-        || base.contains("iso02")
-        || base.contains("iso03")
-        || base.contains("jis")
-    {
-        return Some(vec![7.0, 4.0]);
     }
     crate::ensure_domain_hooks_registered();
     if let Some(hook) = LINETYPE_NAME_FALLBACK.get() {
@@ -1317,23 +1281,44 @@ fn elems_to_vector_dash_vec(
     if norm.len() < 2 {
         return None;
     }
+    // Cyclic normalization: if the pattern begins with a gap, rotate it to the end and
+    // coalesce with a trailing gap so [gap, dash, gap] becomes [dash, gap1+gap2].
     if !norm[0].0 {
         let first = norm.remove(0);
-        norm.push(first);
+        if let Some(last) = norm.last_mut() {
+            if last.0 == first.0 {
+                last.2 += first.2;
+                last.1 = last.1 && first.1;
+            } else {
+                norm.push(first);
+            }
+        } else {
+            norm.push(first);
+        }
     }
-    if norm.len() % 2 == 1 {
-        let tail = norm.last().map(|x| x.2).unwrap_or(1.0);
-        norm.push((false, false, tail.max(0.5)));
+    // Odd-length alternating sequence starts and ends with a dash: coalesce cyclically
+    // into the leading dash instead of inventing a synthetic gap.
+    if norm.len() % 2 == 1 && norm.len() >= 3 {
+        let tail = norm.pop().unwrap();
+        if norm[0].0 == tail.0 {
+            norm[0].2 += tail.2;
+            norm[0].1 = norm[0].1 && tail.1;
+        } else {
+            norm.push(tail);
+        }
+    }
+    if norm.len() < 2 || norm.len() % 2 != 0 {
+        return None;
     }
     let min_nz_world = norm
         .iter()
-        .filter(|x| !x.1 && x.2 > 1e-9)
+        .filter(|x| !x.1 && x.2 > 1e-12)
         .map(|x| x.2)
         .fold(f64::INFINITY, f64::min);
     let dot_world = if min_nz_world.is_finite() {
         min_nz_world * 0.24
     } else {
-        0.25
+        return None;
     };
     let min_gap_pt = (0.03_f64).max(0.35 * (stroke_width_pt.max(0.05) as f64));
 
@@ -3578,7 +3563,8 @@ mod tests {
         ));
 
         assert!((cap_proxy_text_height(20.0, 1.0, Some(8.0)) - 2.0).abs() < 1e-6);
-        assert!((cap_proxy_text_height(5.0, 1.0, Some(0.2)) - 0.5).abs() < 1e-6);
+        assert!((cap_proxy_text_height(5.0, 1.0, Some(0.2)) - 0.05).abs() < 1e-6);
+        assert!((cap_proxy_text_height(0.003, 1.0, Some(0.2)) - 0.003).abs() < 1e-9);
         assert!((cap_proxy_text_height(1.2, 1.0, Some(10.0)) - 1.2).abs() < 1e-6);
     }
 

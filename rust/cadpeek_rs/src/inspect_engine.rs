@@ -871,21 +871,23 @@ fn inspect_with_rows(
                 }
                 EntityType::Dimension(d) => {
                     let base = d.base();
-                    let (wx, wy) = affine_apply(parent_mat, base.text_middle_point.x, base.text_middle_point.y);
-                    if in_clip(wx, wy) {
-                        if let Some(item) = build_dim_item_rs(
-                            doc,
-                            d,
-                            parent_mat,
-                            sc,
-                            do_rot,
-                            cos_a,
-                            sin_a,
-                            ly,
-                            aci,
-                            h_hex,
-                        ) {
-                            out_dims.push(item);
+                    if let Some((mw_x, mw_y)) = crate::dimension_text_middle_wcs(base) {
+                        let (wx, wy) = affine_apply(parent_mat, mw_x, mw_y);
+                        if in_clip(wx, wy) {
+                            if let Some(item) = build_dim_item_rs(
+                                doc,
+                                d,
+                                parent_mat,
+                                sc,
+                                do_rot,
+                                cos_a,
+                                sin_a,
+                                ly,
+                                aci,
+                                h_hex,
+                            ) {
+                                out_dims.push(item);
+                            }
                         }
                     }
                 }
@@ -1590,18 +1592,26 @@ fn inspect_with_rows(
                             if !handle_match {
                                 return false;
                             }
-                            let pad = ((oe.bbox[2] - oe.bbox[0])
-                                .max(oe.bbox[3] - oe.bbox[1])
-                                .max(t.height.abs() * 2.0))
-                            .max(1.0);
-                            (t.cx >= oe.bbox[0] - pad
-                                && t.cx <= oe.bbox[2] + pad
-                                && t.cy >= oe.bbox[1] - pad
-                                && t.cy <= oe.bbox[3] + pad)
-                                || (t.x >= oe.bbox[0] - pad
-                                    && t.x <= oe.bbox[2] + pad
-                                    && t.y >= oe.bbox[1] - pad
-                                    && t.y <= oe.bbox[3] + pad)
+                            let oe_span = (oe.bbox[2] - oe.bbox[0])
+                                .abs()
+                                .max((oe.bbox[3] - oe.bbox[1]).abs());
+                            let eps = oe_span.max(t.height.abs()).max(1e-9) * 0.05;
+                            if let Some(vb) = t.visual_bbox {
+                                vb[0] <= oe.bbox[2] + eps
+                                    && vb[2] >= oe.bbox[0] - eps
+                                    && vb[1] <= oe.bbox[3] + eps
+                                    && vb[3] >= oe.bbox[1] - eps
+                            } else {
+                                let pad = oe_span.max(t.height.abs()).max(1e-9) * 0.25;
+                                (t.cx >= oe.bbox[0] - pad
+                                    && t.cx <= oe.bbox[2] + pad
+                                    && t.cy >= oe.bbox[1] - pad
+                                    && t.cy <= oe.bbox[3] + pad)
+                                    || (t.x >= oe.bbox[0] - pad
+                                        && t.x <= oe.bbox[2] + pad
+                                        && t.y >= oe.bbox[1] - pad
+                                        && t.y <= oe.bbox[3] + pad)
+                            }
                         });
                         !is_occ
                     });
@@ -3375,7 +3385,6 @@ pub(crate) fn collect_stitched_with<T>(
             .then_with(|| texts[a].y.total_cmp(&texts[b].y))
             .then_with(|| texts[a].handle.cmp(&texts[b].handle))
     });
-    let r2 = |v: f64| (v * 100.0).round() / 100.0;
     let compatible = |a: usize, b: usize| -> Option<(f64, f64)> {
         let ta = &texts[a];
         let tb = &texts[b];
@@ -3566,7 +3575,7 @@ pub(crate) fn collect_stitched_with<T>(
             etype: "STITCHED_TOKEN".to_string(),
             layer: first.layer.clone(),
             aci: first.aci,
-            height: r2(first.height),
+            height: first.height,
             handle: first.handle.clone(),
             visual_bbox: stitched_vb,
         }, &front));
@@ -3594,13 +3603,24 @@ pub(crate) fn stitch_collinear_numeric_tokens(texts: &mut Vec<TextItem>) {
 }
 
 pub(crate) fn prepare_lossless_texts_rs(mut texts: Vec<TextItem>) -> (Vec<TextItem>, usize) {
+    let mut hs: Vec<f64> = texts
+        .iter()
+        .map(|t| t.height.abs())
+        .filter(|&h| h.is_finite() && h > 1e-12)
+        .collect();
+    hs.sort_by(|a, b| a.total_cmp(b));
+    let cell = hs
+        .get(hs.len() / 2)
+        .copied()
+        .map(|h| (h * 0.25).max(1e-9))
+        .unwrap_or(1e-6);
     let mut existing_set: HashSet<(i64, i64, String)> = HashSet::with_capacity(texts.len());
     for t in &texts {
         let s = t.text.trim();
         if !s.is_empty() {
             existing_set.insert((
-                (t.cx * 10.0).round() as i64,
-                (t.cy * 10.0).round() as i64,
+                (t.cx / cell).round() as i64,
+                (t.cy / cell).round() as i64,
                 s.to_string(),
             ));
         }
@@ -3610,8 +3630,8 @@ pub(crate) fn prepare_lossless_texts_rs(mut texts: Vec<TextItem>) -> (Vec<TextIt
     let mut stitched_added = 0usize;
     for st in added {
         let key = (
-            (st.cx * 10.0).round() as i64,
-            (st.cy * 10.0).round() as i64,
+            (st.cx / cell).round() as i64,
+            (st.cy / cell).round() as i64,
             st.text,
         );
         if existing_set.insert(key) {
@@ -3638,7 +3658,12 @@ pub(crate) fn dedup_and_stitch_texts_rs(mut texts: Vec<TextItem>) -> Vec<TextIte
     let mut dedup_texts: Vec<TextItem> = Vec::with_capacity(texts.len());
     for it in texts {
         let dup = dedup_texts.iter().rev().take(32).any(|d| {
-            let tol = (it.height.abs().max(d.height.abs()) * 0.15).clamp(1e-4, 0.5);
+            let ref_h = it.height.abs().max(d.height.abs());
+            let tol = if ref_h.is_finite() && ref_h > 1e-12 {
+                ref_h * 0.15
+            } else {
+                1e-9
+            };
             (it.x - d.x).abs() < tol && (it.y - d.y).abs() < tol && it.text == d.text
         });
         if !dup {
@@ -3658,11 +3683,26 @@ pub(crate) fn build_text_rows_rs(texts: &[TextItem]) -> Vec<TextRowItem> {
     let mut hs: Vec<f64> = sorted
         .iter()
         .map(|t| t.height.abs())
-        .filter(|&h| h.is_finite() && h > 1e-6)
+        .filter(|&h| h.is_finite() && h > 1e-12)
         .collect();
     hs.sort_by(|a, b| a.total_cmp(b));
-    let med_h = hs.get(hs.len() / 2).copied().unwrap_or(3.0);
-    let y_tol = (med_h * 0.65).max(1e-5);
+    let med_h = hs.get(hs.len() / 2).copied().unwrap_or_else(|| {
+        let (mut min_x, mut max_x, mut min_y, mut max_y) =
+            (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+        for t in &sorted {
+            min_x = min_x.min(t.x);
+            max_x = max_x.max(t.x);
+            min_y = min_y.min(t.y);
+            max_y = max_y.max(t.y);
+        }
+        let span = (max_x - min_x).max(max_y - min_y);
+        if span.is_finite() && span > 1e-12 {
+            span * 0.01
+        } else {
+            1e-6
+        }
+    });
+    let y_tol = (med_h * 0.65).max(1e-12);
     let r2 = |v: f64| (v * 100.0).round() / 100.0;
 
     let mut groups: Vec<(f64, Vec<&TextItem>)> = Vec::new();
@@ -3681,9 +3721,9 @@ pub(crate) fn build_text_rows_rs(texts: &[TextItem]) -> Vec<TextRowItem> {
         let row_h = items
             .iter()
             .map(|t| t.height.abs())
-            .filter(|h| h.is_finite() && *h > 1e-6)
+            .filter(|h| h.is_finite() && *h > 1e-12)
             .fold(med_h, f64::max);
-        let col_break_gap = (row_h * 20.0).max(med_h * 15.0).max(1e-3);
+        let col_break_gap = (row_h * 20.0).max(med_h * 15.0).max(1e-12);
 
         // Split horizontal blocks across wide whitespace gaps so side-by-side frames/views never glue
         let mut start = 0usize;

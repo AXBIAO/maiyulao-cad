@@ -1070,37 +1070,25 @@ pub fn extract_proxy_fallback_with_ctx(
             }
             ExtendedEntityData::RemoteText(rt) => {
                 if rt.position.x.is_finite() && rt.position.y.is_finite() && !rt.text.is_empty() {
-                    texts.push((
-                        rt.position.x,
-                        rt.position.y,
-                        rt.height.abs().max(1.0),
-                        rt.text.clone(),
-                    ));
+                    let h = if rt.height.is_finite() { rt.height.abs() } else { 0.0 };
+                    texts.push((rt.position.x, rt.position.y, h, rt.text.clone()));
                 }
             }
             ExtendedEntityData::ArcAlignedText(at) => {
                 if at.center.x.is_finite() && at.center.y.is_finite() && !at.text.is_empty() {
-                    texts.push((
-                        at.center.x,
-                        at.center.y,
-                        at.text_size.abs().max(1.0),
-                        at.text.clone(),
-                    ));
+                    let h = if at.text_size.is_finite() { at.text_size.abs() } else { 0.0 };
+                    texts.push((at.center.x, at.center.y, h, at.text.clone()));
                 }
             }
             ExtendedEntityData::GeoPositionMarker(gm) => {
                 if gm.position.x.is_finite() && gm.position.y.is_finite() {
                     if let Some(m) = &gm.embedded_mtext {
                         if !m.value.trim().is_empty() {
-                            texts.push((
-                                m.insertion_point.x,
-                                m.insertion_point.y,
-                                m.height.abs().max(1.0),
-                                m.value.clone(),
-                            ));
+                            let h = if m.height.is_finite() { m.height.abs() } else { 0.0 };
+                            texts.push((m.insertion_point.x, m.insertion_point.y, h, m.value.clone()));
                         }
                     } else if !gm.notes.trim().is_empty() {
-                        texts.push((gm.position.x, gm.position.y, 2.5, gm.notes.clone()));
+                        texts.push((gm.position.x, gm.position.y, 0.0, gm.notes.clone()));
                     }
                 }
             }
@@ -1166,10 +1154,13 @@ pub fn extract_proxy_fallback_with_ctx(
             let cx = 0.5 * (min_x + max_x);
             let cy = 0.5 * (min_y + max_y);
             let span_h = (max_y - min_y).abs();
-            let h = if span_h > 1e-6 {
-                (span_h * 0.15).clamp(0.5, 500.0)
+            let span_w = (max_x - min_x).abs();
+            let h = if span_h > 1e-12 {
+                span_h * 0.15
+            } else if span_w > 1e-12 {
+                span_w * 0.08
             } else {
-                2.5
+                0.0
             };
             texts.push((cx, cy, h, label.clone()));
         }
@@ -1224,7 +1215,7 @@ fn extract_from_dxf_codes(
     let mut cur_x10: Option<f64> = None;
     let mut cur_x11: Option<f64> = None;
     let mut pending_text: Option<String> = None;
-    let mut text_height: f64 = 2.5;
+    let mut text_height: Option<f64> = None;
 
     for (code, val) in codes {
         match *code {
@@ -1261,7 +1252,7 @@ fn extract_from_dxf_codes(
             40 => {
                 if let Ok(h) = val.trim().parse::<f64>() {
                     if h.is_finite() && h > 0.0 {
-                        text_height = h;
+                        text_height = Some(h);
                     }
                 }
             }
@@ -1284,7 +1275,13 @@ fn extract_from_dxf_codes(
 
     if let Some(txt) = pending_text {
         if let Some(&(x, y)) = primary_pts.first().or_else(|| secondary_pts.first()) {
-            texts.push((x, y, text_height, txt));
+            let eff_h = text_height.unwrap_or_else(|| {
+                bounds
+                    .map(|((x0, y0), (x1, y1))| (y1 - y0).abs().max((x1 - x0).abs()) * 0.15)
+                    .filter(|&v| v.is_finite() && v > 1e-12)
+                    .unwrap_or(0.0)
+            });
+            texts.push((x, y, eff_h, txt));
         }
     }
     if primary_pts.len() >= 2 {
@@ -1435,9 +1432,9 @@ pub fn parse_acgi_proxy_stream_with_ctx(
     for rec in checked.records {
         match rec {
             CheckedProxyGraphicRecord::UnicodeText(ut) => {
-                if !ut.text.trim().is_empty() {
+                if !ut.text.trim().is_empty() && ut.height.is_finite() {
                     let (px, py) = apply_xform_stack(&xform_stack, ut.position);
-                    texts.push((px, py, ut.height.abs().max(0.5), ut.text));
+                    texts.push((px, py, ut.height.abs(), ut.text));
                 }
             }
             CheckedProxyGraphicRecord::Command(cmd) => match cmd {
@@ -1551,16 +1548,16 @@ pub fn parse_acgi_proxy_stream_with_ctx(
                     }
                 }
                 ProxyGraphicCommand::StyledUnicodeText(st) => {
-                    if !st.text.trim().is_empty() {
+                    if !st.text.trim().is_empty() && st.height.is_finite() {
                         let (px, py) = apply_xform_stack(&xform_stack, st.position);
-                        texts.push((px, py, st.height.abs().max(0.5), st.text));
+                        texts.push((px, py, st.height.abs(), st.text));
                     }
                 }
                 ProxyGraphicCommand::LegacyText(lt) => {
                     let decoded = ctx.decode_legacy_bytes(&lt.text);
-                    if !decoded.trim().is_empty() {
+                    if !decoded.trim().is_empty() && lt.height.is_finite() {
                         let (px, py) = apply_xform_stack(&xform_stack, lt.position);
-                        texts.push((px, py, lt.height.abs().max(0.5), decoded));
+                        texts.push((px, py, lt.height.abs(), decoded));
                     }
                 }
                 ProxyGraphicCommand::PushTransform(m) => {
@@ -1977,7 +1974,9 @@ mod tests {
                 assert!(texts.is_empty());
             } else {
                 assert_eq!(lines, [vec![(21., 34.), (23., 35.)]]);
-                assert_eq!(texts, [(21., 34., 2.5, "anchor".into())]);
+                assert_eq!(texts.len(), 1);
+                assert_eq!((texts[0].0, texts[0].1, texts[0].3.as_str()), (21., 34., "anchor"));
+                assert!((texts[0].2 - 0.3).abs() < 1e-9);
             }
         }
     }

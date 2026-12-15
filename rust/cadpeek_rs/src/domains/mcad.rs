@@ -697,6 +697,13 @@ pub struct PmiReport {
     pub ok: bool,
     pub file: String,
     pub layout: String,
+    pub unit_to_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_unavailable_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub degraded: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub degraded_reasons: Vec<String>,
     pub gdt_count: usize,
     pub iso286_count: usize,
     pub thread_count: usize,
@@ -1326,7 +1333,9 @@ pub fn extract_pmi_from_doc(
             EntityType::Text(t) => {
                 let txt = decode_ctx.decode_text(&t.value, "").trim().to_string();
                 if !txt.is_empty() {
-                    let xy = xform(t.insertion_point.x, t.insertion_point.y);
+                    let (wx, wy) =
+                        ocs_to_wcs_xy(t.normal, t.insertion_point.x, t.insertion_point.y, t.insertion_point.z);
+                    let xy = xform(wx, wy);
                     let norm_txt = normalize_gdt_diameter_signs(&txt);
                     let rows = parse_gdt_tolerance_text(&norm_txt);
                     if !rows.is_empty() {
@@ -1339,7 +1348,8 @@ pub fn extract_pmi_from_doc(
                 if !att.flags.invisible {
                     let txt = decode_ctx.extract_attrib_text(doc, att, "");
                     if !txt.is_empty() {
-                        let xy = xform(att.insertion_point.x, att.insertion_point.y);
+                        let (wx, wy) = crate::attrib_anchor_wcs(att);
+                        let xy = xform(wx, wy);
                         text_items.push((txt, xy, layer, false, false));
                     }
                 }
@@ -1382,8 +1392,10 @@ pub fn extract_pmi_from_doc(
                 {
                     txt = format!("∅{txt}");
                 }
-                let mp = d.base().text_middle_point;
-                let xy = xform(mp.x, mp.y);
+                let Some((mw_x, mw_y)) = crate::dimension_text_middle_wcs(d.base()) else {
+                    return;
+                };
+                let xy = xform(mw_x, mw_y);
                 if !txt.is_empty() {
                     text_items.push((txt.clone(), xy, layer.clone(), true, false));
                 }
@@ -1535,7 +1547,8 @@ pub fn extract_pmi_from_doc(
                     if !att.flags.invisible {
                         let txt = decode_ctx.extract_attrib_text(doc, att, "").trim().to_string();
                         if !txt.is_empty() {
-                            let xy = xform(att.insertion_point.x, att.insertion_point.y);
+                            let (wx, wy) = crate::attrib_anchor_wcs(att);
+                            let xy = xform(wx, wy);
                             text_items.push((txt, xy, layer.clone(), false, false));
                         }
                     }
@@ -1592,7 +1605,8 @@ pub fn extract_pmi_from_doc(
                 }
             }
             EntityType::Circle(c) => {
-                let p = xform(c.center.x, c.center.y);
+                let (wx, wy) = ocs_to_wcs_xy(c.normal, c.center.x, c.center.y, c.center.z);
+                let p = xform(wx, wy);
                 let sx = mat[0].hypot(mat[2]).abs().max(1e-9);
                 let sy = mat[1].hypot(mat[3]).abs().max(1e-9);
                 let r = c.radius.abs() * sx.max(sy);
@@ -1678,7 +1692,8 @@ pub fn extract_pmi_from_doc(
                 }
             }
             EntityType::Arc(a) => {
-                let p = xform(a.center.x, a.center.y);
+                let (wx, wy) = ocs_to_wcs_xy(a.normal, a.center.x, a.center.y, a.center.z);
+                let p = xform(wx, wy);
                 let sx = mat[0].hypot(mat[2]).abs().max(1e-9);
                 let sy = mat[1].hypot(mat[3]).abs().max(1e-9);
                 let r = a.radius.abs() * sx.max(sy);
@@ -2290,10 +2305,26 @@ pub fn extract_pmi_from_doc(
         extract_arrow_attributions_from_doc(doc, file_str, layout_arg, auto_rotate)
             .unwrap_or_default();
 
+    let mut degraded_reasons = Vec::new();
+    let unit_unavailable_reason = if insunits_to_mm.is_none() {
+        let reason = format!(
+            "unitless_or_unknown_insunits({})",
+            doc.header.insertion_units
+        );
+        degraded_reasons.push(reason.clone());
+        Some(reason)
+    } else {
+        None
+    };
+
     Ok(PmiReport {
         ok: true,
         file: file_str.to_string(),
         layout: decode_ctx.decode_text(&raw_layout, ""),
+        unit_to_mm: insunits_to_mm,
+        unit_unavailable_reason,
+        degraded: !degraded_reasons.is_empty(),
+        degraded_reasons,
         gdt_count: gdt_frames.len(),
         iso286_count: iso286_fits.len(),
         thread_count: threads.len(),

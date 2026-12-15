@@ -39,9 +39,12 @@ pub enum CanonicalTbSlot {
 pub struct TitleBlockDomainHooks {
     pub lexicon_ablation_enabled: fn() -> bool,
     pub classify_attrib_slot: fn(&str, &str) -> AttribSlot,
+    pub is_label: fn(&str) -> bool,
+    pub is_explicit_title_label: fn(&str) -> bool,
     pub is_boilerplate: fn(&str) -> bool,
     pub match_canonical_label: fn(&str) -> Option<(&'static str, bool)>,
     pub strip_scale_prefix: for<'a> fn(&'a str) -> Option<&'a str>,
+    pub strip_title_prefix: for<'a> fn(&'a str) -> Option<&'a str>,
     pub is_non_numeric_scale_token: fn(&str) -> bool,
     pub is_localized_date: fn(&str) -> bool,
     pub lookup_canonical_field: fn(&BTreeMap<String, String>, CanonicalTbSlot) -> Option<String>,
@@ -55,7 +58,7 @@ pub fn register_titleblock_domain_hooks(hooks: TitleBlockDomainHooks) {
 }
 
 #[inline]
-fn tb_hooks() -> Option<&'static TitleBlockDomainHooks> {
+pub(crate) fn tb_hooks() -> Option<&'static TitleBlockDomainHooks> {
     crate::ensure_domain_hooks_registered();
     TB_DOMAIN_HOOKS.get()
 }

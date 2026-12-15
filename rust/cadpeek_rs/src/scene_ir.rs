@@ -1115,6 +1115,8 @@ pub struct DrawingUnits {
     /// (PaperSpace `Layout.PlotSettings.paper_units`).
     #[serde(default)]
     pub units_source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub units_unavailable_reason: Option<String>,
 }
 
 /// Resolve an AutoCAD `$INSUNITS` code (`0..=24`) to exact scale factors (`None` when unitless/unknown).
@@ -1130,6 +1132,7 @@ pub fn drawing_units_from_code(code: i16) -> DrawingUnits {
         to_meters,
         to_mm: to_meters.map(|m| m * 1000.0),
         units_source: "insunits".to_string(),
+        units_unavailable_reason: None,
     }
 }
 
@@ -1149,6 +1152,7 @@ pub fn resolve_space_units(doc: &CadDocument, raw_layout: &str) -> DrawingUnits 
         let mut units = drawing_units_from_code(0);
         units.name = "Unknown".to_owned();
         units.units_source = "missing_plot_settings".to_owned();
+        units.units_unavailable_reason = Some("missing_plot_settings".to_owned());
         return units;
     };
     let mut units = drawing_units_from_code(match paper {
@@ -1158,10 +1162,15 @@ pub fn resolve_space_units(doc: &CadDocument, raw_layout: &str) -> DrawingUnits 
     });
     if paper == 2 {
         units.name = "Pixels".to_owned();
+        units.units_source = "plot_settings".to_owned();
+        units.units_unavailable_reason = Some("plot_paper_units_pixels".to_owned());
     } else if !matches!(paper, 0 | 1) {
         units.name = format!("Unknown({paper})");
+        units.units_source = "invalid_plot_paper_units".to_owned();
+        units.units_unavailable_reason = Some(format!("invalid_plot_paper_units({paper})"));
+    } else {
+        units.units_source = "plot_settings".to_owned();
     }
-    units.units_source = "plot_settings".to_owned();
     units
 }
 
@@ -5186,6 +5195,24 @@ fn stitch_collinear_scene_text_tokens(entities: &mut Vec<SceneEntity>) {
     // A handle alone cannot identify the owner of a synthetic token: another
     // XREF or another placement can supply exactly the same handle and glyphs.
     type Scope<'a> = (usize, &'a str, &'a [String]);
+    let mut text_heights: Vec<f64> = entities
+        .iter()
+        .filter(|e| e.text.is_some())
+        .map(|e| {
+            if e.height.is_finite() && e.height.abs() > 1e-12 {
+                e.height.abs()
+            } else {
+                (e.bbox[3] - e.bbox[1]).abs()
+            }
+        })
+        .filter(|&h| h.is_finite() && h > 1e-12)
+        .collect();
+    text_heights.sort_by(|a, b| a.total_cmp(b));
+    let dedup_cell = text_heights
+        .get(text_heights.len() / 2)
+        .copied()
+        .map(|h| (h * 0.25).max(1e-12))
+        .unwrap_or(1e-9);
     let mut groups: BTreeMap<Scope<'_>, (Vec<usize>, Vec<crate::TextItem>)> = BTreeMap::new();
     let mut existing = HashSet::new();
     for (index, ent) in entities.iter().enumerate() {
@@ -5199,15 +5226,20 @@ fn stitch_collinear_scene_text_tokens(entities: &mut Vec<SceneEntity>) {
         let cx = 0.5 * (ent.bbox[0] + ent.bbox[2]);
         let cy = 0.5 * (ent.bbox[1] + ent.bbox[3]);
         let scope = (ent.source_document_id, ent.space.as_str(), ent.insert_handle_path.as_ref());
-        existing.insert((scope, (cx * 10.0).round() as i64, (cy * 10.0).round() as i64, t));
+        existing.insert((
+            scope,
+            (cx / dedup_cell).round() as i64,
+            (cy / dedup_cell).round() as i64,
+            t,
+        ));
         if crate::is_stitchable_text_etype(&ent.etype) && crate::is_single_numeric_token_char(t) {
-            let h = if ent.height.is_finite() && ent.height.abs() > 1e-6 {
+            let h = if ent.height.is_finite() && ent.height.abs() > 1e-12 {
                 ent.height.abs()
             } else {
                 (ent.bbox[3] - ent.bbox[1])
                     .abs()
                     .max((ent.bbox[2] - ent.bbox[0]).abs())
-                    .max(1e-3)
+                    .max(1e-12)
             };
             let ax = ent.points.first().map(|p| p[0]).unwrap_or(cx);
             let ay = ent.points.first().map(|p| p[1]).unwrap_or(cy);
@@ -5237,8 +5269,8 @@ fn stitch_collinear_scene_text_tokens(entities: &mut Vec<SceneEntity>) {
         crate::collect_stitched_with(&items, |st, chain| {
             let key = (
                 scope,
-                (st.cx * 10.0).round() as i64,
-                (st.cy * 10.0).round() as i64,
+                (st.cx / dedup_cell).round() as i64,
+                (st.cy / dedup_cell).round() as i64,
                 st.text.as_str(),
             );
             if existing.contains(&key) {
@@ -5253,7 +5285,7 @@ fn stitch_collinear_scene_text_tokens(entities: &mut Vec<SceneEntity>) {
                     sub_id: e.sub_id.clone(),
                 }
             }).collect();
-            let h = st.height.abs().max(1e-3);
+            let h = st.height.abs().max(1e-12);
             let half_w = (st.text.len() as f64) * h * 0.35;
             let bbox = [st.cx - half_w, st.cy - h * 0.5, st.cx + half_w, st.cy + h * 0.5];
             derived.push(SceneEntity {
@@ -6936,6 +6968,11 @@ fn query_input_reasons(scene: &NormalizedScene) -> Vec<String> {
     }
     if scene.truncated && scene.cycle_refs_count == 0 && scene.depth_truncated_count == 0 {
         reasons.push("scene_entity_limit_truncated".to_string());
+    }
+    if let Some(ref r) = scene.units.units_unavailable_reason {
+        if r.starts_with("invalid_plot_paper_units") {
+            reasons.push(r.clone());
+        }
     }
     reasons.extend_from_slice(&scene.doc_reasons);
     reasons
@@ -10712,6 +10749,11 @@ struct CollectedSceneAreaInputs<'a> {
 
 fn collect_scene_input_degradations(scene: &NormalizedScene) -> Vec<String> {
     let mut reasons = scene.spline_errors.clone();
+    if let Some(ref r) = scene.units.units_unavailable_reason {
+        if r.starts_with("invalid_plot_paper_units") {
+            reasons.push(r.clone());
+        }
+    }
     if scene.missing_xrefs_count > 0 {
         reasons.push(
             crate::DegradedReasonKind::MissingXrefs.format_with_count(scene.missing_xrefs_count),

@@ -26,22 +26,13 @@ pub use crate::protocol::{
 /// Classify a TianZheng (`TCH_*` / `TDb*` / `TArch`) DXF/DWG class or subclass name into a
 /// parametric custom-object family (strictly inside `domains/tarch.rs`, outside core `protocol.rs`).
 pub fn classify_tarch_class(name: &str) -> Option<TarchEntityKind> {
+    if crate::domains::titleblock::lexicon_ablation_enabled() {
+        return None;
+    }
+    if !cad_enablers::is_tarch_class_name(name) {
+        return None;
+    }
     let up = name.trim().to_ascii_uppercase();
-    if up.is_empty() {
-        return None;
-    }
-    let is_tarch = up.starts_with("TCH_")
-        || up.starts_with("TDB")
-        || up.starts_with("TARCH")
-        || up.contains("TCH_")
-        || up.contains("TDBWALL")
-        || up.contains("TDBOPENING")
-        || up.contains("TDBAXIS")
-        || up.contains("TDBCOLUMN")
-        || up.contains("TDBELEV");
-    if !is_tarch {
-        return None;
-    }
     if up.contains("AXIS") || up.contains("GRID") {
         Some(TarchEntityKind::Axis)
     } else if up.contains("WALL") {
@@ -57,11 +48,26 @@ pub fn classify_tarch_class(name: &str) -> Option<TarchEntityKind> {
     }
 }
 
+/// Match `needle` in `buf` requiring a left token boundary (start of buffer or non-alphanumeric
+/// preceding byte) so ordinary layer/block names like `PITCH_CIRCLE`, `HATCH_FILL`, `SWITCH_BOX`,
+/// or `MATCH_LINE` never falsely trigger TianZheng `TCH_` detection.
+fn has_bounded_ascii_marker(buf: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || buf.len() < needle.len() {
+        return false;
+    }
+    buf.windows(needle.len()).enumerate().any(|(idx, win)| {
+        win == needle && (idx == 0 || !buf[idx - 1].is_ascii_alphanumeric())
+    })
+}
+
 /// Scan raw file header bytes for TianZheng proprietary binary/ASCII signatures.
 pub fn scan_tarch_header_markers(buf: &[u8]) -> Vec<String> {
+    if crate::domains::titleblock::lexicon_ablation_enabled() {
+        return Vec::new();
+    }
     let mut markers = Vec::new();
     for needle in [b"TCH_".as_slice(), b"TArch", b"TDbSym", b"TIANZHENG"] {
-        if buf.windows(needle.len()).any(|w| w == needle) {
+        if has_bounded_ascii_marker(buf, needle) {
             markers.push(String::from_utf8_lossy(needle).into_owned());
         }
     }
@@ -71,6 +77,9 @@ pub fn scan_tarch_header_markers(buf: &[u8]) -> Vec<String> {
 /// Return true if a DXF/DWG custom class/subclass name belongs to TianZheng Architecture.
 /// Delegates to the single source of truth in `cad_enablers::is_tarch_class_name`.
 pub fn is_tarch_class_name(name: &str) -> bool {
+    if crate::domains::titleblock::lexicon_ablation_enabled() {
+        return false;
+    }
     cad_enablers::is_tarch_class_name(name)
 }
 

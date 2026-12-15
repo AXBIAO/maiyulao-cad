@@ -830,10 +830,10 @@ pub(super) fn extract_rooms_on_layers_with_tarch(
                 if r >= g_min * 0.4 && r <= g_max * 1.25 && (25.0..=190.0).contains(&sweep_deg) {
                     let (cx, cy) =
                         ocs_to_wcs_xy(arc.normal, arc.center.x, arc.center.y, arc.center.z);
-                    let sx = cx + arc.radius * arc.start_angle.cos();
-                    let sy = cy + arc.radius * arc.start_angle.sin();
-                    let ex = cx + arc.radius * arc.end_angle.cos();
-                    let ey = cy + arc.radius * arc.end_angle.sin();
+                    let (sx, sy) =
+                        crate::ocs_arc_point_wcs(arc.normal, arc.center, arc.radius, arc.start_angle);
+                    let (ex, ey) =
+                        crate::ocs_arc_point_wcs(arc.normal, arc.center, arc.radius, arc.end_angle);
                     door_arcs.push(DoorArc {
                         center: xform(cx, cy),
                         radius: r,
@@ -872,20 +872,10 @@ pub(super) fn extract_rooms_on_layers_with_tarch(
                         && (selected.is_empty() || selected.contains(&att_layer.to_ascii_lowercase())) {
                         let txt = decode_ctx.extract_attrib_text(doc, att, "").trim().to_string();
                         if !txt.is_empty() {
-                            let use_ap = (att.horizontal_alignment
-                                != acadrust::entities::HorizontalAlignment::Left
-                                || att.vertical_alignment
-                                    != acadrust::entities::VerticalAlignment::Baseline)
-                                && (att.alignment_point.x.abs() > 1e-6
-                                    || att.alignment_point.y.abs() > 1e-6);
-                            let pt = if use_ap {
-                                att.alignment_point
-                            } else {
-                                att.insertion_point
-                            };
+                            let (ax, ay) = crate::attrib_anchor_wcs(att);
                             room_texts.push(RoomText {
                                 text: txt,
-                                xy: xform(pt.x, pt.y),
+                                xy: xform(ax, ay),
                             });
                         }
                     }
@@ -2307,6 +2297,9 @@ mod tests {
             arc_axes: vec![],
             intersections: vec![],
             span_bbox: None,
+            inferred_from_bubbles: false,
+            degraded: false,
+            degraded_reasons: vec![],
         };
         let rep3 = extract_virtual_rooms_from_doc(&doc, "room_ax.dxf", "Model", false, Some(&grid)).unwrap();
         assert_eq!(rep3.virtual_rooms[0].axis_location.as_deref(), Some("1-2轴 × A-B轴"));

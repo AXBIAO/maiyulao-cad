@@ -90,6 +90,7 @@ pub(crate) struct EffectiveDim {
     pub measured_cad: f64,
     pub dimlfac_eff: f64,
     pub dimpost_eff: String,
+    pub dimpost_from_header: bool,
     pub shown_numeric: f64,
     pub shown_text: String,
     pub blk_shown: String,
@@ -103,6 +104,14 @@ pub(crate) fn resolve_dim_style_overrides(
     doc: &CadDocument,
     d: &acadrust::entities::Dimension,
 ) -> (Option<f64>, String, i16) {
+    let (dimlfac, dimpost, dimlunit, _) = resolve_dim_style_overrides_with_source(doc, d);
+    (dimlfac, dimpost, dimlunit)
+}
+
+pub(crate) fn resolve_dim_style_overrides_with_source(
+    doc: &CadDocument,
+    d: &acadrust::entities::Dimension,
+) -> (Option<f64>, String, i16, bool) {
     use acadrust::tables::DimStyle;
     use acadrust::xdata::XDataValue;
     let base = d.base();
@@ -148,36 +157,29 @@ pub(crate) fn resolve_dim_style_overrides(
 
     let dimlfac = (eff_style.dimlfac.is_finite() && eff_style.dimlfac > 0.0)
         .then_some(eff_style.dimlfac);
-    let dimpost = if let Some(xd) = dimpost_xdata {
-        if xd.trim() == "." {
-            String::new()
-        } else {
-            xd
-        }
+    let (dimpost, dimpost_from_header) = if let Some(xd) = dimpost_xdata {
+        let s = if xd.trim() == "." { String::new() } else { xd };
+        (s, false)
     } else if let Some(st) = style {
+        // Style exists: honor ONLY the style's own DIMPOST; never fall back to header `$DIMPOST`
+        // (which is merely the active-style default for newly created dimensions).
         let t = st.dimpost.trim();
-        if t == "." {
+        let s = if t.is_empty() || t == "." || t == "<>" {
             String::new()
-        } else if !t.is_empty() && t != "<>" {
-            st.dimpost.clone()
         } else {
-            let hp = doc.header.dim_post.trim();
-            if hp == "." || hp == "<>" {
-                String::new()
-            } else {
-                doc.header.dim_post.clone()
-            }
-        }
+            st.dimpost.clone()
+        };
+        (s, false)
     } else {
         let hp = doc.header.dim_post.trim();
-        if hp == "." || hp == "<>" {
-            String::new()
+        if hp.is_empty() || hp == "." || hp == "<>" {
+            (String::new(), false)
         } else {
-            doc.header.dim_post.clone()
+            (doc.header.dim_post.clone(), true)
         }
     };
     let dimlunit = eff_style.dimlunit;
-    (dimlfac, dimpost, dimlunit)
+    (dimlfac, dimpost, dimlunit, dimpost_from_header)
 }
 
 pub(crate) fn resolve_dimlfac_rs(doc: &CadDocument, d: &acadrust::entities::Dimension) -> Option<f64> {
@@ -203,7 +205,8 @@ pub(crate) fn effective_dim(
         raw_meas
     };
 
-    let (dimlfac_opt, dimpost_eff, _dimlunit_eff) = resolve_dim_style_overrides(doc, d);
+    let (dimlfac_opt, dimpost_eff, _dimlunit_eff, dimpost_from_header) =
+        resolve_dim_style_overrides_with_source(doc, d);
     let dimlfac_eff = if angular {
         1.0
     } else {
@@ -282,6 +285,7 @@ pub(crate) fn effective_dim(
         measured_cad,
         dimlfac_eff,
         dimpost_eff,
+        dimpost_from_header,
         shown_numeric,
         shown_text,
         blk_shown,
@@ -405,7 +409,11 @@ pub(crate) fn extract_dim_scale_sample(
         return None;
     }
     let meas = eff.measured_cad.abs();
-    let dimpost_unit_to_m = parse_dimpost_unit_to_m(&eff.dimpost_eff);
+    let dimpost_unit_to_m = if eff.dimpost_from_header {
+        None
+    } else {
+        parse_dimpost_unit_to_m(&eff.dimpost_eff)
+    };
     if eff.is_explicit_override {
         // Explicit full-string override (no `<>`): only accept if it specifies BOTH value & explicit unit.
         let (val, u_m) = parse_explicit_dim_value_and_unit_m(&eff.override_clean)?;
@@ -465,7 +473,7 @@ pub(crate) fn build_dim_item_rs(
     let is_angular = eff.angular;
     let meas = eff.measured_cad;
     let meas_opt = if meas.is_finite() {
-        Some((meas * 1000.0).round() / 1000.0)
+        Some(round_sig12(meas))
     } else {
         None
     };
@@ -482,10 +490,7 @@ pub(crate) fn build_dim_item_rs(
         let wy = parent_mat[2] * vx + parent_mat[3] * vy + parent_mat[5];
         let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
         if rx.is_finite() && ry.is_finite() {
-            Some([
-                (rx * 10_000.0).round() / 10_000.0,
-                (ry * 10_000.0).round() / 10_000.0,
-            ])
+            Some([round_sig12(rx), round_sig12(ry)])
         } else {
             None
         }
@@ -623,16 +628,16 @@ pub(crate) fn build_dim_item_rs(
         ),
     };
 
-    let mp = xform_pt(base.text_middle_point.x, base.text_middle_point.y).unwrap_or([0.0, 0.0]);
-    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    let (mw_x, mw_y) = crate::dimension_text_middle_wcs(base)?;
+    let mp = xform_pt(mw_x, mw_y)?;
     let resolved_dimlfac = if is_angular {
         None
     } else {
         resolve_dimlfac_rs(doc, d)
     };
     Some(DimItem {
-        x: r2(mp[0]),
-        y: r2(mp[1]),
+        x: round_sig12(mp[0]),
+        y: round_sig12(mp[1]),
         shown,
         override_txt: ov,
         measured_cad: meas_opt,
@@ -2154,16 +2159,28 @@ pub(crate) fn resolve_m_per_cad_with_vote(
                 );
             }
         }
-        let base_m = dimpost_m.or(note_m).unwrap_or(hm);
-        cal.confidence = if dimpost_m.is_some() || note_m.is_some() || explicit_em.is_some() {
-            "high"
+        let (base_m, scale_source, confidence) = if let Some(pm) = dimpost_m {
+            // dimpost_m already verified consistent with hm (and note_m/explicit_em when present).
+            (pm, "insunits×dimlfac_local".to_string(), "high")
+        } else if let Some(nm) = note_m {
+            if (nm - hm).abs() / hm <= 0.02 {
+                (hm, "insunits×dimlfac_local".to_string(), "high")
+            } else {
+                // Note overrides conflicting $INSUNITS: mirror Case A (medium unless corroborated
+                // by explicit unit-bearing dimension text) and report the true note source.
+                let conf = if explicit_em.is_some() { "high" } else { "medium" };
+                (nm, "note×dimlfac_local".to_string(), conf)
+            }
+        } else if explicit_em.is_some() {
+            (hm, "insunits×dimlfac_local".to_string(), "high")
         } else {
-            "medium"
+            (hm, "insunits×dimlfac_local".to_string(), "medium")
         };
+        cal.confidence = confidence;
         return (
             Some(base_m * dimlfac),
             cal_opt,
-            "insunits×dimlfac_local".to_string(),
+            scale_source,
             None,
             false,
         );

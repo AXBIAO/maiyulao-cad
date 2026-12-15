@@ -194,7 +194,7 @@ def check_p0(check_binary: bool, binary_path: Path) -> list[str]:
                 if has_cjk(lit):
                     errors.append(f"[KERNEL-CJK] {rel}:{ln} contains CJK literal {lit!r}")
 
-    # 2b. Format-standard CJK allowlist cap (`cad-kernel/src/format_units.rs` + `topology.rs` dim modifiers)
+    # 2b. Format-standard CJK + English scope-cue allowlist cap
     fmt_cjk = 0
     for p in (
         KERNEL_CRATE_ROOT / "src/format_units.rs",
@@ -209,6 +209,34 @@ def check_p0(check_binary: bool, binary_path: Path) -> list[str]:
                     fmt_cjk += 1
     if fmt_cjk > 55:
         errors.append(f"[FORMAT-CJK-CAP] format_units.rs + topology.rs CJK literals={fmt_cjk} > 55")
+
+    fmt_units_path = KERNEL_CRATE_ROOT / "src/format_units.rs"
+    if fmt_units_path.exists():
+        en_scope_tokens = {
+            "GENERAL NOTE", "ALL DIMENSION", "DETAIL ", "SECTION ",
+            "ELEV", "EL.", "COORD", "STATION", "SLOPE",
+        }
+        en_hits = 0
+        for _, code in strip_tests_and_comments(fmt_units_path.read_text(encoding="utf-8")):
+            for lit in STR_LIT_RE.findall(code):
+                if lit in en_scope_tokens:
+                    en_hits += 1
+        if en_hits > 12:
+            errors.append(f"[FORMAT-EN-SCOPE-CAP] format_units.rs English scope literals={en_hits} > 12")
+
+    # 2b-ii. Pure-kernel title scorer inside titleblock_tables.rs must not bypass hooks to call domains::
+    tb_tables_path = SRC_ROOT / "titleblock_tables.rs"
+    if tb_tables_path.exists():
+        in_scorer = False
+        for ln, code in strip_tests_and_comments(tb_tables_path.read_text(encoding="utf-8")):
+            if "fn score_title_block_candidate_unified(" in code:
+                in_scorer = True
+            elif in_scorer and "fn extract_title_block_rs(" in code:
+                in_scorer = False
+            if in_scorer and "domains::" in code:
+                errors.append(
+                    f"[KERNEL-DOMAIN] titleblock_tables.rs:{ln} bypasses TitleBlockDomainHooks inside score_title_block_candidate_unified"
+                )
 
     # 2c. Zero vendor prefixes (`TCH_`, `TIANZHENG`, `TARCH`, `AECC_`) in pure kernel modules
     for rel in STRICT_ZERO_VENDOR_KERNEL:

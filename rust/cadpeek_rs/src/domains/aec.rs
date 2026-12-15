@@ -145,6 +145,9 @@ pub fn decode_rebar_private_codes_hook(
     font_name: &str,
     shx_registry: Option<&crate::shx_font::ShxFontRegistry>,
 ) -> Option<(String, bool)> {
+    if crate::domains::titleblock::lexicon_ablation_enabled() {
+        return None;
+    }
     if !has_rebar_private_codes(raw) {
         return None;
     }
@@ -159,6 +162,9 @@ pub fn decode_rebar_private_codes_hook(
 
 /// Domain predicate for Chinese structural seismic-grade design notes (`v7_bridge` elicitation).
 pub fn is_seismic_grade_note(raw: &str) -> bool {
+    if crate::domains::titleblock::lexicon_ablation_enabled() {
+        return false;
+    }
     let hit = raw.contains("抗震等级") || raw.contains("抗震设防");
     if hit {
         crate::rule_telemetry::record_hit("aec.seismic_grade_note");
@@ -232,6 +238,12 @@ pub struct AxisGrid {
     pub arc_axes: Vec<ArcAxisLine>,
     pub intersections: Vec<AxisIntersection>,
     pub span_bbox: Option<[f64; 4]>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inferred_from_bubbles: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub degraded: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub degraded_reasons: Vec<String>,
 }
 
 fn r2(v: f64) -> f64 {
@@ -854,11 +866,17 @@ pub fn extract_axis_grid_from_ir(
         }
     }
 
-    // Fallback when bubbles exist aligned in a row/column even if dashed axis lines were short/exploded
-    if raw_v.is_empty() && bubbles.len() >= 2 {
-        // Group bubbles sharing similar Y (within 2*r) -> vertical X-axes
+    // Fallback when bubbles exist aligned in a row/column even if dashed axis lines were short/exploded:
+    // ONLY enable for bubbles on an axis/grid layer (never ordinary detail/equipment callout circles).
+    let mut inferred_from_bubbles = false;
+    let axis_layer_bubbles: Vec<&AxisBubble> = bubbles
+        .iter()
+        .filter(|b| is_axis_layer_or_linetype(&b.layer, ""))
+        .collect();
+    if raw_v.is_empty() && axis_layer_bubbles.len() >= 2 {
+        // Group axis-layer bubbles sharing similar Y (within 2*r) -> vertical X-axes
         let mut by_row: Vec<Vec<&AxisBubble>> = Vec::new();
-        for bub in &bubbles {
+        for &bub in &axis_layer_bubbles {
             if let Some(grp) = by_row
                 .iter_mut()
                 .find(|g| (g[0].center[1] - bub.center[1]).abs() <= bub.radius * 2.0)
@@ -869,6 +887,7 @@ pub fn extract_axis_grid_from_ir(
             }
         }
         if let Some(best_row) = by_row.into_iter().filter(|g| g.len() >= 2).max_by_key(|g| g.len()) {
+            inferred_from_bubbles = true;
             for b in best_row {
                 raw_v.push((
                     b.center[0],
@@ -881,10 +900,10 @@ pub fn extract_axis_grid_from_ir(
             }
         }
     }
-    if raw_h.is_empty() && bubbles.len() >= 2 {
-        // Group bubbles sharing similar X (within 2*r) -> horizontal Y-axes
+    if raw_h.is_empty() && axis_layer_bubbles.len() >= 2 {
+        // Group axis-layer bubbles sharing similar X (within 2*r) -> horizontal Y-axes
         let mut by_col: Vec<Vec<&AxisBubble>> = Vec::new();
-        for bub in &bubbles {
+        for &bub in &axis_layer_bubbles {
             if let Some(grp) = by_col
                 .iter_mut()
                 .find(|g| (g[0].center[0] - bub.center[0]).abs() <= bub.radius * 2.0)
@@ -895,6 +914,7 @@ pub fn extract_axis_grid_from_ir(
             }
         }
         if let Some(best_col) = by_col.into_iter().filter(|g| g.len() >= 2).max_by_key(|g| g.len()) {
+            inferred_from_bubbles = true;
             for b in best_col {
                 raw_h.push((
                     b.center[1],
@@ -971,6 +991,10 @@ pub fn extract_axis_grid_from_ir(
         None
     };
 
+    let mut degraded_reasons = Vec::new();
+    if inferred_from_bubbles {
+        degraded_reasons.push("axis_lines_inferred_from_bubbles".to_string());
+    }
     AxisGrid {
         ok: true,
         layout: ir.active_layout.clone(),
@@ -980,6 +1004,9 @@ pub fn extract_axis_grid_from_ir(
         arc_axes,
         intersections,
         span_bbox,
+        inferred_from_bubbles,
+        degraded: !degraded_reasons.is_empty(),
+        degraded_reasons,
     }
 }
 
@@ -1597,10 +1624,12 @@ pub struct OverlayAlignmentEntry {
     pub layout: String,
     pub aligned: bool,
     pub matched_intersections: usize,
-    pub scale: f64,
-    pub rotation_deg: f64,
-    pub translation: [f64; 2],
-    pub rms_error: f64,
+    pub scale: Option<f64>,
+    pub rotation_deg: Option<f64>,
+    pub translation: Option<[f64; 2]>,
+    pub rms_error: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alignment_unavailable_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1623,6 +1652,10 @@ pub struct OverlayCheckReport {
     pub total_clashes: usize,
     pub clashes_truncated: bool,
     pub clashes: Vec<OverlayClashItem>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub degraded: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub degraded_reasons: Vec<String>,
 }
 
 fn fit_helmert_2d(pairs: &[([f64; 2], [f64; 2])]) -> Option<(f64, f64, f64, f64, f64)> {
@@ -1778,6 +1811,7 @@ pub fn overlay_check_rs(
 
     let mut alignments = Vec::new();
     let mut clashes = Vec::new();
+    let mut degraded_reasons = Vec::new();
     let mut total_clashes = 0usize;
     let max_clashes = if limit == 0 { 500 } else { limit.min(2000) };
     let tol = clash_tol.max(0.0);
@@ -1801,13 +1835,19 @@ pub fn overlay_check_rs(
                     layout: other_grid.layout.clone(),
                     aligned: true,
                     matched_intersections: pairs.len(),
-                    scale: (scale * 10000.0).round() / 10000.0,
-                    rotation_deg: r2(rot_deg),
-                    translation: [r2(tx), r2(ty)],
-                    rms_error: (rms * 10000.0).round() / 10000.0,
+                    scale: Some((scale * 10000.0).round() / 10000.0),
+                    rotation_deg: Some(r2(rot_deg)),
+                    translation: Some([r2(tx), r2(ty)]),
+                    rms_error: Some((rms * 10000.0).round() / 10000.0),
+                    alignment_unavailable_reason: None,
                 },
             )
         } else {
+            degraded_reasons.push(format!(
+                "overlay_alignment_failed({}: matched_intersections={})",
+                other_file,
+                pairs.len()
+            ));
             (
                 None,
                 OverlayAlignmentEntry {
@@ -1815,14 +1855,20 @@ pub fn overlay_check_rs(
                     layout: other_grid.layout.clone(),
                     aligned: false,
                     matched_intersections: pairs.len(),
-                    scale: 1.0,
-                    rotation_deg: 0.0,
-                    translation: [0.0, 0.0],
-                    rms_error: 0.0,
+                    scale: None,
+                    rotation_deg: None,
+                    translation: None,
+                    rms_error: None,
+                    alignment_unavailable_reason: Some("insufficient_shared_axis_intersections".to_string()),
                 },
             )
         };
+        let is_aligned = entry.aligned;
         alignments.push(entry);
+        if !is_aligned {
+            // Do NOT fabricate clashes by comparing unaligned raw coordinates as if they shared a WCS.
+            continue;
+        }
 
         let other_boxes = collect_geometry_boxes(&other_ir, other_layers, xform);
         for (obb, olay) in other_boxes {
@@ -1863,6 +1909,8 @@ pub fn overlay_check_rs(
         total_clashes,
         clashes_truncated,
         clashes,
+        degraded: !degraded_reasons.is_empty(),
+        degraded_reasons,
     })
 }
 
@@ -2083,7 +2131,7 @@ mod tests {
         .unwrap();
         assert!(ov.alignments[0].aligned, "ov={:?}", ov.alignments);
         assert_eq!(ov.alignments[0].matched_intersections, 9);
-        assert!((ov.alignments[0].scale - 1000.0).abs() < 0.5);
+        assert!((ov.alignments[0].scale.unwrap() - 1000.0).abs() < 0.5);
         assert!(ov.total_clashes >= 1, "expected S-BEAM vs M-DUCT clash");
         assert!(ov.clashes[0]
             .axis_location

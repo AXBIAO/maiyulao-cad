@@ -52,19 +52,38 @@ pub(crate) fn extract_grid_tables_rs(
     let mut hs: Vec<f64> = texts
         .iter()
         .map(|t| t.height.abs())
-        .filter(|&h| h.is_finite() && h > 1e-6)
+        .filter(|&h| h.is_finite() && h > 1e-12)
         .collect();
     hs.sort_by(|a, b| a.total_cmp(b));
     let sheet_ref = smart_bbox
         .map(|b| b.width.max(b.height))
-        .unwrap_or(1000.0)
-        .max(1e-6);
+        .filter(|&v| v.is_finite() && v > 1e-12)
+        .unwrap_or_else(|| {
+            let (mut x0, mut y0, mut x1, mut y1) =
+                (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+            for t in texts {
+                x0 = x0.min(t.x);
+                y0 = y0.min(t.y);
+                x1 = x1.max(t.x);
+                y1 = y1.max(t.y);
+            }
+            let span = if x0.is_finite() && x1 >= x0 && y1 >= y0 {
+                (x1 - x0).max(y1 - y0)
+            } else {
+                0.0
+            };
+            if span.is_finite() && span > 1e-12 {
+                span
+            } else {
+                hs.get(hs.len() / 2).map(|&h| h * 300.0).unwrap_or(1.0)
+            }
+        });
     let med_th = if hs.is_empty() {
-        (sheet_ref * 0.003).max(1e-4)
+        (sheet_ref * 0.003).max(1e-12)
     } else {
         hs[hs.len() / 2]
     };
-    let min_seg_len = (med_th * 0.45).max(1e-5);
+    let min_seg_len = (med_th * 0.45).max(1e-12);
 
     // On massive terrain/plan drawings (>20k entities), pre-filter orthogonal segments by proximity
     // to extracted texts so 400k+ distant contour lines cannot exhaust the segment budget before
@@ -1638,19 +1657,20 @@ pub(crate) fn score_title_block_candidate_unified(
         if is_code_or_numeric(trimmed) {
             continue;
         }
-        if use_domain_exclusions
-            && (domains::titleblock::is_titleblock_label(trimmed)
-                || domains::titleblock::is_titleblock_boilerplate(trimmed))
-        {
-            continue;
+        let hooks = if use_domain_exclusions {
+            crate::cad_protocol::tb_hooks().filter(|h| !(h.lexicon_ablation_enabled)())
+        } else {
+            None
+        };
+        if let Some(h) = hooks {
+            if (h.is_label)(trimmed) || (h.is_boilerplate)(trimmed) {
+                continue;
+            }
         }
 
         let left = left_neighbor_text(r, c);
-        if let Some(ltxt) = left {
-            if use_domain_exclusions
-                && domains::titleblock::is_titleblock_label(ltxt)
-                && !domains::titleblock::is_explicit_title_label(ltxt)
-            {
+        if let (Some(ltxt), Some(h)) = (left, hooks) {
+            if (h.is_label)(ltxt) && !(h.is_explicit_title_label)(ltxt) {
                 continue;
             }
         }
@@ -1730,19 +1750,18 @@ pub(crate) fn score_title_block_candidate_unified(
             }
         }
 
-        // Clean whitespace inside candidate text while preserving meaningful spaces,
-        // and strip explicit "TITLE " / "TITLE:" label prefix if attached to the same cell.
+        // Clean whitespace inside candidate text while preserving meaningful spaces;
+        // any domain label prefix stripping is delegated to the registered domain hook
+        // so pure-kernel scoring stays lexicon-free under ablation.
         let mut normalized_text = trimmed
             .lines()
             .map(|l| l.trim())
             .filter(|l| !l.is_empty())
             .collect::<Vec<_>>()
             .join(" ");
-        let upper_norm = normalized_text.to_ascii_uppercase();
-        for prefix in ["DRAWING TITLE:", "DRAWING TITLE ", "TITLE:", "TITLE "] {
-            if upper_norm.starts_with(prefix) && normalized_text.len() > prefix.len() + 2 {
-                normalized_text = normalized_text[prefix.len()..].trim().to_string();
-                break;
+        if let Some(h) = hooks {
+            if let Some(stripped) = (h.strip_title_prefix)(&normalized_text) {
+                normalized_text = stripped.to_string();
             }
         }
 
@@ -2191,7 +2210,26 @@ pub(crate) fn extract_design_notes_rs(
         .filter(|&h| h.is_finite() && h > 1e-6)
         .collect();
     hs.sort_by(|a, b| a.total_cmp(b));
-    let med_th = hs.get(hs.len() / 2).copied().unwrap_or(2.5);
+    let med_th = hs.get(hs.len() / 2).copied().unwrap_or_else(|| {
+        let (mut x0, mut y0, mut x1, mut y1) =
+            (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for t in texts {
+            x0 = x0.min(t.x);
+            y0 = y0.min(t.y);
+            x1 = x1.max(t.x);
+            y1 = y1.max(t.y);
+        }
+        let span = if x0.is_finite() && x1 >= x0 && y1 >= y0 {
+            (x1 - x0).max(y1 - y0)
+        } else {
+            0.0
+        };
+        if span.is_finite() && span > 1e-12 {
+            span * 0.005
+        } else {
+            1e-6
+        }
+    });
     let table_pad = (med_th * 0.4).max(1e-4);
     let in_box = |x: f64, y: f64, b: [f64; 4], pad: f64| -> bool {
         x >= b[0] - pad && x <= b[2] + pad && y >= b[1] - pad && y <= b[3] + pad

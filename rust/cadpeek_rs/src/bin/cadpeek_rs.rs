@@ -4797,7 +4797,7 @@ fn run() -> Result<(), String> {
                 );
                 for al in &rep.alignments {
                     println!(
-                        "  Align {}: aligned={} matches={} scale={:.4} rot={:.2}deg rms={:.4}",
+                        "  Align {}: aligned={} matches={} scale={:?} rot={:?}deg rms={:?}",
                         al.file, al.aligned, al.matched_intersections, al.scale, al.rotation_deg, al.rms_error
                     );
                 }

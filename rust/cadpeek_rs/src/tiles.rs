@@ -1216,7 +1216,19 @@ enum GeoMappingMode {
 struct CadGeoMapper {
     mode: GeoMappingMode,
     epsg: Option<u32>,
+    epsg_source: &'static str,
     gcp_fit: Option<GcpFitInfo>,
+    degraded_reasons: Vec<String>,
+}
+
+fn datum_transform_degraded_reason(epsg: u32) -> Option<String> {
+    if matches!(epsg, 2349..=2390 | 4610) {
+        Some(format!("datum_transform_unavailable_xian80_epsg_{epsg}_used_without_helmert"))
+    } else if matches!(epsg, 2422..=2442 | 4214) {
+        Some(format!("datum_transform_unavailable_beijing54_epsg_{epsg}_used_without_helmert"))
+    } else {
+        None
+    }
 }
 
 impl CadGeoMapper {
@@ -1233,13 +1245,16 @@ impl CadGeoMapper {
             return Ok(Some(Self {
                 mode,
                 epsg: Some(3857),
+                epsg_source: "gcp",
                 gcp_fit: Some(fit),
+                degraded_reasons: Vec::new(),
             }));
         }
         if let Some(ep) = epsg_override {
             if resolve_crs_kind(ep, Some(raw_cad_bbox.0)).is_none() {
                 return Err(format!("UnsupportedEPSG: EPSG:{ep} is not supported in pure-Rust projection table"));
             }
+            let degraded_reasons: Vec<String> = datum_transform_degraded_reason(ep).into_iter().collect();
             if let Some(gd) = geodata {
                 if gd.reference_point[0] != 0.0 || gd.reference_point[1] != 0.0 {
                     let len = gd.north_direction[0].hypot(gd.north_direction[1]).max(1e-9);
@@ -1254,14 +1269,18 @@ impl CadGeoMapper {
                             is_geo_deg: matches!(ep, 4326 | 4490 | 4269 | 4258),
                         },
                         epsg: Some(ep),
+                        epsg_source: "override",
                         gcp_fit: None,
+                        degraded_reasons,
                     }));
                 }
             }
             return Ok(Some(Self {
                 mode: GeoMappingMode::DirectCrs { epsg: ep },
                 epsg: Some(ep),
+                epsg_source: "override",
                 gcp_fit: None,
+                degraded_reasons,
             }));
         }
 
@@ -1269,6 +1288,8 @@ impl CadGeoMapper {
             if let Some(ep) = gd.epsg {
                 if resolve_crs_kind(ep, Some(gd.reference_point[0])).is_some() {
                     let len = gd.north_direction[0].hypot(gd.north_direction[1]).max(1e-9);
+                    let degraded_reasons: Vec<String> =
+                        datum_transform_degraded_reason(ep).into_iter().collect();
                     return Ok(Some(Self {
                         mode: GeoMappingMode::GeoDataCrs {
                             epsg: ep,
@@ -1280,7 +1301,9 @@ impl CadGeoMapper {
                             is_geo_deg: gd.is_geographic_deg,
                         },
                         epsg: Some(ep),
+                        epsg_source: "geodata",
                         gcp_fit: None,
+                        degraded_reasons,
                     }));
                 }
             }
@@ -1296,7 +1319,9 @@ impl CadGeoMapper {
                         scale: gd.scale_factor,
                     },
                     epsg: None,
+                    epsg_source: "geodata_georss",
                     gcp_fit: None,
+                    degraded_reasons: Vec::new(),
                 }));
             }
         }
@@ -1307,7 +1332,9 @@ impl CadGeoMapper {
             return Ok(Some(Self {
                 mode: GeoMappingMode::DirectCrs { epsg: 4490 },
                 epsg: Some(4490),
+                epsg_source: "heuristic_deg_bbox",
                 gcp_fit: None,
+                degraded_reasons: vec!["epsg_inferred_from_deg_bbox_heuristic".to_string()],
             }));
         }
 
@@ -1595,7 +1622,13 @@ pub struct TilePyramidOutcome {
     pub wgs84_bbox: Option<[f64; 4]>,
     pub mercator_bbox: Option<[f64; 4]>,
     pub epsg: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epsg_source: Option<String>,
     pub geodata: Option<GeoDataInfo>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub degraded: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub degraded_reasons: Vec<String>,
     pub indexed_entities: usize,
     pub indexed_labels: usize,
     pub elapsed_ms: u64,
@@ -2509,7 +2542,13 @@ pub fn generate_tiles_with_opts_and_layers_rs(
             wgs84_bbox: wgs84_out,
             mercator_bbox: mercator_out,
             epsg: mapper.as_ref().and_then(|m| m.epsg),
+            epsg_source: mapper.as_ref().map(|m| m.epsg_source.to_string()),
             geodata,
+            degraded: mapper.as_ref().is_some_and(|m| !m.degraded_reasons.is_empty()),
+            degraded_reasons: mapper
+                .as_ref()
+                .map(|m| m.degraded_reasons.clone())
+                .unwrap_or_default(),
             indexed_entities: ir.primitives.len(),
             indexed_labels: 0,
             elapsed_ms: t0.elapsed().as_millis() as u64,
@@ -2950,7 +2989,13 @@ pub fn generate_tiles_with_opts_and_layers_rs(
         wgs84_bbox: wgs84_out,
         mercator_bbox: mercator_out,
         epsg: mapper.as_ref().and_then(|m| m.epsg),
+        epsg_source: mapper.as_ref().map(|m| m.epsg_source.to_string()),
         geodata,
+        degraded: mapper.as_ref().is_some_and(|m| !m.degraded_reasons.is_empty()),
+        degraded_reasons: mapper
+            .as_ref()
+            .map(|m| m.degraded_reasons.clone())
+            .unwrap_or_default(),
         indexed_entities,
         indexed_labels: label_points.len(),
         elapsed_ms,

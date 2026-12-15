@@ -75,6 +75,72 @@ pub(crate) fn proxy_text_etype(class_name: &str) -> &'static str {
     }
 }
 
+/// Convert a DIMENSION entity's OCS `text_middle_point` (DXF group 11/21/31) to WCS XY.
+/// Returns `None` when coordinates or extrusion normal are non-finite.
+pub fn dimension_text_middle_wcs(base: &acadrust::entities::DimensionBase) -> Option<(f64, f64)> {
+    let p = base.text_middle_point;
+    let n = base.normal;
+    if !(p.x.is_finite()
+        && p.y.is_finite()
+        && p.z.is_finite()
+        && n.x.is_finite()
+        && n.y.is_finite()
+        && n.z.is_finite())
+    {
+        return None;
+    }
+    let (wx, wy) = ocs_to_wcs_xy(n, p.x, p.y, p.z);
+    (wx.is_finite() && wy.is_finite()).then_some((wx, wy))
+}
+
+/// Convert an ATTRIB entity's effective OCS anchor (alignment point when aligned, else
+/// insertion point) into WCS XY.
+pub fn attrib_anchor_wcs(att: &acadrust::entities::AttributeEntity) -> (f64, f64) {
+    attrib_anchor_xy(att)
+}
+
+/// Evaluate a point on an OCS circular arc at `ocs_angle_rad` and project it into WCS XY.
+pub fn ocs_arc_point_wcs(
+    normal: acadrust::types::Vector3,
+    center: acadrust::types::Vector3,
+    radius: f64,
+    ocs_angle_rad: f64,
+) -> (f64, f64) {
+    let ox = center.x + radius * ocs_angle_rad.cos();
+    let oy = center.y + radius * ocs_angle_rad.sin();
+    ocs_to_wcs_xy(normal, ox, oy, center.z)
+}
+
+/// Map an OCS counter-clockwise arc angle span `(start_angle, end_angle)` into WCS XY
+/// counter-clockwise angles when the extrusion normal is parallel to +/-Z.
+/// Returns `None` for tilted 3D normals (whose XY projection is elliptical and should be sampled in OCS).
+pub fn ocs_arc_wcs_angles_xy(
+    normal: acadrust::types::Vector3,
+    start_angle: f64,
+    end_angle: f64,
+) -> Option<(f64, f64)> {
+    let nlen = (normal.x * normal.x + normal.y * normal.y + normal.z * normal.z).sqrt();
+    if nlen <= 1e-12 || !nlen.is_finite() {
+        return Some((start_angle, end_angle));
+    }
+    let nz = normal.z / nlen;
+    if nz >= 0.999 {
+        Some((start_angle, end_angle))
+    } else if nz <= -0.999 {
+        // Under arbitrary-axis reflection (-x, y), OCS CCW [start, end] becomes WCS CW,
+        // which is equivalent to WCS CCW [PI - end, PI - start].
+        let tau = std::f64::consts::TAU;
+        let sweep = (end_angle - start_angle).rem_euclid(tau);
+        if sweep <= 1e-9 || (tau - sweep).abs() <= 1e-9 {
+            Some((0.0, tau))
+        } else {
+            Some((std::f64::consts::PI - end_angle, std::f64::consts::PI - start_angle))
+        }
+    } else {
+        None
+    }
+}
+
 /// Include both source endpoints and the extrema of each projected arc.
 /// Transforming the sampled OCS box would overestimate rotated inserts.
 fn bulge_poly_bounds(
@@ -523,7 +589,12 @@ pub fn resolve_active_layout_with_reason<'a>(
             }
         }
         let (n, h, ents, _, _) = cached_ents.swap_remove(mi);
-        return Ok((n, h, ents, summaries, "tilemode_1_model".to_string()));
+        let reason = if !doc.header.show_model_space {
+            "tilemode_0_empty_paperspace_fallback_model"
+        } else {
+            "tilemode_1_model"
+        };
+        return Ok((n, h, ents, summaries, reason.to_string()));
     }
 
     if let Some((n, h, ents, _, _)) = cached_ents.into_iter().next() {
@@ -602,6 +673,7 @@ pub fn detect_ucs_deg(
         e: &EntityType,
         layer_states: &HashMap<String, LayerState>,
         parent_rot_rad: f64,
+        parent_mirror: f64,
         depth: usize,
         stack: &mut Vec<String>,
         vis_rots: &mut Vec<f64>,
@@ -611,21 +683,47 @@ pub fn detect_ucs_deg(
         }
         match e {
             EntityType::Text(t) => {
-                vis_rots.push((t.rotation + parent_rot_rad).to_degrees().rem_euclid(360.0).round());
+                let t_mir = if t.normal.z < -0.999 { -1.0 } else { 1.0 };
+                vis_rots.push(
+                    (parent_rot_rad + parent_mirror * t_mir * t.rotation)
+                        .to_degrees()
+                        .rem_euclid(360.0)
+                        .round(),
+                );
             }
             EntityType::MText(m) => {
-                vis_rots.push((m.rotation + parent_rot_rad).to_degrees().rem_euclid(360.0).round());
+                let m_mir = if m.normal.z < -0.999 { -1.0 } else { 1.0 };
+                vis_rots.push(
+                    (parent_rot_rad + parent_mirror * m_mir * m.rotation)
+                        .to_degrees()
+                        .rem_euclid(360.0)
+                        .round(),
+                );
             }
             EntityType::AttributeEntity(a) if !a.flags.invisible => {
-                vis_rots.push((a.rotation + parent_rot_rad).to_degrees().rem_euclid(360.0).round());
+                let a_mir = if a.normal.z < -0.999 { -1.0 } else { 1.0 };
+                vis_rots.push(
+                    (parent_rot_rad + parent_mirror * a_mir * a.rotation)
+                        .to_degrees()
+                        .rem_euclid(360.0)
+                        .round(),
+                );
             }
             other if cad_kernel::is_insert(other) => {
                 let ins = cad_kernel::as_insert(other).unwrap();
-                let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
-                let eff_rot = parent_rot_rad + mir * ins.rotation;
+                let ins_mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
+                let scale_mir = if ins.x_scale() * ins.y_scale() < 0.0 { -1.0 } else { 1.0 };
+                let eff_rot = parent_rot_rad + parent_mirror * ins_mir * ins.rotation;
+                let child_mirror = parent_mirror * ins_mir * scale_mir;
                 for att in &ins.attributes {
                     if !att.flags.invisible {
-                        vis_rots.push((att.rotation + parent_rot_rad).to_degrees().rem_euclid(360.0).round());
+                        let a_mir = if att.normal.z < -0.999 { -1.0 } else { 1.0 };
+                        vis_rots.push(
+                            (parent_rot_rad + parent_mirror * a_mir * att.rotation)
+                                .to_degrees()
+                                .rem_euclid(360.0)
+                                .round(),
+                        );
                     }
                 }
                 if check_block_expand(depth, &ins.block_name, stack) == BlockExpandGuard::Allow {
@@ -641,6 +739,7 @@ pub fn detect_ucs_deg(
                                     be,
                                     layer_states,
                                     eff_rot,
+                                    child_mirror,
                                     depth + 1,
                                     stack,
                                     vis_rots,
@@ -657,7 +756,7 @@ pub fn detect_ucs_deg(
     let mut vis_rots = Vec::new();
     let mut stack = Vec::with_capacity(MAX_BLOCK_DEPTH + 2);
     for e in ents {
-        collect_text_rots(doc, e, layer_states, 0.0, 0, &mut stack, &mut vis_rots);
+        collect_text_rots(doc, e, layer_states, 0.0, 1.0, 0, &mut stack, &mut vis_rots);
         if vis_rots.len() >= 2048 {
             break;
         }
@@ -717,7 +816,7 @@ pub(crate) fn text_visual_corners_2d(
     if trimmed.is_empty() {
         return None;
     }
-    let h = t.height.abs().max(1e-4);
+    let h = t.height.abs().max(1e-12);
     let est_w = estimate_cad_text_width(trimmed, h, t.width_factor).max(h * 0.25);
     let v_align_default = match t.vertical_alignment {
         TextVerticalAlignment::Top => 1.0,
@@ -747,7 +846,7 @@ pub(crate) fn text_visual_corners_2d(
             let p0 = t.insertion_point;
             let p1 = t.alignment_point.unwrap_or(p0);
             let span = (p1.x - p0.x).hypot(p1.y - p0.y);
-            (0.0, v_align_default, p0, if span > 1e-3 { span } else { est_w })
+            (0.0, v_align_default, p0, if span > h * 0.05 { span } else { est_w })
         }
         _ => {
             let pt = if matches!(
@@ -785,9 +884,9 @@ pub(crate) fn mtext_visual_corners_2d(
     if trimmed.is_empty() {
         return None;
     }
-    let base_h = m.height.abs().max(1e-4);
+    let base_h = m.height.abs().max(1e-12);
     let (raw_h, eff_wf) = parse_mtext_leading_hw(&m.value, base_h, 0.85);
-    let h = raw_h.abs().max(1e-4);
+    let h = raw_h.abs().max(1e-12);
     let (align_x, align_y) = match m.attachment_point {
         AttachmentPoint::TopLeft => (0.0, 1.0),
         AttachmentPoint::TopCenter => (0.5, 1.0),
@@ -835,7 +934,8 @@ pub(crate) fn mtext_visual_corners_2d(
 pub(crate) fn attrib_anchor_xy(att: &acadrust::entities::AttributeEntity) -> (f64, f64) {
     let use_align = (att.horizontal_alignment != acadrust::entities::HorizontalAlignment::Left
         || att.vertical_alignment != acadrust::entities::VerticalAlignment::Baseline)
-        && (att.alignment_point.x.abs() > 1e-6 || att.alignment_point.y.abs() > 1e-6);
+        && att.alignment_point.x.is_finite()
+        && att.alignment_point.y.is_finite();
     let pt = if use_align {
         att.alignment_point
     } else {
@@ -856,7 +956,7 @@ pub(crate) fn attrib_visual_corners_2d(
     if trimmed.is_empty() {
         return None;
     }
-    let h = att.height.abs().max(1e-4);
+    let h = att.height.abs().max(1e-12);
     let w = estimate_cad_text_width(trimmed, h, att.width_factor).max(h * 0.25);
     let align_x = match att.horizontal_alignment {
         acadrust::entities::HorizontalAlignment::Center

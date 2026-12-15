@@ -753,21 +753,33 @@ fn export_svg_json(
 }
 
 #[pyfunction]
-#[pyo3(signature = (path, out_json_path, layout="auto", auto_rotate=true, bbox=None, rendered_width=1200, rendered_height=900, rendered_bbox=(0.0, 0.0, 100.0, 100.0)))]
+#[pyo3(signature = (path, out_json_path, rendered_width, rendered_height, rendered_bbox, layout="auto", auto_rotate=true, bbox=None))]
 #[allow(clippy::too_many_arguments)]
 fn export_labels_json(
     py: Python<'_>,
     path: String,
     out_json_path: String,
-    layout: &str,
-    auto_rotate: bool,
-    bbox: Option<(f64, f64, f64, f64)>,
     rendered_width: u32,
     rendered_height: u32,
     rendered_bbox: (f64, f64, f64, f64),
+    layout: &str,
+    auto_rotate: bool,
+    bbox: Option<(f64, f64, f64, f64)>,
 ) -> PyResult<String> {
+    if rendered_width == 0 || rendered_height == 0 {
+        return Err(map_err(
+            "InvalidArgs: rendered_width and rendered_height must be > 0".to_string(),
+        ));
+    }
+    let rb = crate::error_classify::validate_region_bbox(rendered_bbox).map_err(map_err)?;
+    let validated_bb = match bbox {
+        Some(b) => {
+            let arr = crate::error_classify::validate_region_bbox(b).map_err(map_err)?;
+            Some((arr[0], arr[1], arr[2], arr[3]))
+        }
+        None => None,
+    };
     let layout_owned = layout.to_string();
-    let rb = [rendered_bbox.0, rendered_bbox.1, rendered_bbox.2, rendered_bbox.3];
     let out = compute(py, || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
             svg_labels::export_labels_json_rs(
@@ -775,7 +787,7 @@ fn export_labels_json(
                 &out_json_path,
                 &layout_owned,
                 auto_rotate,
-                bbox,
+                validated_bb,
                 rendered_width,
                 rendered_height,
                 rb,

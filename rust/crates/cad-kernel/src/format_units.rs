@@ -87,6 +87,19 @@ const NON_PLANAR_SUBJECTS: &[&str] = &[
 ];
 const SUBJECT_STRIP_TOKENS: &str = "技术要求|说明|附注|注|图中|图示|图内|图纸|标注|尺寸|单位|除|的|中|内";
 
+fn unit_note_domain_lexicon_ablated() -> bool {
+    static ABLATED: OnceLock<bool> = OnceLock::new();
+    *ABLATED.get_or_init(|| {
+        std::env::var("MAIYULAO_DISABLE_DOMAIN_LEXICONS")
+            .ok()
+            .map(|v| {
+                let s = v.trim();
+                s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("yes")
+            })
+            .unwrap_or(false)
+    })
+}
+
 /// Detect explicit drawing-unit declarations in design notes / text annotations
 /// (e.g. "图中高程以m计，其余尺寸均以cm计" or "ALL DIMENSIONS IN CM") via tri-state
 /// whole-drawing voting (`Unspecified | Verified | Conflicting`).
@@ -94,6 +107,7 @@ pub fn detect_declared_unit_vote_from_texts<'a>(
     texts: impl IntoIterator<Item = &'a str>,
     has_bbox_filter: bool,
 ) -> DeclaredUnitVote {
+    let ablated = unit_note_domain_lexicon_ablated();
     static CM_RE: OnceLock<Option<Regex>> = OnceLock::new();
     static MM_RE: OnceLock<Option<Regex>> = OnceLock::new();
     static DM_RE: OnceLock<Option<Regex>> = OnceLock::new();
@@ -127,6 +141,9 @@ pub fn detect_declared_unit_vote_from_texts<'a>(
 
     let has_strong_global_cue = |s: &str| -> bool {
         let up = s.to_ascii_uppercase();
+        if ablated {
+            return up.contains("ALL DIMENSION");
+        }
         NOTE_HEADER_CUES.iter().any(|k| s.contains(k))
             || CONTRAST_CUES.iter().any(|k| s.contains(k))
             || STRONG_GLOBAL_EXTRA.iter().any(|k| s.contains(k))
@@ -134,17 +151,26 @@ pub fn detect_declared_unit_vote_from_texts<'a>(
             || up.contains("ALL DIMENSION")
     };
     let has_global_cue = |s: &str| -> bool {
+        if ablated {
+            return has_strong_global_cue(s);
+        }
         has_strong_global_cue(s)
             || s.contains("图中")
             || (s.contains("尺寸") && PLANAR_SUBJECT_CUES.iter().any(|k| s.contains(k)))
     };
     let has_local_cue = |s: &str| -> bool {
+        if ablated {
+            return false;
+        }
         let up = s.to_ascii_uppercase();
         LOCAL_SCOPE_CUES.iter().any(|k| s.contains(k))
             || up.contains("DETAIL ")
             || up.contains("SECTION ")
     };
     let is_elevation_only_clause = |cl: &str| -> bool {
+        if ablated {
+            return false;
+        }
         let subj_raw = pred_re
             .as_ref()
             .and_then(|r| r.find(cl))
