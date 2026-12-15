@@ -9,6 +9,10 @@ on:
       tag:
         description: "Existing release tag (vX.Y.Z)"
         required: true
+      python_only:
+        description: "Publish verified Python files from an existing release and build any missing Apple Silicon wheel"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -16,6 +20,7 @@ permissions:
 
 jobs:
   build-linux:
+    if: ${{ !inputs.python_only }}
     name: Build CLI (${{ matrix.asset_target }}, Ubuntu 22.04 / glibc 2.35)
     strategy:
       fail-fast: false
@@ -70,6 +75,7 @@ jobs:
           path: maiyulao-cad-*.*
 
   build-windows:
+    if: ${{ !inputs.python_only }}
     name: Build CLI (windows-x86_64 / Win10+ static CRT)
     runs-on: windows-latest
     steps:
@@ -104,6 +110,7 @@ jobs:
           path: maiyulao-cad-*.*
 
   build-windows-win7:
+    if: ${{ !inputs.python_only }}
     name: Build CLI (windows-x86_64-win7 / Tier-3 Win7 SP1 compat)
     runs-on: windows-latest
     steps:
@@ -144,6 +151,7 @@ jobs:
           path: maiyulao-cad-*.zip
 
   build-macos-cli:
+    if: ${{ !inputs.python_only }}
     name: Build CLI (${{ matrix.asset_target }}, macOS 11+ / Monterey 2021 / Ventura 2022)
     strategy:
       fail-fast: false
@@ -193,6 +201,7 @@ jobs:
           path: maiyulao-cad-*.tar.gz
 
   build-macos-wheels:
+    if: ${{ !inputs.python_only }}
     name: Build Python Wheels (${{ matrix.os }} / ${{ matrix.maturin_target }}, macOS 11+)
     strategy:
       fail-fast: false
@@ -233,6 +242,7 @@ jobs:
           path: dist/*.whl
 
   build-android:
+    if: ${{ !inputs.python_only }}
     name: Build CLI (android-aarch64)
     runs-on: ubuntu-latest
     steps:
@@ -274,6 +284,7 @@ jobs:
           path: maiyulao-cad-*.tar.gz
 
   build-wheels:
+    if: ${{ !inputs.python_only }}
     name: Build Python Wheels (${{ matrix.os }} / ${{ matrix.target }})
     strategy:
       fail-fast: false
@@ -312,6 +323,7 @@ jobs:
           path: dist/*.whl
 
   build-sdist:
+    if: ${{ !inputs.python_only }}
     name: Build Python sdist
     runs-on: ubuntu-latest
     steps:
@@ -332,6 +344,110 @@ jobs:
         with:
           name: sdist
           path: dist/*.tar.gz
+
+  recover-python:
+    if: ${{ inputs.python_only && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      missing_arm: ${{ steps.fetch.outputs.missing_arm }}
+    steps:
+      - name: Verify Python files against the published release
+        id: fetch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = false
+          gh release download "$TAG" -p SHA256SUMS.txt -p "maiyulao_cad-${TAG#v}-*.whl" -p "maiyulao_cad-${TAG#v}.tar.gz"
+          mkdir dist
+          for file in maiyulao_cad-*.whl maiyulao_cad-*.tar.gz; do
+            awk -v name="$file" '$2 == name {print}' SHA256SUMS.txt | sha256sum -c -
+            mv "$file" dist/
+          done
+          if ! compgen -G 'dist/*macosx*arm64.whl' > /dev/null; then
+            echo "missing_arm=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-release
+          path: dist/*
+
+  recover-arm-wheel:
+    needs: recover-python
+    if: ${{ needs.recover-python.outputs.missing_arm == 'true' }}
+    runs-on: macos-15-intel
+    permissions:
+      contents: read
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          targets: aarch64-apple-darwin
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Cross-compile the abi3 wheel and verify its Mach-O architecture
+        run: |
+          python -m pip install 'maturin>=1.7,<2'
+          maturin build --locked --release --target aarch64-apple-darwin --out dist
+          unzip -q dist/*macosx*arm64.whl -d unpacked
+          lipo unpacked/cadpeek/_rust_core*.so -verify_arch arm64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-arm64
+          path: dist/*macosx*arm64.whl
+          if-no-files-found: error
+
+  publish-recovered-python:
+    needs: recover-python
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: python-release
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true
+
+  publish-recovered-arm:
+    needs: [recover-arm-wheel, publish-recovered-python]
+    runs-on: ubuntu-latest
+    environment: pypi
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: python-arm64
+          path: dist
+      - name: Append the verified wheel to the existing release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+        working-directory: dist
+        run: |
+          gh release download "$TAG" -p SHA256SUMS.txt
+          wheel="maiyulao_cad-${TAG#v}-cp310-abi3-macosx_11_0_arm64.whl"
+          sha256sum "$wheel" >> SHA256SUMS.txt
+          gh release upload "$TAG" "$wheel"
+          gh release upload "$TAG" SHA256SUMS.txt --clobber
+          mv SHA256SUMS.txt ../
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true
 
   publish-github-release:
     name: Publish GitHub Release
