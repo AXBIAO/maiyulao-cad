@@ -1,9 +1,10 @@
-//! Unified `CanonicalScene` IR contract (`cad-kernel`).
+//! Canonical `CanonicalScene` projection/contract IR (`cad-kernel`).
 //!
-//! Combines geometric leaf primitives, compact 8-byte visual style/clip indices
-//! (`style_id: u32, clip_id: u16, flags: u16`), deterministic draw-order sequence,
-//! and R*-Tree spatial indexing in a single domain-agnostic data structure shared
-//! by `inspect`, `query`, `measure`, `render`, `audit`, and `diff`.
+//! Defines the domain-agnostic leaf-entity projection contract combining compact 8-byte
+//! visual style/clip indices (`style_id: u32, clip_id: u16, flags: u16`), deterministic
+//! draw-order sequence, and R*-Tree spatial indexing. Production CLI/MCP verbs run
+//! directly on `NormalizedScene` / `RichSceneIR` and project into `CanonicalScene` for
+//! cross-crate contract verification and downstream consumers (#5.25).
 
 use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{RTree, AABB};
@@ -133,7 +134,7 @@ impl CanonicalScene {
         visual_styles: Vec<CanonicalVisualStyle>,
         clip_regions: Vec<CanonicalClipRegion>,
         entities: Vec<CanonicalEntity>,
-        diagnostics: CanonicalDiagnostics,
+        mut diagnostics: CanonicalDiagnostics,
         index: Option<&EntityIndex>,
     ) -> Self {
         let shared = index.filter(|tree| {
@@ -173,6 +174,9 @@ impl CanonicalScene {
                         idx,
                     ));
                 }
+            } else {
+                diagnostics.bbox_outliers_excluded += 1;
+                diagnostics.invalid_entities_skipped += 1;
             }
         }
 

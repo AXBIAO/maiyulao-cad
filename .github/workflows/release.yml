@@ -397,13 +397,23 @@ jobs:
   publish-crates:
     name: Publish to crates.io
     needs: [publish-github-release]
-    if: ${{ vars.ENABLE_CRATES_PUBLISH == 'true' || github.event_name == 'workflow_dispatch' }}
+    # Disabled by default (#5.30): rust/cadpeek_rs/Cargo.toml currently uses a git dependency
+    # (acadrust) and unpublished workspace path crates, which crates.io rejects until those
+    # dependencies are published with explicit semver versions. Enable only after publishing them.
+    if: ${{ vars.ENABLE_CRATES_PUBLISH == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
+      - name: Preflight verify crates.io publishability
+        shell: bash
+        run: |
+          if grep -Eq 'git\s*=' rust/Cargo.toml rust/cadpeek_rs/Cargo.toml; then
+            echo "::error::Cannot publish to crates.io while Cargo.toml contains git dependencies (e.g. acadrust) or unversioned path crates."
+            exit 1
+          fi
       - name: Verify CARGO_REGISTRY_TOKEN is configured
         shell: bash
         env:

@@ -847,7 +847,7 @@ pub fn match_symbol_in_ir(
         }
     }
 
-    // Deterministic reading order (top-to-bottom, left-to-right) after NMS
+    // Deterministic ordering after NMS: score desc, center_x asc, center_y asc (#5.20).
     kept.sort_by(|a, b| {
         b.score
             .total_cmp(&a.score)

@@ -491,8 +491,8 @@ fn test_b2_scenario_5_general_standard_mcad_and_aec_struct() {
     };
     let env_struct =
         diagnose_scene_ambiguities(VerbKind::Audit, &struct_scene, &ProjectContext::default())
-            .expect("aec_struct general_standard question");
-    assert_eq!(env_struct.questions[0].id, "general_standard");
+            .expect("aec_struct seismic_grade question");
+    assert_eq!(env_struct.questions[0].id, "seismic_grade");
     assert_eq!(env_struct.questions[0].recommended_option.value, "二级");
     validate_mcp_flat_schema(&env_struct.questions[0].requested_schema).unwrap();
 }
@@ -580,7 +580,7 @@ fn test_b2_scenario_7_multi_frame_and_headerless_titleblock() {
     let env_tb =
         diagnose_scene_ambiguities(VerbKind::Inspect, &tb_scene, &ProjectContext::default())
             .expect("headerless titleblock question");
-    assert_eq!(env_tb.questions[0].id, "multi_frame_target");
+    assert_eq!(env_tb.questions[0].id, "titleblock_slot_map");
     validate_mcp_flat_schema(&env_tb.questions[0].requested_schema).unwrap();
 }
 
@@ -1270,7 +1270,7 @@ fn test_b2_round_trip_flat_elicitation_replies_silence_all_8_scenarios() {
     let env7b =
         diagnose_scene_ambiguities(VerbKind::Inspect, &s7b_scene, &ProjectContext::default())
             .expect("scenario 7b fires");
-    assert_eq!(env7b.questions[0].id, "multi_frame_target");
+    assert_eq!(env7b.questions[0].id, "titleblock_slot_map");
     let pack7b = RulePack::from_json_str(
         r#"{"cell_0":"drawing_title","cell_1":"drawing_no","cell_2":"scale"}"#,
     )

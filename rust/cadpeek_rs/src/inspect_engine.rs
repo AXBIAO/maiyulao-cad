@@ -207,6 +207,7 @@ fn inspect_with_rows(
     let mut boxes: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(ents.len());
     let mut box_is_text: Vec<bool> = Vec::with_capacity(ents.len());
     let mut minsert_cells_truncated: usize = 0;
+    let mut table_non_finite_bbox_count: usize = 0;
     let mut entity_rows: Vec<(String, String, String, u16, f64, f64, f64, f64)> =
         Vec::with_capacity(if retain_rows { ents.len() } else { 0 });
     let mut entity_rows_total = 0;
@@ -301,6 +302,7 @@ fn inspect_with_rows(
         space_tag: Option<&str>,
         out_texts: &mut Vec<TextItem>,
         out_tables: &mut Vec<NativeTableItem>,
+        non_finite_table_count: &mut usize,
     ) {
         let r2 = |v: f64| (v * 100.0).round() / 100.0;
         let handle_str = Some(format!("{:X}", tb.common.handle.value()));
@@ -327,7 +329,9 @@ fn inspect_with_rows(
             if is_finite_box((xmin, ymin, xmax, ymax)) {
                 (xmin, ymin, xmax, ymax)
             } else {
-                (0.0, 0.0, 0.0, 0.0)
+                // Never fabricate `(0, 0, 0, 0)` for a table with non-finite coordinates (#5.16).
+                *non_finite_table_count += 1;
+                return;
             }
         };
 
@@ -594,6 +598,7 @@ fn inspect_with_rows(
         proxy_banners: &crate::cad_protocol::ProxyBannerRegistry,
         proxy_banners_filtered: &mut usize,
         minsert_cells_truncated: &mut usize,
+        table_non_finite_bbox_count: &mut usize,
     ) {
         if depth > MAX_BLOCK_DEPTH
             || bname.is_empty()
@@ -870,6 +875,7 @@ fn inspect_with_rows(
                         space_tag,
                         out_texts,
                         out_tables,
+                        table_non_finite_bbox_count,
                     );
                 }
                 EntityType::Dimension(d) => {
@@ -1015,6 +1021,7 @@ fn inspect_with_rows(
                             proxy_banners,
                             proxy_banners_filtered,
                             minsert_cells_truncated,
+                            table_non_finite_bbox_count,
                         );
                     }
                 }
@@ -1141,6 +1148,7 @@ fn inspect_with_rows(
                         &proxy_banners,
                         &mut proxy_banners_filtered,
                         &mut minsert_cells_truncated,
+                        &mut table_non_finite_bbox_count,
                     );
                 }
             }
@@ -1338,6 +1346,7 @@ fn inspect_with_rows(
                     None,
                     &mut texts,
                     &mut native_tables,
+                    &mut table_non_finite_bbox_count,
                 );
             }
             EntityType::Tolerance(tol) => {
@@ -1461,6 +1470,7 @@ fn inspect_with_rows(
                         &proxy_banners,
                         &mut proxy_banners_filtered,
                         &mut minsert_cells_truncated,
+                        &mut table_non_finite_bbox_count,
                     );
                 }
             }
@@ -2223,6 +2233,7 @@ fn inspect_with_rows(
                             Some(&ls_sum.name),
                             &mut ps_texts,
                             &mut ps_native_tables,
+                            &mut table_non_finite_bbox_count,
                         );
                     }
                     other if cad_kernel::is_insert(other) => {
@@ -2310,6 +2321,7 @@ fn inspect_with_rows(
                                 &proxy_banners,
                                 &mut proxy_banners_filtered,
                                 &mut minsert_cells_truncated,
+                                &mut table_non_finite_bbox_count,
                             );
                         }
                     }
@@ -2582,6 +2594,12 @@ fn inspect_with_rows(
     if minsert_cells_truncated > 0 {
         warning_counts.insert("minsert_cells_truncated".to_string(), minsert_cells_truncated);
     }
+    if table_non_finite_bbox_count > 0 {
+        warning_counts.insert(
+            "table_non_finite_bbox".to_string(),
+            table_non_finite_bbox_count,
+        );
+    }
     for (&err_code, &cnt) in &spline_error_counts {
         *warning_counts.entry(err_code.to_string()).or_insert(0) += cnt;
     }
@@ -2633,6 +2651,9 @@ fn inspect_with_rows(
     }
     if minsert_cells_truncated > 0 {
         degraded_reasons.push(format!("minsert_cells_truncated({minsert_cells_truncated})"));
+    }
+    if table_non_finite_bbox_count > 0 {
+        degraded_reasons.push(format!("table_non_finite_bbox({table_non_finite_bbox_count})"));
     }
     if cycle_refs_count > 0 {
         degraded_reasons.push(format!("block_cycle_refs({cycle_refs_count})"));
@@ -2754,31 +2775,6 @@ fn json_byte_len<T: serde::Serialize + ?Sized>(val: &T) -> usize {
     } else {
         0
     }
-}
-
-pub fn cap_text_rows_byte_budget(val: Option<&mut serde_json::Value>, max_bytes: usize) -> bool {
-    let Some(serde_json::Value::Array(arr)) = val else {
-        return false;
-    };
-    if arr.is_empty() {
-        return false;
-    }
-    let current_bytes = json_byte_len(arr);
-    if current_bytes <= max_bytes {
-        return false;
-    }
-    let mut kept = 0usize;
-    let mut acc_bytes = 2usize;
-    for item in arr.iter() {
-        let item_len = json_byte_len(item).saturating_add(1);
-        if kept > 0 && acc_bytes + item_len > max_bytes {
-            break;
-        }
-        acc_bytes += item_len;
-        kept += 1;
-    }
-    arr.truncate(kept.max(1));
-    true
 }
 
 pub fn format_inspect_obj_value(
@@ -3024,17 +3020,12 @@ pub fn apply_inspect_token_budget(
         }
     }
 
-    // Step 2: Progressively prune bulky arrays (including ole_tables & text_rows) -> design_notes
+    // Step 2: Progressively prune bulky arrays (including ole_tables) -> design_notes
     let steps: &[(&str, &str, Option<&str>)] = &[
         (
             "ole_tables",
             "",
             Some("inspect \"{file}\" --fields ole_tables --full --json"),
-        ),
-        (
-            "text_rows",
-            "",
-            Some("inspect \"{file}\" --fields text_rows --full --json"),
         ),
         ("stitched_tables", "", None),
         ("diagonal_headers", "", None),

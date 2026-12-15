@@ -103,8 +103,11 @@ impl Layers {
             }
         }
         // Contents and Resources can be shared. Drop old objects only when
-        // all pages have been adapted and there are no remaining references.
+        // all pages have been adapted and there are no remaining references,
+        // then renumber objects contiguously so ISO 32000-1 §7.5.4 xref has
+        // a single subsection starting at object 0 (#5.31).
         pdf.prune_objects();
+        pdf.renumber_objects();
         let mut bytes = Vec::new();
         pdf.save_to(&mut bytes)?;
         Ok(bytes)

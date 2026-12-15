@@ -745,14 +745,20 @@ impl RulePack {
     }
 
     /// Load a `RulePack` from an explicit `.toml` or `.json` file on disk.
+    /// Always embeds the rule pack file path and `RulePackError:` prefix in any parse/validation
+    /// error so auto-discovered ancestor `.maiyulao-context.toml` errors are immediately actionable (#5.29).
     pub fn from_file(path: &Path) -> Result<Self, String> {
-        let content = fs::read_to_string(path)
-            .map_err(|e| format!("Failed reading context file '{}': {e}", path.display()))?;
+        let content = fs::read_to_string(path).map_err(|e| {
+            format!(
+                "RulePackError: failed reading context file '{}': {e}",
+                path.display()
+            )
+        })?;
         let ext = path
             .extension()
             .and_then(|s| s.to_str())
             .map(|s| s.to_ascii_lowercase());
-        match ext.as_deref() {
+        let res = match ext.as_deref() {
             Some("json") => Self::from_json_str(&content),
             Some("toml") => Self::from_toml_str(&content),
             _ => {
@@ -763,7 +769,8 @@ impl RulePack {
                     Self::from_toml_str(&content)
                 }
             }
-        }
+        };
+        res.map_err(|e| format!("RulePackError in '{}': {e}", path.display()))
     }
 
     /// Load a `RulePack` from a CLI `--context <JSON|PATH>` argument.

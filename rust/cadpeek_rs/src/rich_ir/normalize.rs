@@ -3811,9 +3811,26 @@ impl<'a> RichBuildCtx<'a> {
                     let (wx, wy) = mat.apply(ox + sx * cr - sy * sr, oy + sx * sr + sy * cr);
                     [wx, wy]
                 };
-                if let Some(glyph) =
-                    super::builtin_shx::decode_builtin_ltype_shape(shp.shape_number.clamp(0, i16::MAX as i32) as i16, 1.0)
-                {
+                // Resolve SHAPE via the actual SHX shape font referenced by its text style;
+                // never guess an unrelated built-in ltypeshp glyph for positive shape numbers.
+                // When the SHX file or glyph is missing, draw a placeholder diamond + shape name
+                // label AND record `note_unsupported("SHAPE")` so render reports degradation (#5.19).
+                let (pf, bf) = self.style_font_pair(&shp.style_name);
+                let resolved_shx_glyph = self.shx_reg.as_ref().and_then(|reg| {
+                    let font = reg
+                        .get(&pf)
+                        .or_else(|| reg.get(&shp.style_name))
+                        .or_else(|| if !bf.is_empty() { reg.get(&bf) } else { None })?;
+                    let code = if shp.shape_number > 0 && shp.shape_number <= u16::MAX as i32 {
+                        Some(shp.shape_number as u16)
+                    } else if !shp.shape_name.trim().is_empty() {
+                        font.code_by_name(shp.shape_name.trim())
+                    } else {
+                        None
+                    }?;
+                    font.decode_glyph(code, 1.0, 1.0)
+                });
+                if let Some(glyph) = resolved_shx_glyph {
                     for poly in glyph.polylines {
                         let pts: Vec<[f64; 2]> = poly.into_iter().map(|(lx, ly)| xf_shape(lx, ly)).collect();
                         if pts.len() >= 2 {
@@ -3830,6 +3847,7 @@ impl<'a> RichBuildCtx<'a> {
                         }
                     }
                 } else {
+                    self.note_unsupported("SHAPE");
                     // Fallback engineering symbol diamond + center mark so SHAPE never renders invisible
                     let diamond = vec![
                         xf_shape(0.0, -0.45),
@@ -3849,7 +3867,6 @@ impl<'a> RichBuildCtx<'a> {
                     });
                     if !shp.shape_name.trim().is_empty() {
                         let [wx, wy] = xf_shape(0.0, 0.0);
-                        let (pf, bf) = self.style_font_pair(&shp.style_name);
                         self.primitives.push(RichPrimitive::PositionedText(Box::new(crate::rich_ir::PositionedTextData {
                             text: shp.shape_name.trim().to_string(),
                             anchor_world: [wx, wy],

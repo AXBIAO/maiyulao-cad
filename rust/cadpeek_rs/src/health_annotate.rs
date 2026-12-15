@@ -566,7 +566,11 @@ fn health_for_scope(
     layers: &[String],
     existing: Option<&AuditOutcome>,
 ) -> Result<DrawingHealthReport, String> {
-    let inspect = inspect_impl(path_str, layout_arg, auto_rotate)?;
+    let inspect = if bbox_filter.is_none() && layers.is_empty() {
+        inspect_impl(path_str, layout_arg, auto_rotate)?
+    } else {
+        crate::inspect_impl_with_opts(path_str, layout_arg, auto_rotate, true)?
+    };
     let p = Path::new(path_str);
     let (doc, _probe, _) = load_cached_doc(p)?;
     // Health only reads dimension anomalies and drawing regime, both determined
@@ -587,7 +591,20 @@ fn health_for_scope(
     };
     let audit = existing.or(standalone.as_ref()).filter(|_| inspect.visible_entities > 0);
     let hygiene = collect_doc_hygiene_counts(&doc, p, layout_arg);
-    if bbox_filter.is_none() && layers.is_empty() {
+    let nb = bbox_filter.map(|[x0, y0, x1, y1]| [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]);
+    // Identity bbox covering the full drawing extents with no layer filter MUST produce
+    // the exact same health report as unfiltered health (#5.12).
+    let is_identity_bbox = layers.is_empty()
+        && nb.is_some_and(|b| {
+            inspect
+                .extents_bbox
+                .as_ref()
+                .or(inspect.bbox.as_ref())
+                .is_some_and(|ext| {
+                    b[0] <= ext.xmin && b[1] <= ext.ymin && b[2] >= ext.xmax && b[3] >= ext.ymax
+                })
+        });
+    if (bbox_filter.is_none() && layers.is_empty()) || is_identity_bbox {
         return Ok(evaluate_health_from_inspect(
             path_str,
             &inspect,
@@ -597,40 +614,91 @@ fn health_for_scope(
         ));
     }
 
-    // Apply spatial/layer filter counts via shared NormalizedScene so `audit` embedded `health` reflects filters.
-    let scene = crate::scene_ir::load_or_build_scene_with_rotate(path_str, layout_arg, auto_rotate)?;
+    // Filter the EXACT SAME top-level entity population (`inspect.entity_rows`) and
+    // top-level zero-length hygiene criteria as unfiltered `health`, so switching between
+    // filtered and unfiltered views never double-counts expanded block children (#5.12).
     let layer_set: std::collections::HashSet<String> = layers
         .iter()
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .collect();
-    let nb = bbox_filter.map(|[x0, y0, x1, y1]| [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]);
     let mut vis_filtered = 0usize;
-    let mut text_filtered = 0usize;
     let mut layer_zero_filtered = 0usize;
-    let mut zero_len_filtered = 0usize;
-    for ent in &scene.entities {
-        if !layer_set.is_empty() && !layer_set.contains(&ent.layer.to_ascii_lowercase()) {
+    let mut kept_handles: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (h_hex, _etype, ly, _aci, x0, y0, x1, y1) in &inspect.entity_rows {
+        if !layer_set.is_empty() && !layer_set.contains(&ly.to_ascii_lowercase()) {
             continue;
         }
         if let Some(b) = nb {
-            if ent.bbox[2] < b[0] || ent.bbox[0] > b[2] || ent.bbox[3] < b[1] || ent.bbox[1] > b[3] {
+            if *x1 < b[0] || *x0 > b[2] || *y1 < b[1] || *y0 > b[3] {
                 continue;
             }
         }
         vis_filtered += 1;
-        if ent.text.as_deref().is_some_and(|t| !t.trim().is_empty()) {
-            text_filtered += 1;
-        }
-        if ent.layer == "0" {
+        if ly == "0" {
             layer_zero_filtered += 1;
         }
-        if matches!(ent.etype.as_str(), "LINE" | "ARC" | "CIRCLE" | "LWPOLYLINE" | "POLYLINE")
-            && ent.length <= 1e-6
-        {
-            zero_len_filtered += 1;
+        kept_handles.insert(h_hex.clone());
+    }
+    let text_filtered = inspect
+        .texts
+        .iter()
+        .filter(|t| {
+            if !layer_set.is_empty() && !layer_set.contains(&t.layer.to_ascii_lowercase()) {
+                return false;
+            }
+            if let Some(b) = nb {
+                if let Some(vb) = t.visual_bbox {
+                    if vb[2] < b[0] || vb[0] > b[2] || vb[3] < b[1] || vb[1] > b[3] {
+                        return false;
+                    }
+                } else if t.x < b[0] || t.x > b[2] || t.y < b[1] || t.y > b[3] {
+                    return false;
+                }
+            }
+            true
+        })
+        .count();
+    // Count zero-length entities strictly among surviving top-level layout entities
+    // (same predicate as `collect_doc_hygiene_counts`, never expanding block children).
+    let layer_states = build_layer_states(&doc);
+    let top_ents: Vec<&EntityType> = match resolve_active_layout(&doc, layout_arg, &layer_states) {
+        Ok((_name, _h, list, _summaries)) => list,
+        Err(_) => doc.entities().collect(),
+    };
+    let mut zero_len_filtered = 0usize;
+    for e in top_ents {
+        let h_hex = format!("{:X}", e.common().handle.value());
+        if !kept_handles.contains(&h_hex) {
+            continue;
+        }
+        match e {
+            EntityType::Line(ln) => {
+                if (ln.end.x - ln.start.x)
+                    .hypot(ln.end.y - ln.start.y)
+                    .hypot(ln.end.z - ln.start.z)
+                    < 1e-6
+                {
+                    zero_len_filtered += 1;
+                }
+            }
+            EntityType::Circle(c) if c.radius.abs() < 1e-6 => zero_len_filtered += 1,
+            EntityType::Arc(a) if a.radius.abs() < 1e-6 => zero_len_filtered += 1,
+            EntityType::LwPolyline(lp) if lp.vertices.len() < 2 => zero_len_filtered += 1,
+            EntityType::Polyline2D(p2) if p2.vertices.len() < 2 => zero_len_filtered += 1,
+            _ => {}
         }
     }
+    let filtered_design_notes_empty = if inspect.design_notes.is_empty() {
+        true
+    } else if let Some(b) = nb {
+        !inspect.design_notes.iter().any(|dn| {
+            let db = dn.bbox;
+            !(db[2] < b[0] || db[0] > b[2] || db[3] < b[1] || db[1] > b[3])
+        })
+    } else {
+        false
+    };
     let missing_xref_names: Vec<&str> = inspect
         .xref_status
         .iter()
@@ -655,7 +723,7 @@ fn health_for_scope(
         table_count,
         has_bbox: inspect.bbox.is_some() && vis_filtered > 0,
         has_title_block: inspect.title_block.is_some(),
-        design_notes_empty: text_filtered == 0 && inspect.design_notes.is_empty(),
+        design_notes_empty: filtered_design_notes_empty,
         needs_oda_fallback: inspect.needs_oda_fallback,
         oda_fallback_reason: inspect.oda_fallback_reason.as_deref(),
         overridden_dim_count,

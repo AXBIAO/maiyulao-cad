@@ -3982,12 +3982,54 @@ impl<'a> BuildCtx<'a> {
                 return Some(bbox);
             }
             EntityType::Table(tbl) => {
-                let (wx, wy) = mat.apply(tbl.insertion_point.x, tbl.insertion_point.y);
-                let w: f64 = tbl.columns.iter().map(|col| col.width.max(0.0)).sum();
-                let h: f64 = tbl.rows.iter().map(|row| row.height.max(0.0)).sum();
-                let (wx2, wy2) = mat.apply(tbl.insertion_point.x + w, tbl.insertion_point.y - h);
-                let pts = vec![[wx, wy], [wx2, wy2]];
-                let bbox = bbox_from_points(&pts)?;
+                // Use the exact same `MergedTableLayout` (honoring `horizontal_direction`,
+                // row flow direction, and merges) for BOTH `ACAD_TABLE` extent bbox and
+                // `ACAD_TABLE_CELL` boxes so query/inspect/render agree (#5.5).
+                let layout_opt =
+                    crate::hatch_table::MergedTableLayout::from_table_with_doc(Some(self.doc), tbl);
+                let (pts, bbox) = if let Some(ref layout) = layout_opt {
+                    let nr = layout.ys.len().saturating_sub(1);
+                    let nc = layout.xs.len().saturating_sub(1);
+                    let mut x0 = f64::INFINITY;
+                    let mut y0 = f64::INFINITY;
+                    let mut x1 = f64::NEG_INFINITY;
+                    let mut y1 = f64::NEG_INFINITY;
+                    if nr > 0 && nc > 0 {
+                        for &(r, c) in &[
+                            (0, 0),
+                            (0, nc - 1),
+                            (nr - 1, 0),
+                            (nr - 1, nc - 1),
+                        ] {
+                            let cb = layout.cell_bounds(r, c, |x, y| mat.apply(x, y));
+                            x0 = x0.min(cb[0]);
+                            y0 = y0.min(cb[1]);
+                            x1 = x1.max(cb[2]);
+                            y1 = y1.max(cb[3]);
+                        }
+                    }
+                    if x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite() {
+                        (vec![[x0, y0], [x1, y1]], [x0, y0, x1, y1])
+                    } else {
+                        let (wx, wy) = mat.apply(tbl.insertion_point.x, tbl.insertion_point.y);
+                        let w: f64 = tbl.columns.iter().map(|col| col.width.max(0.0)).sum();
+                        let h: f64 = tbl.rows.iter().map(|row| row.height.max(0.0)).sum();
+                        let (wx2, wy2) =
+                            mat.apply(tbl.insertion_point.x + w, tbl.insertion_point.y - h);
+                        let pts = vec![[wx, wy], [wx2, wy2]];
+                        let bb = bbox_from_points(&pts)?;
+                        (pts, bb)
+                    }
+                } else {
+                    let (wx, wy) = mat.apply(tbl.insertion_point.x, tbl.insertion_point.y);
+                    let w: f64 = tbl.columns.iter().map(|col| col.width.max(0.0)).sum();
+                    let h: f64 = tbl.rows.iter().map(|row| row.height.max(0.0)).sum();
+                    let (wx2, wy2) =
+                        mat.apply(tbl.insertion_point.x + w, tbl.insertion_point.y - h);
+                    let pts = vec![[wx, wy], [wx2, wy2]];
+                    let bb = bbox_from_points(&pts)?;
+                    (pts, bb)
+                };
                 self.push_entity(
                     SceneEntity {
                         representation: Representation::TableExtent,
@@ -4011,7 +4053,7 @@ impl<'a> BuildCtx<'a> {
                 );
                 // Emit individual non-empty table cells as ACAD_TABLE_CELL text entities so
                 // `query --type ANY_TEXT` matches `inspect.texts_total` losslessly.
-                let Some(layout) = crate::hatch_table::MergedTableLayout::from_table_with_doc(Some(self.doc), tbl) else {
+                let Some(layout) = layout_opt else {
                     return Some(bbox);
                 };
                 for (r_idx, row) in tbl.rows.iter().enumerate() {

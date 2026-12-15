@@ -75,6 +75,13 @@ pub fn classify_error_message(msg: &str) -> ClassifiedError {
             hint: HINT_INVALID_BBOX,
         };
     }
+    if trimmed.starts_with("RulePackError") {
+        return ClassifiedError {
+            code: "RULE_PACK_ERROR",
+            exit_code: 2,
+            hint: "Check the .maiyulao-context.toml / --context rule pack path, TOML/JSON syntax, and regex rules.",
+        };
+    }
     if trimmed.starts_with("InvalidArgs:")
         || trimmed.starts_with("InvalidUnit:")
         || trimmed.starts_with("InvalidScale:")

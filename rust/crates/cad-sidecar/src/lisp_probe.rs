@@ -849,9 +849,11 @@ impl<'a> LispSandbox<'a> {
 
                     // Special forms
                     match op.as_str() {
-                        "QUOTE" => {
+                        "QUOTE" | "FUNCTION" => {
                             if args.len() != 1 {
-                                return Err(LispError::ArityError("quote requires 1 argument".into()));
+                                return Err(LispError::ArityError(
+                                    "quote/function requires 1 argument".into(),
+                                ));
                             }
                             return self.clone_value_charged(&args[0]);
                         }
@@ -1015,6 +1017,9 @@ impl<'a> LispSandbox<'a> {
                             }
                             return Ok(last);
                         }
+                        "REPEAT" => {
+                            return self.eval_repeat(args, locals, need_value);
+                        }
                         "FOREACH" => {
                             if args.len() < 3 {
                                 return Err(LispError::ArityError(
@@ -1146,6 +1151,33 @@ impl<'a> LispSandbox<'a> {
         }
     }
 
+    #[inline(never)]
+    fn eval_repeat(
+        &mut self,
+        args: &[LispValue],
+        locals: &mut BTreeMap<String, LispValue>,
+        need_value: bool,
+    ) -> Result<LispValue, LispError> {
+        if args.is_empty() {
+            return Err(LispError::ArityError(
+                "repeat requires iteration count".into(),
+            ));
+        }
+        let count = self.eval(&args[0], locals)?.as_i64()?;
+        let mut last = LispValue::Nil;
+        if count > 0 {
+            let body = &args[1..];
+            for _ in 0..count {
+                self.tick()?;
+                for (idx, body_expr) in body.iter().enumerate() {
+                    let want = need_value && idx + 1 == body.len();
+                    last = self.eval_with_mode(body_expr, locals, want)?;
+                }
+            }
+        }
+        Ok(last)
+    }
+
     fn apply(&mut self, callee: &LispValue, args: &[LispValue]) -> Result<LispValue, LispError> {
         match callee {
             LispValue::Symbol(name) => self.call_by_name(name, args),
@@ -1154,9 +1186,35 @@ impl<'a> LispSandbox<'a> {
                 locals: fn_locals,
                 body,
             } => self.call_lambda(params, fn_locals, body, args),
-            other => Err(LispError::TypeError(format!(
-                "value is not callable: {other:?}"
-            ))),
+            // AutoLISP idiom: quoted lambda list `'(lambda (x) (* x 2))` passed to `mapcar`/`apply` (#5.14).
+            LispValue::Cons(head, _)
+                if matches!(head.as_ref(), LispValue::Symbol(s) if s == "LAMBDA") =>
+            {
+                let items = callee.to_vec()?;
+                if items.len() < 3 {
+                    return Err(LispError::ArityError(
+                        "lambda requires params and body".into(),
+                    ));
+                }
+                let (params, fn_locals) = parse_param_spec(&items[1])?;
+                self.call_lambda(&params, &fn_locals, &items[2..], args)
+            }
+            other => {
+                let mut preview = format!("{other:?}");
+                if preview.len() > 80 {
+                    let cut = preview
+                        .char_indices()
+                        .take_while(|(i, _)| *i <= 80)
+                        .last()
+                        .map(|(i, _)| i)
+                        .unwrap_or(0);
+                    preview.truncate(cut);
+                    preview.push_str("...");
+                }
+                Err(LispError::TypeError(format!(
+                    "value is not callable: {preview}"
+                )))
+            }
         }
     }
 
@@ -1467,11 +1525,14 @@ impl<'a> LispSandbox<'a> {
                 }
                 let is_real = args.iter().any(|a| matches!(a, LispValue::Real(_)));
                 if args.len() == 1 {
-                    let v = args[0].as_f64()?;
-                    if v == 0.0 {
-                        return Err(LispError::DivisionByZero);
-                    }
-                    return Ok(LispValue::Real(1.0 / v));
+                    // AutoLISP spec: unary `(/ n)` returns `n` itself (#5.14).
+                    return match &args[0] {
+                        LispValue::Int(i) => Ok(LispValue::Int(*i)),
+                        LispValue::Real(r) => Ok(LispValue::Real(*r)),
+                        other => Err(LispError::TypeError(format!(
+                            "/ expects number, got {other:?}"
+                        ))),
+                    };
                 }
                 if is_real {
                     let mut acc = args[0].as_f64()?;
@@ -1543,21 +1604,37 @@ impl<'a> LispSandbox<'a> {
                 if args.is_empty() {
                     return Err(LispError::ArityError("min requires >= 1 arg".into()));
                 }
-                let mut best = args[0].as_f64()?;
-                for a in &args[1..] {
-                    best = best.min(a.as_f64()?);
+                if args.iter().all(|a| matches!(a, LispValue::Int(_))) {
+                    let mut best = args[0].as_i64()?;
+                    for a in &args[1..] {
+                        best = best.min(a.as_i64()?);
+                    }
+                    Ok(LispValue::Int(best))
+                } else {
+                    let mut best = args[0].as_f64()?;
+                    for a in &args[1..] {
+                        best = best.min(a.as_f64()?);
+                    }
+                    Ok(LispValue::Real(best))
                 }
-                Ok(LispValue::Real(best))
             }
             "MAX" => {
                 if args.is_empty() {
                     return Err(LispError::ArityError("max requires >= 1 arg".into()));
                 }
-                let mut best = args[0].as_f64()?;
-                for a in &args[1..] {
-                    best = best.max(a.as_f64()?);
+                if args.iter().all(|a| matches!(a, LispValue::Int(_))) {
+                    let mut best = args[0].as_i64()?;
+                    for a in &args[1..] {
+                        best = best.max(a.as_i64()?);
+                    }
+                    Ok(LispValue::Int(best))
+                } else {
+                    let mut best = args[0].as_f64()?;
+                    for a in &args[1..] {
+                        best = best.max(a.as_f64()?);
+                    }
+                    Ok(LispValue::Real(best))
                 }
-                Ok(LispValue::Real(best))
             }
             "=" | "EQ" => {
                 if args.len() < 2 {

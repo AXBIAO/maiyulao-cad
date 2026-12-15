@@ -363,13 +363,57 @@ pub fn parse_gdt_tolerance_text(raw: &str) -> Vec<GdtRow> {
 
         let tol_raw = parts.get(1).copied().unwrap_or("").trim();
         let (tol_decoded, diameter_zone, material_modifier) = decode_gdt_modifiers(tol_raw);
-        let tol_num: Option<f64> = tol_decoded
-            .chars()
-            .filter(|c| c.is_ascii_digit() || *c == '.')
-            .collect::<String>()
-            .parse::<f64>()
-            .ok()
-            .filter(|v| v.is_finite());
+        // Only parse a single numeric tolerance token (with optional leading diameter symbol and
+        // trailing material modifier). Compound per-unit tolerances like `0.01/100` MUST return
+        // `None` rather than concatenating digits into `0.011` (#5.7).
+        let tol_num: Option<f64> = {
+            let mut s = tol_decoded.trim();
+            loop {
+                let t = s.trim_start();
+                let next = t
+                    .strip_prefix("S⌀")
+                    .or_else(|| t.strip_prefix("SØ"))
+                    .or_else(|| t.strip_prefix("SΦ"))
+                    .or_else(|| t.strip_prefix("%%c"))
+                    .or_else(|| t.strip_prefix("%%C"))
+                    .or_else(|| t.strip_prefix('⌀'))
+                    .or_else(|| t.strip_prefix('Ø'))
+                    .or_else(|| t.strip_prefix('ø'))
+                    .or_else(|| t.strip_prefix('Φ'))
+                    .or_else(|| t.strip_prefix('φ'));
+                match next {
+                    Some(rest) => s = rest.trim_start(),
+                    None => break,
+                }
+            }
+            loop {
+                let trimmed = s.trim_end();
+                let next = trimmed
+                    .strip_suffix('Ⓜ')
+                    .or_else(|| trimmed.strip_suffix('Ⓛ'))
+                    .or_else(|| trimmed.strip_suffix('Ⓢ'))
+                    .or_else(|| trimmed.strip_suffix('Ⓟ'))
+                    .or_else(|| trimmed.strip_suffix('Ⓕ'))
+                    .or_else(|| trimmed.strip_suffix("(M)"))
+                    .or_else(|| trimmed.strip_suffix("(L)"))
+                    .or_else(|| trimmed.strip_suffix("(S)"));
+                match next {
+                    Some(rest) => s = rest.trim_end(),
+                    None => break,
+                }
+            }
+            let normalized_num = s.trim().replace(',', ".");
+            if !normalized_num.is_empty()
+                && normalized_num
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b == b'.' || b == b'+')
+                && normalized_num.bytes().filter(|&b| b == b'.').count() <= 1
+            {
+                normalized_num.parse::<f64>().ok().filter(|v| v.is_finite())
+            } else {
+                None
+            }
+        };
 
         let mut datums = Vec::new();
         for &d_part in parts.iter().skip(2) {

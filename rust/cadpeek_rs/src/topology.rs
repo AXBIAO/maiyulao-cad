@@ -672,14 +672,17 @@ pub(crate) fn audit_doc_filtered_with_source(
     }
     let mut pending_dims: Vec<PendingDim> = Vec::new();
     let id_mat = [1.0_f64, 0.0, 0.0, 1.0, 0.0, 0.0];
-    let mut stack_mats: Vec<(&EntityType, [f64; 6], f64, usize, Option<&str>, Vec<String>)> =
+    let mut stack_mats: Vec<(&EntityType, [f64; 6], f64, usize, Option<String>, Vec<String>)> =
         ents.iter().map(|&e| (e, id_mat, 1.0, 0, None, Vec::new())).collect();
     while let Some((e, mat, sc_avg, depth, parent_ly, ancestors)) = stack_mats.pop() {
         if !entity_is_visible(e, &layer_states) {
             continue;
         }
         let ly = if e.common().layer == "0" {
-            parent_ly.unwrap_or(&e.common().layer).to_string()
+            parent_ly
+                .as_deref()
+                .unwrap_or(&e.common().layer)
+                .to_string()
         } else {
             e.common().layer.clone()
         };
@@ -710,7 +713,7 @@ pub(crate) fn audit_doc_filtered_with_source(
                                     nmat,
                                     nsc,
                                     depth + 1,
-                                    Some(e.common().layer.as_str()),
+                                    Some(ly.clone()),
                                     next_ancestors.clone(),
                                 ));
                             }

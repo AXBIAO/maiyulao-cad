@@ -1266,7 +1266,10 @@ impl CadGeoMapper {
                             ux: gd.north_direction[0] / len,
                             uy: gd.north_direction[1] / len,
                             scale: gd.scale_factor,
-                            is_geo_deg: matches!(ep, 4326 | 4490 | 4269 | 4258),
+                            is_geo_deg: matches!(
+                                resolve_crs_kind(ep, Some(gd.reference_point[0])),
+                                Some(CrsKind::GeographicDeg)
+                            ),
                         },
                         epsg: Some(ep),
                         epsg_source: "override",

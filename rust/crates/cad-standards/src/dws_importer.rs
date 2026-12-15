@@ -989,33 +989,47 @@ fn entity_matches_where_prop(
     where_prop: &BTreeMap<String, Vec<String>>,
 ) -> bool {
     let common = ent.common();
-    let ent_type = format!("{ent:?}")
-        .split('(')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
     for (k, allowed) in where_prop {
         if allowed.is_empty() {
             continue;
         }
         let kl = k.trim().to_ascii_lowercase();
-        let actual: String = match kl.as_str() {
-            "layer" => common.layer.trim().to_string(),
-            "linetype" => common.linetype.trim().to_string(),
-            "entity_type" | "type" => ent_type.clone(),
-            "color" | "aci" => match common.color {
-                acadrust::types::Color::Index(i) => i.to_string(),
-                acadrust::types::Color::ByLayer => "bylayer".to_string(),
-                acadrust::types::Color::ByBlock => "byblock".to_string(),
-                _ => "other".to_string(),
-            },
+        match kl.as_str() {
+            "layer" => {
+                let actual = common.layer.trim();
+                if !allowed.iter().any(|v| v.trim().eq_ignore_ascii_case(actual)) {
+                    return false;
+                }
+            }
+            "linetype" => {
+                let actual = common.linetype.trim();
+                if !allowed.iter().any(|v| v.trim().eq_ignore_ascii_case(actual)) {
+                    return false;
+                }
+            }
+            "entity_type" | "type" => {
+                // Match canonical DXF type name via `entity_type()` (O(1), zero Debug formatting,
+                // matches POLYLINE / ATTDEF / 3DFACE / ACAD_TABLE cleanly; #5.15).
+                let dxf_ty = ent.entity_type();
+                if !allowed.iter().any(|v| v.trim().eq_ignore_ascii_case(dxf_ty)) {
+                    return false;
+                }
+            }
+            "color" | "aci" => {
+                let actual: String = match common.color {
+                    acadrust::types::Color::Index(i) => i.to_string(),
+                    acadrust::types::Color::ByLayer => "bylayer".to_string(),
+                    acadrust::types::Color::ByBlock => "byblock".to_string(),
+                    _ => "other".to_string(),
+                };
+                if !allowed
+                    .iter()
+                    .any(|v| v.trim().eq_ignore_ascii_case(actual.as_str()))
+                {
+                    return false;
+                }
+            }
             _ => return false,
-        };
-        if !allowed
-            .iter()
-            .any(|v| v.trim().eq_ignore_ascii_case(actual.as_str()))
-        {
-            return false;
         }
     }
     true

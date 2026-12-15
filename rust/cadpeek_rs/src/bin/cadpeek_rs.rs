@@ -706,7 +706,7 @@ AI AGENT NOTES:
         /// Minimum geometric similarity score in [0..1] for --like-bbox (default: 0.85)
         #[arg(long, default_value_t = 0.85)]
         min_score: f64,
-        /// Allow scaled copies (0.5x..2.0x) when matching --like-bbox
+        /// Allow scaled copies (0.25x..4.0x) when matching --like-bbox
         #[arg(long)]
         allow_scale: bool,
         /// Allow mirrored copies when matching --like-bbox
@@ -754,7 +754,7 @@ AI AGENT NOTES:
         /// Minimum geometric similarity score in [0..1] (default: 0.85)
         #[arg(long, default_value_t = 0.85)]
         min_score: f64,
-        /// Allow scaled copies (0.5x..2.0x)
+        /// Allow scaled copies (0.25x..4.0x)
         #[arg(long)]
         allow_scale: bool,
         /// Allow mirrored copies

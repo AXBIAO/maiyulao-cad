@@ -1264,18 +1264,26 @@ fn scene_summary(
         }
         if let Some(arr) = root.get("xref_status").and_then(Value::as_array) {
             for item in arr {
+                // Match real `XrefStatusItem` schema (`found: bool`, `blocked_by_sandbox: bool`,
+                // `block_name`, `raw_xref_path`) as well as legacy `status`/`name`/`path` (#5.13).
+                let not_found = item.get("found").and_then(Value::as_bool) == Some(false);
+                let sandbox_blocked =
+                    item.get("blocked_by_sandbox").and_then(Value::as_bool) == Some(true);
                 let status = item
                     .get("status")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                if status.eq_ignore_ascii_case("blocked")
+                let legacy_missing = status.eq_ignore_ascii_case("blocked")
                     || status.eq_ignore_ascii_case("missing")
-                    || status.eq_ignore_ascii_case("sandbox_blocked")
-                {
+                    || status.eq_ignore_ascii_case("sandbox_blocked");
+                if not_found || sandbox_blocked || legacy_missing {
                     if let Some(name) = item
-                        .get("name")
+                        .get("block_name")
+                        .or_else(|| item.get("raw_xref_path"))
+                        .or_else(|| item.get("name"))
                         .or_else(|| item.get("path"))
                         .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
                     {
                         blocked_xrefs.push(name.to_string());
                     }
@@ -1291,13 +1299,27 @@ fn scene_summary(
                     calibrated_unit_hint = Some(unit_name.to_string());
                 }
             }
+            // Match real `CalibratedScale` schema (`value`, `n_dims`, `spread`, `confidence`)
+            // as well as legacy `median_ratio`/`scale_factor` (#5.13).
             if let Some(r) = cs
-                .get("median_ratio")
+                .get("value")
+                .or_else(|| cs.get("median_ratio"))
                 .or_else(|| cs.get("scale_factor"))
                 .and_then(Value::as_f64)
             {
                 if r.is_finite() && r > 0.0 {
                     median_dim_ratio_from_json = Some(r);
+                }
+            }
+        }
+        if calibrated_unit_hint.is_none() {
+            if let Some(unit_name) = root
+                .get("units")
+                .and_then(|u| u.get("name"))
+                .and_then(Value::as_str)
+            {
+                if !unit_name.is_empty() && !unit_name.eq_ignore_ascii_case("unitless") {
+                    calibrated_unit_hint = Some(unit_name.to_string());
                 }
             }
         }
@@ -1385,7 +1407,17 @@ fn scene_summary(
     // Real signal 1: missing underlays (PDF/DWF/DGN) referenced by UnderlayDefinition objects
     let mut missing_underlays: Vec<String> = Vec::new();
     let host_dir = primary_json
-        .and_then(|v| v.get("file").and_then(Value::as_str))
+        .and_then(|v| {
+            v.get("file")
+                .or_else(|| v.get("inspect").and_then(|i| i.get("file")))
+                .or_else(|| v.get("probe").and_then(|p| p.get("path")))
+                .or_else(|| {
+                    v.get("inspect")
+                        .and_then(|i| i.get("probe"))
+                        .and_then(|p| p.get("path"))
+                })
+                .and_then(Value::as_str)
+        })
         .map(PathBuf::from)
         .and_then(|p| p.parent().map(Path::to_path_buf));
     for ent in doc.entities() {
