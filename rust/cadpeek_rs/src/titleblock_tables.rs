@@ -2233,6 +2233,7 @@ pub(crate) fn extract_title_block_rs(
     );
 
     Some(TitleBlockInfo {
+        attribute_bbox: None,
         source,
         bbox: tb_bbox,
         company,
@@ -2298,7 +2299,7 @@ pub(crate) fn extract_design_notes_rs(
             || native_tables.iter().any(|n| in_box(x, y, n.bbox, table_pad))
             || ole_tables.iter().any(|o| in_box(x, y, o.bbox, table_pad))
             || title_block
-                .map(|tb| in_box(x, y, tb.bbox, table_pad))
+                .map(|tb| in_box(x, y, tb.text_bbox(), table_pad))
                 .unwrap_or(false)
     };
 

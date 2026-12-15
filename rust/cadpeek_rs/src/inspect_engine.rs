@@ -1820,13 +1820,14 @@ fn inspect_with_rows(
             );
             let mut has_upright_tb = false;
             if let Some(ref tb) = z_tb {
-                let pad = ((tb.bbox[2] - tb.bbox[0]).max(tb.bbox[3] - tb.bbox[1]) * 0.05).max(1e-4);
+                let text_bbox = tb.text_bbox();
+                let pad = ((text_bbox[2] - text_bbox[0]).max(text_bbox[3] - text_bbox[1]) * 0.05).max(1e-4);
                 let (mut tb_up, mut tb_tot) = (0usize, 0usize);
                 for &(sx, sy, ang, w) in &angle_samples {
-                    if sx >= tb.bbox[0] - pad
-                        && sx <= tb.bbox[2] + pad
-                        && sy >= tb.bbox[1] - pad
-                        && sy <= tb.bbox[3] + pad
+                    if sx >= text_bbox[0] - pad
+                        && sx <= text_bbox[2] + pad
+                        && sy >= text_bbox[1] - pad
+                        && sy <= text_bbox[3] + pad
                     {
                         tb_tot += w;
                         let mut d = (ang + PI).rem_euclid(TAU) - PI;
@@ -4098,7 +4099,7 @@ pub(crate) fn extract_callout_clusters_from_parts(
         excl_boxes.push(gt.bbox);
     }
     if let Some(tb) = title_block {
-        excl_boxes.push(tb.bbox);
+        excl_boxes.push(tb.text_bbox());
     }
     for dn in design_notes {
         excl_boxes.push(dn.bbox);

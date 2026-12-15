@@ -965,6 +965,7 @@ pub fn extract_protocol_title_block(
     let r2 = |v: f64| (v * 100.0).round() / 100.0;
 
     struct CandidateBlock {
+        attribute_bbox: [f64; 4],
         score: f64,
         bbox: [f64; 4],
         attribs: Vec<JoinedAttrib>,
@@ -1194,6 +1195,7 @@ pub fn extract_protocol_title_block(
             x1 = x1.max(ja.xy.0);
             y1 = y1.max(ja.xy.1);
         }
+        let attribute_bbox = [r2(x0), r2(y0), r2(x1), r2(y1)];
         let ins_area_ratio = if let Some(&(bx0, by0, bx1, by1)) = blk_bboxes.get(&ins.block_name) {
             let base_pt = cad_kernel::block_base_point(doc, &ins.block_name);
             let m = Mat4::from_insert_cell(ins, base_pt, 0, 0, None);
@@ -1235,6 +1237,7 @@ pub fn extract_protocol_title_block(
         let bbox = [r2(x0), r2(y0), r2(x1), r2(y1)];
         if best_cand.as_ref().is_none_or(|b| score > b.score) {
             best_cand = Some(CandidateBlock {
+                attribute_bbox,
                 score,
                 bbox,
                 attribs: joined,
@@ -1456,6 +1459,7 @@ pub fn extract_protocol_title_block(
     };
 
     Some(TitleBlockInfo {
+        attribute_bbox: Some(cand.attribute_bbox),
         source: "attrib_attdef_schema",
         bbox: cand.bbox,
         company,
@@ -2959,6 +2963,7 @@ fn build_tb_from_fields(
     };
 
     Some(TitleBlockInfo {
+        attribute_bbox: None,
         source,
         bbox,
         company,

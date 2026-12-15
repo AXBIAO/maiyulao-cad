@@ -928,6 +928,10 @@ pub struct RejectedTitleField {
 
 #[derive(Serialize, Clone)]
 pub struct TitleBlockInfo {
+    // An attributed INSERT may include the entire sheet border. Keep its
+    // text footprint separate from the public geometry used for framing.
+    #[serde(skip)]
+    pub(crate) attribute_bbox: Option<[f64; 4]>,
     pub source: &'static str,
     pub bbox: [f64; 4],
     pub company: Option<String>,
@@ -948,6 +952,12 @@ pub struct TitleBlockInfo {
     pub title_block_raw_cells: Vec<(String, String)>,
     #[serde(default)]
     pub grid: Vec<Vec<String>>,
+}
+
+impl TitleBlockInfo {
+    pub(crate) fn text_bbox(&self) -> [f64; 4] {
+        self.attribute_bbox.unwrap_or(self.bbox)
+    }
 }
 
 #[derive(Serialize, Clone)]

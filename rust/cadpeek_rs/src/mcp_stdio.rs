@@ -694,7 +694,16 @@ fn validate_mcp_args_against_spec(tool_name: &str, args: &Value) -> Result<(), S
         for arg in spec.args {
             let key = arg.effective_mcp_name();
             if let Some(v) = obj.get(key) {
-                validate_arg_type(key, v, arg.arg_type)?;
+                // Some CLI paths have an inline object schema on the MCP transport.
+                if arg.mcp_schema_json.is_some()
+                    && arg.to_mcp_property_schema()["type"] == "object"
+                {
+                    if !v.is_object() {
+                        return Err(format!("InvalidArgs: argument '{key}' expects an object"));
+                    }
+                } else {
+                    validate_arg_type(key, v, arg.arg_type)?;
+                }
             }
             if arg.name != key {
                 if let Some(v) = obj.get(arg.name) {

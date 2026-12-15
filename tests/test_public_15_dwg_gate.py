@@ -271,6 +271,14 @@ def test_local_blocks_and_paper_schedules_are_discoverable_from_model():
     health = _run_cli("audit", drawing, "--layout", "Model", "--json")["health"]
     codes = {row["code"] for row in health["findings"]}
     assert paper["design_notes_count"] > 0
+    # The title INSERT includes the sheet border. Its full extent must not
+    # hide independent MTEXT inside the border.
+    sheet = _run_cli("inspect", drawing, "--layout", paper["name"], "--json")["inspect"]
+    notes = next(n for n in sheet["design_notes"] if n["header"] == "GENERAL NOTES:")
+    assert notes["line_count"] == 9
+    x0, y0, x1, y1 = sheet["title_block"]["bbox"]
+    nx, ny = notes["bbox"][:2]
+    assert x0 < nx < x1 and y0 < ny < y1
     assert not codes.intersection({"MISSING_XREFS", "MISSING_TITLE_BLOCK", "MISSING_DESIGN_NOTES"})
     assert "ZERO_LENGTH_ENTITIES" in codes
     assert health["paper_title_block_layouts"] == ["ISO A1"]
