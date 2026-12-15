@@ -22,6 +22,20 @@ const TARGET_MAP = {
 
 // Fallback pinned checksums for official releases when GitHub SHA256SUMS.txt cannot be reached directly
 const BUILTIN_SHA256 = {
+  "11.3.1": {
+    "maiyulao-cad-v11.3.1-android-aarch64.tar.gz":
+      "f904e7fd7d049b7ae7fde70245d49c7d3d5dd25756e757e781f2356faf058551",
+    "maiyulao-cad-v11.3.1-darwin-arm64.tar.gz":
+      "75eada5698a24e1d0888af79f92a1d05f4e30b13527b5364c3dfda98456a3698",
+    "maiyulao-cad-v11.3.1-darwin-x86_64.tar.gz":
+      "ceb2a6bb612db0e5b85bde8edef2d8004c59057968b6cdddf08df9176d674a08",
+    "maiyulao-cad-v11.3.1-linux-aarch64.tar.gz":
+      "4e3138b1391447c70fe2b678eaf1ca14a9f34b38cf4193f136fc42ff4531fee7",
+    "maiyulao-cad-v11.3.1-linux-x86_64.tar.gz":
+      "d12e4a7eb5ccd3a5ab0da01088acb72f49f02904f6e4496b4ee59660d3ccc700",
+    "maiyulao-cad-v11.3.1-windows-x86_64.zip":
+      "1a31d6356c8d5c498da5bb859aa0fd7e5d33aaa9f9cd7605cd1843e853d1e4cf",
+  },
   "11.2.1": {
     "maiyulao-cad-v11.2.1-android-aarch64.tar.gz":
       "021656b853206f1ddef0ff63b713420898a37cc78ca0581c9604fe8638deadb8",
