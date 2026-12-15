@@ -1,0 +1,403 @@
+use super::conservation;
+use acadrust::{CadDocument, EntityType};
+
+fn collect_known_handles(doc: &CadDocument) -> std::collections::HashSet<acadrust::Handle> {
+    let mut handles = std::collections::HashSet::new();
+    for h in doc.objects.keys() {
+        if !h.is_null() {
+            handles.insert(*h);
+        }
+    }
+    for br in doc.block_records.iter() {
+        for h in [br.handle, br.block_entity_handle, br.block_end_handle] {
+            if !h.is_null() {
+                handles.insert(h);
+            }
+        }
+        for &eh in &br.entity_handles {
+            if !eh.is_null() {
+                handles.insert(eh);
+            }
+        }
+    }
+    for e in doc.entities() {
+        let h = e.common().handle;
+        if !h.is_null() {
+            handles.insert(h);
+        }
+        if let Some(ins) = cad_kernel::as_insert(e) {
+            for attr in &ins.attributes {
+                if !attr.common.handle.is_null() {
+                    handles.insert(attr.common.handle);
+                }
+            }
+            if let Some(sh) = ins.seqend_handle.filter(|h| !h.is_null()) {
+                handles.insert(sh);
+            }
+        } else {
+            match e {
+                EntityType::Polyline2D(p) => {
+                    for v in &p.vertices {
+                        if !v.handle.is_null() {
+                            handles.insert(v.handle);
+                        }
+                    }
+                    if let Some(sh) = p.seqend_handle.filter(|h| !h.is_null()) {
+                        handles.insert(sh);
+                    }
+                }
+                EntityType::Polyline3D(p) => {
+                    for v in &p.vertices {
+                        if !v.handle.is_null() {
+                            handles.insert(v.handle);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for r in doc.layers.iter() {
+        handles.insert(r.handle);
+    }
+    for r in doc.line_types.iter() {
+        handles.insert(r.handle);
+    }
+    for r in doc.text_styles.iter() {
+        handles.insert(r.handle);
+    }
+    for r in doc.dim_styles.iter() {
+        handles.insert(r.handle);
+    }
+    for r in doc.app_ids.iter() {
+        handles.insert(r.handle);
+    }
+    for r in doc.views.iter() {
+        handles.insert(r.handle);
+    }
+    for r in doc.vports.iter() {
+        handles.insert(r.handle);
+    }
+    for r in doc.ucss.iter() {
+        handles.insert(r.handle);
+    }
+    for th in [
+        doc.layers.handle(),
+        doc.line_types.handle(),
+        doc.text_styles.handle(),
+        doc.dim_styles.handle(),
+        doc.app_ids.handle(),
+        doc.views.handle(),
+        doc.vports.handle(),
+        doc.ucss.handle(),
+        doc.block_records.handle(),
+    ] {
+        if !th.is_null() {
+            handles.insert(th);
+        }
+    }
+    handles.remove(&acadrust::Handle::NULL);
+    handles
+}
+
+fn classify_xdata_diff(
+    owner_label: &str,
+    expected: &acadrust::xdata::ExtendedData,
+    actual: &acadrust::xdata::ExtendedData,
+    known_handles: &std::collections::HashSet<acadrust::Handle>,
+    dangling_zeroed: &mut Vec<String>,
+    live_handle_lost: &mut Vec<String>,
+    other_xdata: &mut usize,
+) {
+    use acadrust::xdata::XDataValue;
+    for rec in expected.records() {
+        let Some(saved) = actual.get_record(&rec.application_name) else {
+            *other_xdata += 1;
+            continue;
+        };
+        if saved == rec {
+            continue;
+        }
+        // Layer `AcCmTransparency` raw 0 (default opaque) canonicalizes to `Transparency::OPAQUE`
+        // (`0x020000FF`) on write while `Layer::transparency` itself is checked explicitly below.
+        if rec
+            .application_name
+            .eq_ignore_ascii_case("AcCmTransparency")
+            && rec.values.as_slice() == [XDataValue::Integer32(0)]
+            && saved.values.as_slice()
+                == [XDataValue::Integer32(
+                    acadrust::types::Transparency::OPAQUE.to_dxf_value(),
+                )]
+        {
+            continue;
+        }
+        if saved.values.len() != rec.values.len() {
+            *other_xdata += 1;
+            continue;
+        }
+        let mut only_zeroed_handles = true;
+        let mut local_dangling: Vec<u64> = Vec::new();
+        let mut local_live: Vec<u64> = Vec::new();
+        for (a, b) in rec.values.iter().zip(&saved.values) {
+            if a == b {
+                continue;
+            }
+            match (a, b) {
+                (XDataValue::Handle(h_exp), XDataValue::Handle(h_act))
+                    if !h_exp.is_null() && h_act.is_null() =>
+                {
+                    if known_handles.contains(h_exp) {
+                        local_live.push(h_exp.value());
+                    } else {
+                        local_dangling.push(h_exp.value());
+                    }
+                }
+                _ => {
+                    only_zeroed_handles = false;
+                    break;
+                }
+            }
+        }
+        if only_zeroed_handles && (!local_dangling.is_empty() || !local_live.is_empty()) {
+            for h in local_dangling {
+                dangling_zeroed.push(format!("{owner_label} {} 0x{h:X}->0", rec.application_name));
+            }
+            for h in local_live {
+                live_handle_lost.push(format!("{owner_label} {} 0x{h:X}->0", rec.application_name));
+            }
+        } else {
+            *other_xdata += 1;
+        }
+    }
+}
+
+/// Compare the document after intentional changes with a fresh, uncached read.
+/// Do not use entity counts alone: losing XDATA can leave counts unchanged.
+pub(crate) fn writeback_differences(expected: &CadDocument, actual: &CadDocument) -> Vec<String> {
+    let mut issues = Vec::new();
+    let known_handles = collect_known_handles(expected);
+    if expected.version != actual.version {
+        issues.push(format!(
+            "version({:?}->{:?})",
+            expected.version, actual.version
+        ));
+    }
+    if expected.header.insertion_units != actual.header.insertion_units {
+        issues.push("insertion_units".into());
+    }
+    let layouts = crate::collect_layouts(actual);
+    if crate::collect_layouts(expected).iter().any(|(name, _)| {
+        !layouts
+            .iter()
+            .any(|(out, _)| out.eq_ignore_ascii_case(name))
+    }) {
+        issues.push("layouts".into());
+    }
+    let mut layers_missing = 0usize;
+    let mut layers_changed = 0usize;
+    for l in expected.layers.iter() {
+        let Some(saved) = actual.layers.get(&l.name) else {
+            layers_missing += 1;
+            continue;
+        };
+        if l.is_frozen() != saved.is_frozen()
+            || l.is_off() != saved.is_off()
+            || l.is_locked() != saved.is_locked()
+            || l.is_plottable != saved.is_plottable
+            || l.color != saved.color
+            || l.transparency != saved.transparency
+        {
+            layers_changed += 1;
+        }
+    }
+    if layers_missing > 0 {
+        issues.push("layers".into());
+    }
+    if layers_changed > 0 {
+        issues.push(format!("layer_props({layers_changed})"));
+    }
+    if expected
+        .app_ids
+        .iter()
+        .any(|a| !actual.app_ids.contains(&a.name))
+    {
+        issues.push("appids".into());
+    }
+    if expected
+        .dim_styles
+        .iter()
+        .any(|s| !actual.dim_styles.contains(&s.name))
+    {
+        issues.push("dim_styles".into());
+    }
+    let mut blocks = 0usize;
+    let mut xrefs = 0usize;
+    let mut block_content = conservation::Changes::default();
+    for br in expected.block_records.iter() {
+        let Some(saved) = actual.block_records.get(&br.name) else {
+            blocks += 1;
+            continue;
+        };
+        if br.handle != saved.handle
+            || br.entity_handles != saved.entity_handles
+            || !conservation::near(br.base_point, saved.base_point)
+        {
+            block_content.record(br.handle);
+        }
+        if br.xref_path != saved.xref_path
+            || br.flags.is_xref != saved.flags.is_xref
+            || br.flags.is_xref_overlay != saved.flags.is_xref_overlay
+        {
+            xrefs += 1;
+        }
+    }
+    block_content.report("block_content", &mut issues);
+    let mut extra = conservation::Changes::default();
+    for e in actual.entities() {
+        if expected.get_entity(e.common().handle).is_none() {
+            extra.record(e.common().handle);
+        }
+    }
+    extra.report("unexpected_entities", &mut issues);
+    let mut missing = conservation::Changes::default();
+    let mut common = conservation::Changes::default();
+    let mut geometry = conservation::Changes::default();
+    let mut attributes = conservation::Changes::default();
+    let mut dangling_xdata: Vec<String> = Vec::new();
+    let mut live_xdata_lost: Vec<String> = Vec::new();
+    let mut other_xdata = 0usize;
+    let mut dstyle = 0usize;
+    for e in expected.entities() {
+        let handle = e.common().handle;
+        let Some(saved) = actual.get_entity(handle) else {
+            missing.record(handle);
+            continue;
+        };
+        if crate::dxftype_name(e) != crate::dxftype_name(saved)
+            || !conservation::same_common(e.common(), saved.common())
+        {
+            common.record(handle);
+        }
+        if !conservation::same_payload(e, saved) {
+            geometry.record(handle);
+        }
+        if !conservation::same_attributes(e, saved) {
+            attributes.record(handle);
+        }
+        classify_xdata_diff(
+            &format!("entity {:X}", handle.value()),
+            &e.common().extended_data,
+            &saved.common().extended_data,
+            &known_handles,
+            &mut dangling_xdata,
+            &mut live_xdata_lost,
+            &mut other_xdata,
+        );
+        if let (Some(a), Some(b)) = (cad_kernel::as_insert(e), cad_kernel::as_insert(saved)) {
+            for attr_a in &a.attributes {
+                if attr_a.common.extended_data.is_empty() {
+                    continue;
+                }
+                let matched_b = b
+                    .attributes
+                    .iter()
+                    .find(|x| x.common.handle == attr_a.common.handle);
+                if let Some(attr_b) = matched_b {
+                    classify_xdata_diff(
+                        &format!("attrib {:X}", attr_a.common.handle.value()),
+                        &attr_a.common.extended_data,
+                        &attr_b.common.extended_data,
+                        &known_handles,
+                        &mut dangling_xdata,
+                        &mut live_xdata_lost,
+                        &mut other_xdata,
+                    );
+                } else {
+                    other_xdata += 1;
+                }
+            }
+        }
+        if let (EntityType::Dimension(a), EntityType::Dimension(b)) = (e, saved) {
+            if a.base().style_name != b.base().style_name
+                || crate::dimensions_scale::resolve_dim_style_overrides(expected, a)
+                    != crate::dimensions_scale::resolve_dim_style_overrides(actual, b)
+            {
+                dstyle += 1;
+            }
+        }
+    }
+    missing.report("missing_entities", &mut issues);
+    common.report("entity_properties", &mut issues);
+    geometry.report("entity_geometry", &mut issues);
+    attributes.report("entity_attributes", &mut issues);
+    let actual_known_handles = collect_known_handles(actual);
+    let mut obj_xdata_keys: Vec<acadrust::Handle> = expected.object_xdata.keys().copied().collect();
+    obj_xdata_keys.sort_by_key(|h| h.value());
+    for h in obj_xdata_keys {
+        if !actual_known_handles.contains(&h) {
+            continue;
+        }
+        let Some(exp_xd) = expected.object_xdata.get(&h) else {
+            continue;
+        };
+        if exp_xd.is_empty() {
+            continue;
+        }
+        let empty = acadrust::xdata::ExtendedData::default();
+        let act_xd = actual.object_xdata.get(&h).unwrap_or(&empty);
+        classify_xdata_diff(
+            &format!("object {:X}", h.value()),
+            exp_xd,
+            act_xd,
+            &known_handles,
+            &mut dangling_xdata,
+            &mut live_xdata_lost,
+            &mut other_xdata,
+        );
+    }
+    let mut objects_missing = 0usize;
+    for (h, obj) in crate::iter_object_entries_deterministic(expected) {
+        if expected.is_unwritten_object(obj) {
+            continue;
+        }
+        if !actual.objects.contains_key(&h) {
+            objects_missing += 1;
+        }
+    }
+    for (name, count) in [
+        ("blocks", blocks),
+        ("xrefs", xrefs),
+        ("objects", objects_missing),
+        ("xdata", other_xdata),
+        ("dstyle", dstyle),
+    ] {
+        if count > 0 {
+            issues.push(format!("{name}({count})"));
+        }
+    }
+    if !live_xdata_lost.is_empty() {
+        let sample = live_xdata_lost
+            .iter()
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("; ");
+        issues.push(format!(
+            "xdata_live_handle_lost({}: {sample})",
+            live_xdata_lost.len()
+        ));
+    }
+    if !dangling_xdata.is_empty() {
+        let sample = dangling_xdata
+            .iter()
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("; ");
+        issues.push(format!(
+            "xdata_dangling_handle_zeroed({}: {sample})",
+            dangling_xdata.len()
+        ));
+    }
+    issues
+}
