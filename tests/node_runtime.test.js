@@ -248,12 +248,25 @@ test("postinstall covers Win7 SHA-256 target and rejects tampered downloads fail
     "subjectAltName=IP:127.0.0.1",
   ], { stdio: "ignore" });
 
+  const pkgVer = require("../package.json").version;
+  const zeroSum = "0".repeat(64);
+  const mockSumsBody = [
+    `${zeroSum}  maiyulao-cad-v${pkgVer}-linux-x86_64.tar.gz`,
+    `${zeroSum}  maiyulao-cad-v${pkgVer}-windows-x86_64-win7.zip`,
+    "",
+  ].join("\n");
+
   const server = https.createServer(
     {
       key: fs.readFileSync(keyPath),
       cert: fs.readFileSync(certPath),
     },
     (req, res) => {
+      if (req.url && req.url.endsWith("/SHA256SUMS.txt")) {
+        res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end(mockSumsBody);
+        return;
+      }
       res.writeHead(200, { "Content-Type": "application/octet-stream" });
       res.end(Buffer.from("TAMPERED_MALICIOUS_PAYLOAD_" + req.url));
     }
