@@ -472,7 +472,13 @@ impl RequestContext {
 }
 
 mod output;
+mod policy;
 mod runtime;
+
+pub use policy::{
+    build_mcp_contract_schema, enrich_command_cli_schema, enrich_top_cli_schema,
+    validate_workspace_arg, McpServerConfig, OutputTargetKind,
+};
 
 fn mcp_worker_count() -> usize {
     if let Ok(raw) = std::env::var("CADPEEK_MCP_WORKERS") {
@@ -486,12 +492,26 @@ fn mcp_worker_count() -> usize {
     cores.clamp(2, 4)
 }
 
+pub fn run_mcp_stdio_with_rw_config<R: BufRead, W: Write + Send>(
+    reader: &mut R,
+    writer: &mut W,
+    config: McpServerConfig,
+) -> Result<(), String> {
+    let profile = config.profile.clone();
+    runtime::serve(
+        reader,
+        writer,
+        &profile,
+        std::sync::Arc::new(runtime::Server::with_config(config)),
+    )
+}
+
 pub fn run_mcp_stdio_with_rw_profile<R: BufRead, W: Write + Send>(
     reader: &mut R,
     writer: &mut W,
     profile: &str,
 ) -> Result<(), String> {
-    runtime::serve(reader, writer, profile, Default::default())
+    run_mcp_stdio_with_rw_config(reader, writer, McpServerConfig::with_profile(profile))
 }
 
 pub fn run_mcp_stdio_with_rw<R: BufRead, W: Write + Send>(
@@ -499,6 +519,11 @@ pub fn run_mcp_stdio_with_rw<R: BufRead, W: Write + Send>(
     writer: &mut W,
 ) -> Result<(), String> {
     run_mcp_stdio_with_rw_profile(reader, writer, "core")
+}
+
+/// Run the blocking JSON-RPC 2.0 `stdio` MCP server loop with explicit security & profile configuration.
+pub fn run_mcp_stdio_with_config(config: McpServerConfig) -> Result<(), String> {
+    runtime::stdio_with_config(config)
 }
 
 /// Run the blocking JSON-RPC 2.0 `stdio` MCP server loop with the given tool profile.
@@ -527,6 +552,12 @@ pub fn handle_mcp_message(raw_line: &str) -> Option<String> {
 ///
 /// Notifications (missing `id` or `notifications/*` methods) return `None` per JSON-RPC 2.0.
 pub fn handle_mcp_message_with_profile(raw_line: &str, profile: &str) -> Option<String> {
+    let config = McpServerConfig::with_profile(profile);
+    handle_mcp_message_with_config(raw_line, &config)
+}
+
+/// Process a single JSON-RPC 2.0 message under an explicit [`McpServerConfig`].
+pub fn handle_mcp_message_with_config(raw_line: &str, config: &McpServerConfig) -> Option<String> {
     let cleaned = strip_optional_utf8_bom(raw_line.trim_start());
     let req: Value = match serde_json::from_str(cleaned) {
         Ok(v) => v,
@@ -539,10 +570,14 @@ pub fn handle_mcp_message_with_profile(raw_line: &str, profile: &str) -> Option<
         }
     };
 
-    handle_request(&req, profile)
+    handle_request_with_config(&req, &config.profile, config)
 }
 
-fn handle_request(req: &Value, profile: &str) -> Option<String> {
+fn handle_request_with_config(
+    req: &Value,
+    profile: &str,
+    config: &McpServerConfig,
+) -> Option<String> {
     let Some(obj) = req.as_object() else {
         return Some(jsonrpc_error(
             Value::Null,
@@ -600,7 +635,7 @@ fn handle_request(req: &Value, profile: &str) -> Option<String> {
         )),
         "tools/call" => {
             let budget = Default::default();
-            let body = handle_tools_call(&id, params, &budget)
+            let body = handle_tools_call(&id, params, &budget, config)
                 .map(|(text, _permit)| text)
                 .unwrap_or_else(|| runtime::output_exceeded(&id));
             Some(body)
@@ -683,7 +718,10 @@ fn is_known_mcp_tool(name: &str) -> bool {
 }
 
 fn handle_tools_call(
-    id: &Value, params: Option<&Value>, budget: &std::sync::Arc<output::Budget>,
+    id: &Value,
+    params: Option<&Value>,
+    budget: &std::sync::Arc<output::Budget>,
+    config: &McpServerConfig,
 ) -> Option<(String, Option<output::Permit>)> {
     let (tool_name, args) = match check_call(params) {
         Ok(call) => call,
@@ -698,7 +736,7 @@ fn handle_tools_call(
     let empty_args = Value::Object(serde_json::Map::new());
     let args = args.unwrap_or(&empty_args);
 
-    let outcome = catch_unwind(AssertUnwindSafe(|| dispatch_tool(tool_name, args)));
+    let outcome = catch_unwind(AssertUnwindSafe(|| dispatch_tool(tool_name, args, config)));
     if request_cancelled() {
         return None;
     }
@@ -764,6 +802,7 @@ fn validate_mcp_args_against_spec(tool_name: &str, args: &Value) -> Result<(), S
         validate_arg_type("allow_external_xrefs", v, ArgType::Boolean)?;
     }
     for (k, ty) in [
+        ("overwrite", ArgType::Boolean),
         ("line_faces", ArgType::Boolean),
         ("mixed_faces", ArgType::Boolean),
         ("include_vertices", ArgType::Boolean),
@@ -810,35 +849,40 @@ fn validate_mcp_args_against_spec(tool_name: &str, args: &Value) -> Result<(), S
     Ok(())
 }
 
-fn dispatch_tool(name: &str, args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
+fn dispatch_tool(
+    name: &str,
+    args: &Value,
+    config: &McpServerConfig,
+) -> Result<(Value, Option<Vec<u8>>), String> {
     validate_mcp_args_against_spec(name, args)?;
-    let allow_ext = opt_bool(args, "allow_external_xrefs", false);
+    let allow_ext =
+        policy::resolve_effective_allow_external_xrefs(args, config.allow_external_xrefs)?;
     let _xref_guard = crate::fidelity_ext::enter_allow_external_xrefs(allow_ext);
     match name {
         // 7 orthogonal core tools
-        "cad_inspect" => tool_cad_inspect(args).map(|v| (v, None)),
+        "cad_inspect" => tool_cad_inspect(args, config).map(|v| (v, None)),
         "cad_query" => tool_cad_query(args).map(|v| (v, None)),
         "cad_match_symbol" => tool_cad_match_symbol(args).map(|v| (v, None)),
         "cad_axes" => tool_cad_axes(args).map(|v| (v, None)),
         "cad_cross_check" => tool_cad_cross_check(args).map(|v| (v, None)),
         "cad_overlay_check" => tool_cad_overlay_check(args).map(|v| (v, None)),
         "cad_pmi" => tool_cad_pmi(args).map(|v| (v, None)),
-        "cad_measure" => tool_cad_measure(args).map(|v| (v, None)),
-        "cad_render" => tool_cad_render(args),
+        "cad_measure" => tool_cad_measure(args, config).map(|v| (v, None)),
+        "cad_render" => tool_cad_render(args, config),
         "cad_audit" => tool_cad_audit(args).map(|v| (v, None)),
-        "cad_diff" => tool_cad_diff(args).map(|v| (v, None)),
-        "cad_annotate" => tool_cad_annotate(args).map(|v| (v, None)),
+        "cad_diff" => tool_cad_diff(args, config).map(|v| (v, None)),
+        "cad_annotate" => tool_cad_annotate(args, config).map(|v| (v, None)),
         // Legacy aliases (always supported regardless of profile)
         "cad_search" => tool_cad_search(args).map(|v| (v, None)),
-        "cad_stats" => tool_cad_stats(args).map(|v| (v, None)),
+        "cad_stats" => tool_cad_stats(args, config).map(|v| (v, None)),
         "cad_loops" => tool_cad_loops(args).map(|v| (v, None)),
-        "cad_crop" => tool_cad_crop(args),
-        "cad_svg" => tool_cad_svg(args).map(|v| (v, None)),
-        "cad_pdf" => tool_cad_pdf(args).map(|v| (v, None)),
-        "cad_frames" => tool_cad_frames(args).map(|v| (v, None)),
+        "cad_crop" => tool_cad_crop(args, config),
+        "cad_svg" => tool_cad_svg(args, config).map(|v| (v, None)),
+        "cad_pdf" => tool_cad_pdf(args, config).map(|v| (v, None)),
+        "cad_frames" => tool_cad_frames(args, config).map(|v| (v, None)),
         "cad_health" => tool_cad_health(args).map(|v| (v, None)),
-        "cad_tile" => tool_cad_tile(args).map(|v| (v, None)),
-        "cad_batch" => tool_cad_batch(args).map(|v| (v, None)),
+        "cad_tile" => tool_cad_tile(args, config).map(|v| (v, None)),
+        "cad_batch" => tool_cad_batch(args, config).map(|v| (v, None)),
         _ => Err(format!("UnknownTool: '{name}'")),
     }
 }
@@ -1153,7 +1197,7 @@ fn resolve_catalog_dir_for_query(dir_str: &str) -> String {
 
 
 
-fn tool_cad_inspect(args: &Value) -> Result<Value, String> {
+fn tool_cad_inspect(args: &Value, config: &McpServerConfig) -> Result<Value, String> {
     let file = req_str(args, "file")?;
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
@@ -1193,6 +1237,12 @@ fn tool_cad_inspect(args: &Value) -> Result<Value, String> {
         let out_dir = opt_str(args, "out")
             .or_else(|| opt_str(args, "out_dir"))
             .unwrap_or(&default_out);
+        policy::validate_mcp_output_path(
+            out_dir,
+            OutputTargetKind::Directory,
+            &[file],
+            config,
+        )?;
         let recursive = opt_bool(args, "recursive", true);
         let max_files = args
             .get("max_files")
@@ -1576,6 +1626,7 @@ fn tool_cad_query_inner(args: &Value, mut types: Vec<String>, is_instances: bool
 fn run_stats_or_instances_tool(
     args: &Value,
     default_limit: usize,
+    config: &McpServerConfig,
 ) -> Result<Value, String> {
     let file = req_str(args, "file")?;
     let layout = opt_str(args, "layout").unwrap_or("auto");
@@ -1592,6 +1643,9 @@ fn run_stats_or_instances_tool(
     let unit = opt_str(args, "unit");
     let scale = args.get("scale").and_then(|v| v.as_f64());
     let csv_dir = opt_str(args, "csv_dir");
+    if let Some(dir) = csv_dir {
+        policy::validate_mcp_output_path(dir, OutputTargetKind::Directory, &[file], config)?;
+    }
     let include_nonplot_layers = opt_bool(args, "include_nonplot_layers", false);
     let include_occluded = opt_bool(args, "include_occluded", false);
     let gap_tol = args.get("gap_tol").and_then(|v| v.as_f64());
@@ -1677,8 +1731,8 @@ fn run_stats_or_instances_tool(
     Ok(val)
 }
 
-fn tool_cad_stats(args: &Value) -> Result<Value, String> {
-    run_stats_or_instances_tool(args, 500)
+fn tool_cad_stats(args: &Value, config: &McpServerConfig) -> Result<Value, String> {
+    run_stats_or_instances_tool(args, 500, config)
 }
 
 fn tool_cad_loops(args: &Value) -> Result<Value, String> {
@@ -1758,12 +1812,16 @@ fn tool_cad_loops(args: &Value) -> Result<Value, String> {
     serde_json::to_value(&res).map_err(|e| format!("Failed serializing loops result: {e}"))
 }
 
-fn tool_cad_measure(args: &Value) -> Result<Value, String> {
+fn tool_cad_measure(args: &Value, config: &McpServerConfig) -> Result<Value, String> {
     let file = req_str(args, "file")?;
-    crate::with_measure_snapshot(file, || measure_with_context(args, file))
+    crate::with_measure_snapshot(file, || measure_with_context(args, file, config))
 }
 
-fn measure_with_context(args: &Value, file: &str) -> Result<Value, String> {
+fn measure_with_context(
+    args: &Value,
+    file: &str,
+    config: &McpServerConfig,
+) -> Result<Value, String> {
     let only = opt_str(args, "only");
     if args.get("only").is_some() && (only.is_none()
         || ["loops","instances","line_faces","mixed_faces"].iter().any(|k| opt_bool(args, k, false))
@@ -1820,7 +1878,7 @@ fn measure_with_context(args: &Value, file: &str) -> Result<Value, String> {
     } else if opt_bool(&eff_args, "loops", false) {
         tool_cad_loops(&eff_args)?
     } else {
-        run_stats_or_instances_tool(&eff_args, 200)?
+        run_stats_or_instances_tool(&eff_args, 200, config)?
     };
 
     v7_bridge::finalize_measure_json(
@@ -1911,7 +1969,10 @@ fn parse_revcloud_boxes_from_json(val: &Value) -> Vec<(f64, f64, f64, f64, [u8; 
     out
 }
 
-fn tool_cad_crop(args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
+fn tool_cad_crop(
+    args: &Value,
+    config: &McpServerConfig,
+) -> Result<(Value, Option<Vec<u8>>), String> {
     let file = req_str(args, "file")?;
     let out = req_str(args, "out")?;
     let layout = opt_str(args, "layout").unwrap_or("auto");
@@ -1925,7 +1986,15 @@ fn tool_cad_crop(args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
     let grid = opt_bool(args, "grid", false);
     let split_frames = opt_bool(args, "split_frames", false);
     let labels_json = opt_str(args, "labels_json");
+    let overwrite = opt_bool(args, "overwrite", false);
     let return_base64 = opt_bool(args, "return_base64", false);
+
+    let out_kind = if split_frames {
+        OutputTargetKind::Directory
+    } else {
+        OutputTargetKind::File
+    };
+    policy::validate_mcp_output_path(out, out_kind, &[file], config)?;
 
     if split_frames {
         let res = split_frames_export_with_shx_rs(
@@ -1958,14 +2027,20 @@ fn tool_cad_crop(args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
             }
         } else {
             let p = Path::new(lj);
+            let mut is_explicit_revcloud_input = false;
             if p.is_file() {
                 if let Ok(raw) = fs::read_to_string(p) {
                     if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
                         revclouds = parse_revcloud_boxes_from_json(&parsed);
+                        if !revclouds.is_empty() {
+                            is_explicit_revcloud_input = true;
+                        }
                     }
                 }
             }
-            if revclouds.is_empty() {
+            if !is_explicit_revcloud_input {
+                policy::validate_mcp_output_path(lj, OutputTargetKind::File, &[file], config)?;
+                policy::check_labels_json_overwrite(lj, overwrite, &config.startup_cwd)?;
                 labels_out_path = Some(lj);
             }
         }
@@ -2023,9 +2098,10 @@ fn tool_cad_crop(args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
     Ok((val, img_bytes))
 }
 
-fn tool_cad_svg(args: &Value) -> Result<Value, String> {
+fn tool_cad_svg(args: &Value, config: &McpServerConfig) -> Result<Value, String> {
     let file = req_str(args, "file")?;
     let out = req_str(args, "out")?;
+    policy::validate_mcp_output_path(out, OutputTargetKind::File, &[file], config)?;
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
     let theme = opt_str(args, "theme").unwrap_or("color");
@@ -2053,7 +2129,7 @@ fn tool_cad_svg(args: &Value) -> Result<Value, String> {
     serde_json::to_value(&res).map_err(|e| format!("Failed serializing SVG result: {e}"))
 }
 
-fn tool_cad_pdf(args: &Value) -> Result<Value, String> {
+fn tool_cad_pdf(args: &Value, config: &McpServerConfig) -> Result<Value, String> {
     let file = req_str(args, "file")?;
     let out = req_str(args, "out")?;
     let layout = opt_str(args, "layout").unwrap_or("auto");
@@ -2063,6 +2139,12 @@ fn tool_cad_pdf(args: &Value) -> Result<Value, String> {
     let grid = opt_bool(args, "grid", false);
     let font = opt_str(args, "font");
     let split_frames = opt_bool(args, "split_frames", false);
+    let out_kind = if split_frames {
+        OutputTargetKind::Directory
+    } else {
+        OutputTargetKind::File
+    };
+    policy::validate_mcp_output_path(out, out_kind, &[file], config)?;
     let mut layers = opt_string_list(args, "layers");
     if layers.is_empty() {
         layers = opt_string_list(args, "layer");
@@ -2095,8 +2177,11 @@ fn tool_cad_pdf(args: &Value) -> Result<Value, String> {
     serde_json::to_value(&res).map_err(|e| format!("Failed serializing PDF result: {e}"))
 }
 
-fn tool_cad_render(args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
-    if args.get("stb_layers").is_some() && !opt_bool(args, "plot", false) {
+fn tool_cad_render(
+    args: &Value,
+    config: &McpServerConfig,
+) -> Result<(Value, Option<Vec<u8>>), String> {
+    if args.get("stb_layers").filter(|v| !v.is_null()).is_some() && !opt_bool(args, "plot", false) {
         return Err("InvalidArgs: stb_layers requires plot".into());
     }
     if opt_bool(args, "plot", false)
@@ -2104,15 +2189,17 @@ fn tool_cad_render(args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
             || ["preview", "tiles", "split_frames"]
                 .iter()
                 .any(|k| opt_bool(args, k, false))
-            || args.get("source").is_some()
-            || args.get("export_cad_dir").is_some())
+            || args.get("source").filter(|v| !v.is_null()).is_some()
+            || args.get("export_cad_dir").filter(|v| !v.is_null()).is_some())
     {
         return Err("InvalidArgs: plot requires full layout PDF output".into());
     }
     let file = req_str(args, "file")?;
-    if args.get("source").is_some() {
+    if args.get("source").filter(|v| !v.is_null()).is_some() {
+        let out = req_str(args, "out")?;
+        policy::validate_mcp_output_path(out, OutputTargetKind::File, &[file], config)?;
         let result = source_action(args, crate::scene_ir::source::Action::Render {
-            out: req_str(args,"out")?, max_px: opt_u32(args,"max_px",1200),
+            out, max_px: opt_u32(args,"max_px",1200),
         })?;
         return Ok((result,None));
     }
@@ -2124,6 +2211,7 @@ fn tool_cad_render(args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
 
     let (mut val, img_bytes) = if opt_bool(args, "preview", false) {
         let out = req_str(args, "out")?;
+        policy::validate_mcp_output_path(out, OutputTargetKind::File, &[file], config)?;
         let res = crate::rich_ir::explode_bridge::extract_dwg_preview_file(file, out)?;
         (
             serde_json::to_value(&res).map_err(|e| format!("SerializeError: {e}"))?,
@@ -2133,7 +2221,7 @@ fn tool_cad_render(args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
         let out_dir = opt_str(args, "out")
             .or_else(|| opt_str(args, "out_dir"))
             .ok_or_else(|| "InvalidArgs: missing required string argument 'out'".to_string())?;
-        (run_tile_tool_with_out(args, out_dir)?, None)
+        (run_tile_tool_with_out(args, out_dir, config)?, None)
     } else if let Some(export_cad_dir) = opt_str(args, "export_cad_dir") {
         let layout = opt_str(args, "layout").unwrap_or("auto");
         let no_rotate = opt_bool(args, "no_rotate", false);
@@ -2147,6 +2235,13 @@ fn tool_cad_render(args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
             .or_else(|| if split_frames && !out_is_pdf { out } else { None });
         let exp_pdf = opt_str(args, "export_pdf")
             .or_else(|| if out_is_pdf { out } else { None });
+        policy::validate_mcp_output_path(export_cad_dir, OutputTargetKind::Directory, &[file], config)?;
+        if let Some(d) = exp_dir {
+            policy::validate_mcp_output_path(d, OutputTargetKind::Directory, &[file], config)?;
+        }
+        if let Some(p) = exp_pdf {
+            policy::validate_mcp_output_path(p, OutputTargetKind::File, &[file], config)?;
+        }
         let cad_format = opt_str(args, "cad_format").unwrap_or("dwg");
         let theme = opt_str(args, "theme").unwrap_or("color");
         let max_px = opt_u32(args, "max_px", 1200).clamp(8, 4096);
@@ -2188,6 +2283,7 @@ fn tool_cad_render(args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
                 );
             }
             Some("glb") => {
+                policy::validate_mcp_output_path(out, OutputTargetKind::File, &[file], config)?;
                 let chord_tol = args.get("chord_tol").and_then(|v| v.as_f64());
                 let close_gaps = args.get("close_gaps").and_then(|v| v.as_f64());
                 let res = crate::rich_ir::explode_bridge::export_document_glb_file(
@@ -2201,8 +2297,8 @@ fn tool_cad_render(args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
                     None,
                 )
             }
-            Some("pdf") => (tool_cad_pdf(args)?, None),
-            Some("svg") => (tool_cad_svg(args)?, None),
+            Some("pdf") => (tool_cad_pdf(args, config)?, None),
+            Some("svg") => (tool_cad_svg(args, config)?, None),
             _ => {
                 // Honor an explicit raster format: rewrite the output
                 // extension so it matches the encoded bytes instead of
@@ -2215,12 +2311,13 @@ fn tool_cad_render(args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
                         );
                     }
                     Some(format) => {
+                        policy::validate_mcp_output_path(out, OutputTargetKind::File, &[file], config)?;
                         let resolved = resolve_raster_out_path(out, Some(format))?;
                         let mut adjusted = args.clone();
                         adjusted["out"] = json!(resolved);
-                        tool_cad_crop(&adjusted)?
+                        tool_cad_crop(&adjusted, config)?
                     }
-                    None => tool_cad_crop(args)?,
+                    None => tool_cad_crop(args, config)?,
                 }
             }
         }
@@ -2235,7 +2332,7 @@ fn tool_cad_render(args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
     Ok((val, img_bytes))
 }
 
-fn tool_cad_frames(args: &Value) -> Result<Value, String> {
+fn tool_cad_frames(args: &Value, config: &McpServerConfig) -> Result<Value, String> {
     let file = req_str(args, "file")?;
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
@@ -2246,6 +2343,16 @@ fn tool_cad_frames(args: &Value) -> Result<Value, String> {
     let theme = opt_str(args, "theme").unwrap_or("color");
     let max_px = opt_u32(args, "max_px", 980);
     let max_kb = opt_usize(args, "max_kb", 98);
+
+    if let Some(d) = export_dir {
+        policy::validate_mcp_output_path(d, OutputTargetKind::Directory, &[file], config)?;
+    }
+    if let Some(p) = export_pdf {
+        policy::validate_mcp_output_path(p, OutputTargetKind::File, &[file], config)?;
+    }
+    if let Some(d) = export_cad_dir {
+        policy::validate_mcp_output_path(d, OutputTargetKind::Directory, &[file], config)?;
+    }
 
     if export_dir.is_none() && export_pdf.is_none() && export_cad_dir.is_none() {
         let res = detect_frames_rs(file, layout, !no_rotate)?;
@@ -2270,9 +2377,10 @@ fn tool_cad_frames(args: &Value) -> Result<Value, String> {
     }
 }
 
-fn tool_cad_batch(args: &Value) -> Result<Value, String> {
+fn tool_cad_batch(args: &Value, config: &McpServerConfig) -> Result<Value, String> {
     let input_dir = req_str(args, "input_dir")?;
     let out_dir = req_str(args, "out_dir")?;
+    policy::validate_mcp_output_path(out_dir, OutputTargetKind::Directory, &[input_dir], config)?;
     let recursive = opt_bool(args, "recursive", true);
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
@@ -2598,7 +2706,7 @@ fn tool_cad_pmi(args: &Value) -> Result<Value, String> {
     Ok(val)
 }
 
-fn tool_cad_diff(args: &Value) -> Result<Value, String> {
+fn tool_cad_diff(args: &Value, config: &McpServerConfig) -> Result<Value, String> {
     let file_a = req_str(args, "file_a")?;
     let file_b = req_str(args, "file_b")?;
     let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
@@ -2611,6 +2719,9 @@ fn tool_cad_diff(args: &Value) -> Result<Value, String> {
     let out = opt_str(args, "out");
     let jpg = opt_str(args, "jpg");
     let pdf = opt_str(args, "pdf");
+    for p in [out, jpg, pdf].into_iter().flatten() {
+        policy::validate_mcp_output_path(p, OutputTargetKind::File, &[file_a, file_b], config)?;
+    }
     let theme = opt_str(args, "theme").unwrap_or("color");
     let (_, val) = crate::command_dispatch::execute_diff(crate::command_dispatch::DiffRequest {
         file_a,
@@ -2632,8 +2743,13 @@ fn tool_cad_diff(args: &Value) -> Result<Value, String> {
     Ok(val)
 }
 
-fn run_tile_tool_with_out(args: &Value, out_dir: &str) -> Result<Value, String> {
+fn run_tile_tool_with_out(
+    args: &Value,
+    out_dir: &str,
+    config: &McpServerConfig,
+) -> Result<Value, String> {
     let file = req_str(args, "file")?;
+    policy::validate_mcp_output_path(out_dir, OutputTargetKind::Directory, &[file], config)?;
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
     let theme = opt_str(args, "theme").unwrap_or("color");
@@ -2690,11 +2806,11 @@ fn run_tile_tool_with_out(args: &Value, out_dir: &str) -> Result<Value, String> 
     serde_json::to_value(&res).map_err(|e| format!("Failed serializing tile result: {e}"))
 }
 
-fn tool_cad_tile(args: &Value) -> Result<Value, String> {
+fn tool_cad_tile(args: &Value, config: &McpServerConfig) -> Result<Value, String> {
     let out_dir = opt_str(args, "out_dir")
         .or_else(|| opt_str(args, "out"))
         .ok_or_else(|| "InvalidArgs: missing required string argument 'out_dir'".to_string())?;
-    run_tile_tool_with_out(args, out_dir)
+    run_tile_tool_with_out(args, out_dir, config)
 }
 
 fn tool_cad_health(args: &Value) -> Result<Value, String> {
@@ -2723,21 +2839,27 @@ fn parse_annotations_value(val: &Value) -> Result<Vec<ReviewAnnotation>, String>
         .map_err(|e| format!("InvalidArgs: invalid review annotation schema: {e}"))
 }
 
-fn tool_cad_annotate(args: &Value) -> Result<Value, String> {
+fn tool_cad_annotate(args: &Value, config: &McpServerConfig) -> Result<Value, String> {
     let out = req_str(args, "out")?;
-    if let Some(spec) = args.get("create") {
-        if args.as_object().is_none_or(|obj| obj.len() != 2) {
+    let non_null_count = args
+        .as_object()
+        .map(|obj| obj.iter().filter(|(_, v)| !v.is_null()).count());
+    if let Some(spec) = args.get("create").filter(|v| !v.is_null()) {
+        if non_null_count != Some(2) {
             return Err("InvalidArgs: create accepts only create and out, without a source file or review options".into());
         }
+        policy::validate_mcp_output_path(out, OutputTargetKind::File, &[], config)?;
         return crate::drawing::create(spec, out);
     }
     let file = req_str(args, "file")?;
-    if let Some(spec) = args.get("edit") {
-        if args.as_object().is_none_or(|obj| obj.len() != 3) {
+    if let Some(spec) = args.get("edit").filter(|v| !v.is_null()) {
+        if non_null_count != Some(3) {
             return Err("InvalidArgs: edit accepts only file, edit and out".into());
         }
+        policy::validate_mcp_output_path(out, OutputTargetKind::File, &[file], config)?;
         return crate::drawing::edit(file, spec, out);
     }
+    policy::validate_mcp_output_path(out, OutputTargetKind::File, &[file], config)?;
     let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
     let save_context = opt_bool(args, "save_context", false);
     let layout = opt_str(args, "layout").unwrap_or("auto");
@@ -2791,7 +2913,9 @@ fn tool_cad_annotate(args: &Value) -> Result<Value, String> {
 // ---------------------------------------------------------------------------
 
 pub fn mcp_tool_definitions_for_profile(profile: &str) -> Value {
-    cad_plugin_api::generate_mcp_tools_list(cad_plugin_api::McpProfile::parse(profile))
+    policy::enrich_mcp_tools_list(cad_plugin_api::generate_mcp_tools_list(
+        cad_plugin_api::McpProfile::parse(profile),
+    ))
 }
 
 #[cfg(test)]
@@ -3179,17 +3303,18 @@ mod tests {
         assert!(ms_loops_body["total"].as_u64().unwrap() >= 1);
         assert!(ms_loops_body.get("line_faces").is_none());
         assert!(ms_loops_body.get("mixed_faces").is_none());
-        let shadow = tool_cad_measure(&json!({"file":dxf_str,"mixed_faces":true})).unwrap();
+        let test_cfg = McpServerConfig::default();
+        let shadow = tool_cad_measure(&json!({"file":dxf_str,"mixed_faces":true}), &test_cfg).unwrap();
         assert_eq!(shadow["mixed_faces"]["mode"], "shadow");
-        assert!(tool_cad_measure(&json!({"file":dxf_str,"mixed_faces":true,"instances":true})).is_err());
+        assert!(tool_cad_measure(&json!({"file":dxf_str,"mixed_faces":true,"instances":true}), &test_cfg).is_err());
         let opts = json!({"file": dxf_str, "line_faces": true});
-        let summary = tool_cad_measure(&opts).unwrap();
+        let summary = tool_cad_measure(&opts, &test_cfg).unwrap();
         let audit = tool_cad_audit(&opts).unwrap();
         assert!(summary["line_faces"]["complete"].is_boolean());
         assert_eq!(summary["line_faces"], audit["line_faces"]);
         let detail = tool_cad_measure(&json!({
             "file": dxf_str, "loops": true, "line_faces": true,
-        })).unwrap();
+        }), &test_cfg).unwrap();
         assert_eq!(detail["line_faces"]["total"], summary["line_faces"]["total"]);
         assert!(detail["line_faces"]["faces"].is_array());
 

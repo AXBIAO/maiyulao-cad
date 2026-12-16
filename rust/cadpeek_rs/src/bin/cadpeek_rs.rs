@@ -24,7 +24,7 @@ use _rust_core::batch_frames::{
     split_frames_export_rs, split_frames_export_with_shx_rs, FramesOutput,
 };
 use _rust_core::health_annotate::{audit_with_health, ReviewAnnotation};
-use _rust_core::mcp_stdio::run_mcp_stdio_with_profile;
+use _rust_core::mcp_stdio::{run_mcp_stdio_with_config, validate_workspace_arg, McpServerConfig};
 use _rust_core::pdf_export::export_pdf_options;
 use _rust_core::render::{
     compute_robust_bbox_for_doc, load_font_bytes, render_file_ex, render_file_with_labels,
@@ -216,7 +216,7 @@ CRITICAL RULES FOR AI AGENTS:
     after_long_help = AGENT_AFTER_HELP
 )]
 struct Cli {
-    /// Allow external XREF resolution outside the drawing's directory tree (overrides default SameDirOrSubdir sandbox)
+    /// Allow external XREF resolution outside the drawing's directory tree (acts as a hard security ceiling for `mcp`)
     #[arg(long = "allow-external-xrefs", global = true)]
     allow_external_xrefs: bool,
     #[command(subcommand)]
@@ -1231,6 +1231,12 @@ AI AGENT NOTES:
         /// MCP tool exposure profile: core | full | aec | mcad | extended
         #[arg(long, default_value = "core", value_parser = ["core", "full", "aec", "mcad", "extended"])]
         profile: String,
+        /// Optional workspace root directory permitted for MCP disk output paths
+        #[arg(long)]
+        workspace: Option<String>,
+        /// Allow MCP tools to write output files outside input drawing directory, --workspace, and server startup working directory
+        #[arg(long)]
+        allow_external_output: bool,
     },
     /// [AEC Domain] Extract structural axis grid (1..N, A..Z) and optionally locate a CAD point
     #[command(hide = true, name = "axes")]
@@ -4711,8 +4717,23 @@ fn run() -> Result<(), String> {
             };
             print_json_pretty(&val)?;
         }
-        Commands::Mcp { profile } => {
-            run_mcp_stdio_with_profile(&profile)?;
+        Commands::Mcp {
+            profile,
+            workspace,
+            allow_external_output,
+        } => {
+            let ws = match workspace {
+                Some(ref dir) => Some(validate_workspace_arg(dir)?),
+                None => None,
+            };
+            let cfg = McpServerConfig {
+                profile,
+                workspace: ws,
+                allow_external_output,
+                allow_external_xrefs: cli.allow_external_xrefs,
+                ..Default::default()
+            };
+            run_mcp_stdio_with_config(cfg)?;
         }
         Commands::Axes {
             file,
@@ -5581,11 +5602,35 @@ mod tests {
         ));
         assert!(matches!(
             Cli::try_parse_from(["maiyulao-cad", "mcp"]).unwrap().command,
-            Commands::Mcp { profile } if profile == "core"
+            Commands::Mcp {
+                profile,
+                workspace: None,
+                allow_external_output: false
+            } if profile == "core"
         ));
         assert!(matches!(
             Cli::try_parse_from(["maiyulao-cad", "mcp", "--profile", "full"]).unwrap().command,
-            Commands::Mcp { profile } if profile == "full"
+            Commands::Mcp {
+                profile,
+                workspace: None,
+                allow_external_output: false
+            } if profile == "full"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "maiyulao-cad",
+                "mcp",
+                "--workspace",
+                "./out",
+                "--allow-external-output"
+            ])
+            .unwrap()
+            .command,
+            Commands::Mcp {
+                workspace: Some(_),
+                allow_external_output: true,
+                ..
+            }
         ));
         // Top-level --version --json returns structured build_id JSON
         let vj = format_top_level_version_args(&[

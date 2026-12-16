@@ -261,9 +261,17 @@ pub(super) struct Server {
     state: Mutex<State>,
     ready: Condvar,
     output: Arc<output::Budget>,
+    pub(super) config: policy::McpServerConfig,
 }
 
 impl Server {
+    pub(super) fn with_config(config: policy::McpServerConfig) -> Self {
+        Self {
+            config,
+            ..Self::default()
+        }
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -315,7 +323,7 @@ impl Server {
                     .max(msg.len());
                 self.state().try_send(id.clone(), req, framing, bytes)
             }
-            _ => handle_request(&req, profile),
+            _ => handle_request_with_config(&req, profile, &self.config),
         }
     }
 
@@ -385,7 +393,7 @@ impl Server {
                 if request_cancelled() {
                     return None;
                 }
-                handle_tools_call(&ticket.id, request.get("params"), &self.output)
+                handle_tools_call(&ticket.id, request.get("params"), &self.output, &self.config)
             });
             drop(request);
             let mut state = self.state();
@@ -495,8 +503,9 @@ pub(super) fn serve<R: BufRead, W: Write + Send>(
 }
 
 #[cfg(unix)]
-pub(super) fn stdio(profile: &str) -> Result<(), String> {
-    let server = Arc::new(Server::default());
+pub(super) fn stdio_with_config(config: policy::McpServerConfig) -> Result<(), String> {
+    let profile = config.profile.clone();
+    let server = Arc::new(Server::with_config(config));
     let stopped = || {
         let signal = server.clone();
         move || signal.state().error.is_some()
@@ -505,15 +514,20 @@ pub(super) fn stdio(profile: &str) -> Result<(), String> {
         .map_err(|e| format!("MCP stdin setup failed: {e}"))?;
     let mut output = InterruptiblePipe::new(io::stdout(), stopped(), Some(WRITE_TIMEOUT))
         .map_err(|e| format!("MCP stdout setup failed: {e}"))?;
-    serve(&mut io::BufReader::new(input), &mut output, profile, server)
+    serve(&mut io::BufReader::new(input), &mut output, &profile, server)
 }
 
 #[cfg(not(unix))]
-pub(super) fn stdio(profile: &str) -> Result<(), String> {
-    let server = Arc::new(Server::default());
+pub(super) fn stdio_with_config(config: policy::McpServerConfig) -> Result<(), String> {
+    let profile = config.profile.clone();
+    let server = Arc::new(Server::with_config(config));
     let mut reader = io::BufReader::new(io::stdin());
     let mut writer = io::stdout();
-    serve(&mut reader, &mut writer, profile, server)
+    serve(&mut reader, &mut writer, &profile, server)
+}
+
+pub(super) fn stdio(profile: &str) -> Result<(), String> {
+    stdio_with_config(policy::McpServerConfig::with_profile(profile))
 }
 
 #[cfg(test)]
