@@ -1357,7 +1357,7 @@ def test_xclip_rotated_array_keeps_every_visible_cell(tmp_path: Path, nested: bo
     assert sorted(tuple(round(v, 8) for v in t["points"][0]) for t in rows) == expected
     inspect = call("inspect", "--full")["inspect"]
     assert [t["text"] for t in inspect["texts"]] == [label] * 6
-    assert sorted((t["x"], t["y"]) for t in inspect["texts"]) == expected
+    assert sorted((round(t["x"], 8), round(t["y"], 8)) for t in inspect["texts"]) == expected
 
     loops = call("measure", "--loops", "--limit", "0")
     assert loops["total"] == 6

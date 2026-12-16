@@ -5,7 +5,9 @@ use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
+#[cfg(unix)]
+use std::time::UNIX_EPOCH;
 
 /// Files up to 4 MiB are always content-hashed (<0.15 ms with XXH3), eliminating
 /// any reliance on filesystem timestamp granularity for typical drawings.
