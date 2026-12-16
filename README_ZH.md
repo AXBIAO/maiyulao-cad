@@ -353,3 +353,7 @@ const takeoff = JSON.parse(cad.run(["measure", "drawing.dwg", "--json"]));
 - **开源协议**：[MIT License](./LICENSE)（自由商用、私有化集成无忧）
 - **版本日志**：[CHANGELOG.md](./CHANGELOG.md)
 - **交流反馈 QQ 群**：`450053762`
+
+## 致谢
+
+感谢 [LINUX DO](https://linux.do) 社区佬友们的反馈与支持。
