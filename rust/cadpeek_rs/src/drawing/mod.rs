@@ -12,6 +12,7 @@ mod path;
 mod properties;
 mod schema;
 mod snap;
+mod suggestions;
 mod transaction;
 mod transforms;
 mod validation;
@@ -20,6 +21,7 @@ use schema::Drawing;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{io::Read, path::Path};
+pub use suggestions::suggest_links;
 pub use transaction::edit;
 
 pub fn create_from_file(input: &str, out: &str) -> Result<Value, String> {

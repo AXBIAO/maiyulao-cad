@@ -387,7 +387,32 @@ pub(super) fn same_payload(a: &EntityType, b: &EntityType) -> bool {
                 })
         }
         (EntityType::Leader(x), EntityType::Leader(y)) => {
+            x.arrow_enabled==y.arrow_enabled && x.dimension_style==y.dimension_style && x.annotation_handle==y.annotation_handle && x.path_type==y.path_type && x.creation_type==y.creation_type &&
             near(x.normal, y.normal) && paired(&x.vertices, &y.vertices, |u, v| near(*u, *v))
+        }
+        (EntityType::MultiLeader(x), EntityType::MultiLeader(y)) => {
+            let (a, b) = (&x.context, &y.context);
+            x.content_type == y.content_type
+                && x.text() == y.text()
+                && near(a.text_location, b.text_location)
+                && close(a.text_height, b.text_height)
+                && close(a.arrowhead_size, b.arrowhead_size)
+                && paired(&a.leader_roots, &b.leader_roots, |u, v| {
+                    near(u.connection_point, v.connection_point)
+                        && paired(&u.lines, &v.lines, |l, r| {
+                            paired(&l.points, &r.points, |p, q| near(*p, *q))
+                        })
+                })
+        }
+        (EntityType::Table(x), EntityType::Table(y)) => {
+            near(x.insertion_point, y.insertion_point)
+                && near(x.horizontal_direction, y.horizontal_direction)
+                && x.row_count() == y.row_count()
+                && x.column_count() == y.column_count()
+                && paired(&x.rows, &y.rows, |a, b| close(a.height, b.height))
+                && paired(&x.columns, &y.columns, |a, b| close(a.width, b.width))
+                && (0..x.row_count())
+                    .all(|i| (0..x.column_count()).all(|j| x.cell_text(i, j) == y.cell_text(i, j)))
         }
         (EntityType::Hatch(x), EntityType::Hatch(y)) => {
             x.is_associative == y.is_associative

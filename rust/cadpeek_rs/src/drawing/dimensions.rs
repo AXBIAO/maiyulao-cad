@@ -6,7 +6,8 @@ use super::{
 };
 use acadrust::{
     entities::{
-        Dimension, DimensionAligned, DimensionDiameter, DimensionLinear, DimensionRadius, Solid,
+        Arc, Dimension, DimensionAligned, DimensionAngular3Pt, DimensionDiameter, DimensionLinear,
+        DimensionRadius, Solid,
     },
     CadDocument, EntityType, Handle, Vector3,
 };
@@ -55,6 +56,7 @@ pub(super) fn resolve(
 pub(super) fn dimension(
     doc: &mut CadDocument,
     mode: DimensionMode,
+    vertex: Option<Point>,
     from: Point,
     to: Point,
     axis: Option<Axis>,
@@ -68,10 +70,39 @@ pub(super) fn dimension(
     let b = point(to);
     let style = doc.dim_styles.get(style).ok_or("missing dimension style")?;
     let height = style.dimtxt;
+    if vertex.is_some() != matches!(mode, DimensionMode::Angular) {
+        return Err("only angular dimensions require vertex".into());
+    }
     if a == b {
         return Err("coincident dimension points".into());
     }
     let mut dim = match (mode, axis) {
+        (DimensionMode::Angular, None) => {
+            let v = point(vertex.ok_or("missing angle vertex")?);
+            if a == v || b == v || offset <= 0. {
+                return Err("angular requires nonzero rays and positive arc radius offset".into());
+            }
+            let (u, w) = ((a - v).normalize(), (b - v).normalize());
+            let cross = u.cross(&w).z;
+            if cross.abs() <= super::path::EPS {
+                return Err("angular requires non-collinear rays".into());
+            }
+            // Order the rays CCW around the minor sector, including the +X seam.
+            let mut d = if cross > 0. {
+                DimensionAngular3Pt::new(v, a, b)
+            } else {
+                DimensionAngular3Pt::new(v, b, a)
+            };
+            let bisector = (u + w).normalize();
+            d.definition_point = v + bisector * offset;
+            d.base.text_middle_point = v + bisector * (offset + height * 1.6 + style.dimgap);
+            d.base.actual_measurement = d.measurement_radians();
+            if !(d.base.actual_measurement > 0. && d.base.actual_measurement < std::f64::consts::PI)
+            {
+                return Err("invalid angular sector".into());
+            }
+            Dimension::Angular3Pt(d)
+        }
         (DimensionMode::Linear, Some(axis)) => linear(from, to, axis, offset, height)?,
         (DimensionMode::Aligned, None) => {
             if offset == 0. {
@@ -178,6 +209,42 @@ fn graphics(doc: &mut CadDocument, e: &EntityType) -> Vec<EntityType> {
     };
     let size = style.dimasz * style.dimscale;
     let tick = style.dimtsz * style.dimscale;
+    let head = |tip: Vector3, toward: Vector3| {
+        let u = (toward - tip).normalize() * size;
+        let v = Vector3::new(-u.y, u.x, 0.) * (1. / 6.);
+        EntityType::Solid(Solid::triangle(tip, tip + u + v, tip + u - v))
+    };
+    if let Dimension::Angular3Pt(d) = dim.as_ref() {
+        // The upstream exploder emits both rays but not the measured arc.
+        let v = d.angle_vertex;
+        let radius = (d.definition_point - v).length();
+        let u = (d.first_point - v).normalize();
+        let w = (d.second_point - v).normalize();
+        let angle = |a: Vector3| a.y.atan2(a.x).rem_euclid(std::f64::consts::TAU);
+        for p in &mut parts {
+            if let EntityType::MText(t) = p {
+                if matches!(base.text_override(), None | Some("<>")) {
+                    t.value.push('\u{b0}');
+                }
+            }
+        }
+        parts.push(EntityType::Arc(Arc::from_center_radius_angles(
+            v,
+            radius,
+            angle(u),
+            angle(w),
+        )));
+        for (dir, sign, ray) in [(u, 1., d.first_point), (w, -1., d.second_point)] {
+            let tip = v + dir * radius;
+            if (ray - v).length() < radius {
+                parts.push(EntityType::Line(acadrust::Line::from_points(ray, tip)))
+            }
+            parts.push(head(
+                tip,
+                tip + Vector3::new(-dir.y, dir.x, 0.) * (sign * radius),
+            ));
+        }
+    }
     let radial = match dim.as_ref() {
         Dimension::Radius(d) => Some((d.angle_vertex, d.definition_point, d.leader_length, "R")),
         Dimension::Diameter(d) => Some((
@@ -196,11 +263,6 @@ fn graphics(doc: &mut CadDocument, e: &EntityType) -> Vec<EntityType> {
                 }
             }
         }
-        let head = |tip: Vector3, toward: Vector3| {
-            let u = (toward - tip).normalize() * size;
-            let v = Vector3::new(-u.y, u.x, 0.) * (1. / 6.);
-            EntityType::Solid(Solid::triangle(tip, tip + u + v, tip + u - v))
-        };
         parts.push(head(b, a));
         if matches!(dim.as_ref(), Dimension::Diameter(_)) {
             parts.push(head(a, b))
@@ -251,6 +313,7 @@ pub(super) fn styles(
         style.dimtxt = h;
         style.dimasz = positive(s.arrow_size.unwrap_or(h * 0.7), "arrow_size")?;
         style.dimdec = s.decimals.unwrap_or(3);
+        style.dimadec = style.dimdec;
         style.dimtsz = match s.arrow_type.as_deref() {
             Some("architectural_tick") => style.dimasz,
             None | Some("closed_filled") => 0.,

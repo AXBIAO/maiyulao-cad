@@ -297,6 +297,78 @@ maiyulao-cad render detail.dwg --layout "Detail Sheet" -o detail.jpg --max-px 88
 
 The [sample](detail-sheet.json) defines a named dimension style in `dimension_styles` with `name`, `text_height`, optional `arrow_size` and `decimals` (0–8). Choose it via `style` on a dimension. Each `layouts` entry sets a name, `paper_mm` width and height, and one or more rectangular viewports. In a viewport, `center` and `size` are paper millimetres. The `view_center` and `view_height` are model coordinates and model height in drawing units. The writer maintains an overall paper viewport and assigns the visible views IDs starting at 2. Layout1 is the default CAD sheet and can be configured by name. Limits are 128 styles, 64 requested layouts and 256 user viewports per drawing.
 
+## Review existing geometry, then plot it
+
+The [opening sheet](opening-sheet.json) is deliberately **unbound**. It has
+a native three-point angle, baseline dimensions, two kinds of leader, an
+attribute block for the level marker and a native table. No parameter IDs
+need to be supplied when looking for candidate links.
+
+```sh
+maiyulao-cad annotate --create examples/opening-sheet.json -o plan.dwg --json > created.json
+h=$(jq -r '.entities[] | select(.id=="width") | .handle_hex' created.json)
+maiyulao-cad query plan.dwg --suggest-links "$h" --json > review.json
+jq '{status,witnesses,sector,evidence,optional_attributes,proposal}' review.json
+```
+
+On other drawings, first find a linear dimension handle with `query --layout
+Model --type DIMENSION`. `suggest_links` takes **one** handle, not a spatial
+filter. It matches top-level XY geometry: aligned witnesses, a quarter arc
+with matching radius, a radial segment, two transverse edges and four
+outward segments. The first witness stays fixed. Coordinates, tolerance,
+roles and handles are evidence, not proof of design intent. Competing
+matches (`ambiguous`), missing roles (`incomplete`), unsafe bindings
+(`blocked`) and existing bindings (`already_bound`) return no proposal.
+External references and incomplete decodes are refused.
+
+For `review_required`, review all five proposed targets. Equal-valued
+attributes inside the sector appear separately in `optional_attributes`:
+append a verified `target` to the binding's `targets` only if it represents
+the same width. A nearby label or a schedule cell never binds automatically.
+After confirmation, submit the **original** snapshot-bound request:
+
+```sh
+jq -e '.proposal // error("no unambiguous proposal")' review.json > bind.json &&
+maiyulao-cad annotate plan.dwg --edit bind.json -o bound.dwg --json > bound.json
+jq --arg h "$h" '{snapshot_version,operations:[{op:"set_parameter",parameter:"width",handle_hex:$h,value:1000}]}' bound.json |
+  maiyulao-cad annotate bound.dwg --edit - -o revised.dwg --json
+maiyulao-cad render revised.dwg --layout A4 --plot -o revised.pdf --json
+```
+
+`cad_query(suggest_links=...)`, `cad_annotate(edit=...)` and
+`cad_render(plot=true, layout="A4", ...)` expose the same stages via MCP.
+Python uses `cadpeek.query_entities(path, suggest_links=h)`,
+`cadpeek.edit_drawing(path, reviewed_request, out)` and
+`cadpeek.export_pdf(out, "revised.pdf", layout="A4", plot=True)`.
+Bindings are one-way XDATA evaluated by this engine, not constraints
+executed by other CAD applications.
+
+### Physical PDF output
+
+Without `--plot`, PDF output still fits the preview to A3. With `--plot`,
+select a named, unrotated, full-bleed millimetre layout at 1:1 (10 to
+5000 mm per side), or `--layout all` for the nonempty paper sheets only.
+Model, auto, crops, grid, dark theme and split frames are not plot modes.
+`pages[].bbox` remains the content box; use `width_pt` and `height_pt`
+for the physical page. Print at actual size, not "fit to page".
+
+- `plot_offset_mm: [dx,dy]` shifts the sheet content right/up. A viewport
+  must fit the page both before and after this offset. `locked: true`
+  stores the native viewport lock.
+- At `scale: 50`, a 1000 mm model line occupies 20 mm. Lineweights are
+  independent: `lineweight: 50` prints at 0.50 mm. `plot_lineweights`
+  defaults to true; false requests PDF hairlines. Geometric polyline
+  widths continue to scale with geometry. Non-plot layers are hidden.
+- `plot_style` stores a filename only. Supply the matching table explicitly
+  with `--ctb pens.ctb` (ACI mapping) or `--ctb pens.stb --stb-layers
+  '{"WALL":"Heavy"}'` (explicit named mapping). MCP uses `ctb` and
+  `stb_layers` as strings; Python accepts `ctb_path` and an `stb_layers`
+  dict. The plotter does not follow paths embedded in drawings or infer
+  STB assignments. Color, grayscale, screening and lineweight are supported,
+  not the full set of vendor-specific plot settings. Check `degraded`,
+  `missing_glyphs` and page receipts before delivery. Raster references
+  remain raster content; vector geometry is not a screenshot.
+
 ## Geometry
 
 Layers take `plot`, `lineweight` (50 or `"0.50mm"`) and `linetype`. Define
@@ -327,6 +399,11 @@ Set `units` to `mm`, `cm`, `m`, `in` or `ft`. Points use Model XY coordinates in
 | hatch | points | Solid polygon, optional holes as an array of interior rings. Omit repeated closing vertices. Up to 4096 vertices and 256 holes |
 | mtext | at, value, height, width | Plain text with JSON newline escapes, optional rotation_deg |
 | dimension | from, to, axis, offset | For x, dimension line y = from.y + offset. For y, line x = from.x + offset |
+| dimension (angular) | mode:"angular", vertex, from, to, offset | Smaller sector between two non-collinear rays. Offset is the positive arc radius. Inspect reports degrees; raw actual measurement is radians |
+| dimension (baseline) | baseline_from, to, offset | Reuse the first witness, axis and default style of an earlier linear dimension by zero-based index. Not a persistent link |
+| leader | points | 2–4096 vertices starting at the tip. Optional dimension `style` and `arrow` boolean. Use a separate text entity for a note |
+| multileader | points, at, value, height | 1–32 tips sharing a junction at `at`; plain text to its right, optional `arrow_size`. Not an annotative style or block leader |
+| table | at, cells, row_height, column_width | Top-left insertion, rectangular array of nonempty plain strings, up to 4096 cells, uniform row height and column width |
 
 Define reusable blocks in `blocks` with `name` and a nonempty `entities` list relative to [0,0]. Local entities may include linear dimensions, `attdef` and nested INSERTs of **earlier** definitions. Self-references and forward references fail. Use literal local coordinates, not Model aliases. Dimensions have cached display geometry and no associative constraint to other entities. Set `dimension_height` in drawing units to control the label size.
 

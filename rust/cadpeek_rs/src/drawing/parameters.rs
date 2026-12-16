@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
-const APP: &str = "CADPEEK_PARAM_V1";
+pub(super) const APP: &str = "CADPEEK_PARAM_V1";
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -52,7 +52,7 @@ enum Rule {
 }
 type Links = Vec<(Handle, Rule)>;
 
-fn driver(doc: &CadDocument, h: Handle) -> Result<&DimensionLinear, String> {
+pub(super) fn driver(doc: &CadDocument, h: Handle) -> Result<&DimensionLinear, String> {
     let Some(EntityType::Dimension(dim)) = doc.get_entity(h) else {
         return Err("parameter requires a linear dimension".into());
     };

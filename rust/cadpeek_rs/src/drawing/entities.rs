@@ -254,7 +254,83 @@ pub(super) fn add_item(
             m.rotation = rotation_deg.rem_euclid(360.).to_radians();
             EntityType::MText(Box::new(m))
         }
+        Leader {
+            points,
+            style,
+            arrow,
+        } => {
+            let style = doc
+                .dim_styles
+                .get(style.as_deref().unwrap_or("Standard"))
+                .ok_or("missing leader dimension style")?;
+            if !(2..=4096).contains(&points.len()) || points.windows(2).any(|w| w[0] == w[1]) {
+                return Err("invalid leader vertices".into());
+            }
+            let mut leader =
+                acadrust::entities::Leader::from_vertices(points.into_iter().map(point).collect())
+                    .with_dimension_style(&style.name)
+                    .with_arrow(arrow.unwrap_or(true))
+                    .with_creation_type(acadrust::entities::LeaderCreationType::NoAnnotation);
+            leader.text_height = style.dimtxt;
+            leader.arrow_size = style.dimasz;
+            EntityType::Leader(leader)
+        }
+        Multileader {
+            points,
+            at,
+            value,
+            height,
+            arrow_size,
+        } => {
+            super::properties::check_text(&value)?;
+            if !(1..=32).contains(&points.len())
+                || points.contains(&at)
+                || value.contains(['\\', '{', '}'])
+            {
+                return Err("expected 1..32 tips and plain multileader text".into());
+            }
+            let mut builder = acadrust::entities::MultiLeaderBuilder::new()
+                .text(&value, point([at[0] + height * 0.4, at[1]]))
+                .text_height(positive(height, "height")?)
+                .arrowhead_size(positive(arrow_size.unwrap_or(height), "arrow_size")?)
+                .landing(false)
+                .dogleg_length(0.);
+            for tip in points {
+                builder = builder.leader_line(vec![point(tip), point(at)])
+            }
+            let mut ml = builder.build();
+            ml.context.content_base_point = point(at);
+            ml.context.leader_roots[0].connection_point = point(at);
+            ml.context.leader_roots[0].landing_distance = 0.;
+            EntityType::MultiLeader(Box::new(ml))
+        }
+        Table {
+            at,
+            cells,
+            row_height,
+            column_width,
+        } => {
+            let cols = cells.first().map_or(0, Vec::len);
+            if cols == 0
+                || cells.len().saturating_mul(cols) > 4096
+                || cells.iter().any(|r| r.len() != cols)
+            {
+                return Err("expected rectangular table up to 4096 cells".into());
+            }
+            let mut table = acadrust::entities::TableBuilder::new(cells.len(), cols)
+                .at(point(at))
+                .column_width(positive(column_width, "column_width")?)
+                .row_height(positive(row_height, "row_height")?);
+            for (i, row) in cells.iter().enumerate() {
+                for (j, s) in row.iter().enumerate() {
+                    super::properties::check_text(s)?;
+                    table = table.cell_text(i, j, s);
+                }
+            }
+            EntityType::Table(Box::new(table.build()))
+        }
         Dimension {
+            vertex,
             text_override,
             mode,
             style,
@@ -265,6 +341,7 @@ pub(super) fn add_item(
         } => dimension(
             doc,
             mode,
+            vertex,
             from,
             to,
             axis,

@@ -4002,7 +4002,18 @@ impl<'a> BuildCtx<'a> {
                         }
                     }
                 }
-                let bbox = bbox_from_points(&pts)?;
+                let mut bbox = bbox_from_points(&pts)?;
+                if let Some(corners) = crate::geometry_core::leader_text_box(ml, &txt) {
+                    for (x, y) in corners {
+                        let (x, y) = mat.apply(x, y);
+                        bbox = [
+                            bbox[0].min(x),
+                            bbox[1].min(y),
+                            bbox[2].max(x),
+                            bbox[3].max(y),
+                        ];
+                    }
+                }
                 self.push_entity(
                     SceneEntity {
                         representation: Representation::Leader,

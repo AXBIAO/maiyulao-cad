@@ -236,7 +236,7 @@ fn render_file(
 }
 
 #[pyfunction]
-#[pyo3(signature = (path, out_path, layout="auto", auto_rotate=true, theme="color", bbox=None, font_path=None, ctb_path=None, coord_grid=false))]
+#[pyo3(signature = (path, out_path, layout="auto", auto_rotate=true, theme="color", bbox=None, font_path=None, ctb_path=None, coord_grid=false,plot=false,stb_layers=None))]
 fn export_pdf_file(
     py: Python<'_>,
     path: String,
@@ -248,12 +248,14 @@ fn export_pdf_file(
     font_path: Option<String>,
     ctb_path: Option<String>,
     coord_grid: bool,
+    plot: bool,
+    stb_layers: Option<String>,
 ) -> PyResult<String> {
     let layout_owned = layout.to_string();
     let theme_owned = theme.to_string();
     let out = compute(py, || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
-            pdf_export::export_pdf_impl(
+            pdf_export::export_pdf_options(
                 &path,
                 &out_path,
                 &layout_owned,
@@ -263,6 +265,9 @@ fn export_pdf_file(
                 font_path.as_deref(),
                 ctb_path.as_deref(),
                 coord_grid,
+                None,
+                plot,
+                stb_layers.as_deref(),
             )
         }));
         match res {
@@ -904,7 +909,7 @@ fn annotate_review_dxf_json(
 }
 
 #[pyfunction]
-#[pyo3(signature = (path, layout="auto", bbox=None, layers=None, types=None, block_name=None, include_points=false, limit=200, auto_rotate=true, offset=0, include_occluded=false, source=None, count_only=false, group_by=None))]
+#[pyo3(signature = (path, layout="auto", bbox=None, layers=None, types=None, block_name=None, include_points=false, limit=200, auto_rotate=true, offset=0, include_occluded=false, source=None, count_only=false, group_by=None, suggest_links=None))]
 #[allow(clippy::too_many_arguments)]
 fn query_file(
     py: Python<'_>,
@@ -922,6 +927,7 @@ fn query_file(
     source: Option<String>,
     count_only: bool,
     group_by: Option<String>,
+    suggest_links: Option<String>,
 ) -> PyResult<String> {
     if let Some(b) = bbox {
         if !(b.0.is_finite() && b.1.is_finite() && b.2.is_finite() && b.3.is_finite()) {
@@ -936,6 +942,21 @@ fn query_file(
     let type_vec = types.unwrap_or_default();
     let out = compute(py, || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
+            if let Some(key) = suggest_links {
+                let filters = bb.is_some()
+                    || !layer_vec.is_empty()
+                    || !type_vec.is_empty()
+                    || block_name.is_some()
+                    || include_points
+                    || include_occluded
+                    || count_only
+                    || group_by.is_some()
+                    || source.is_some()
+                    || offset != 0
+                    || limit != 200;
+                return drawing::suggest_links(&path, &key, &layout_owned, filters)
+                    .map(|v| v.to_string());
+            }
             if let Some(selector) = source {
                 if bb.is_some() || !layer_vec.is_empty() || !type_vec.is_empty()
                     || block_name.is_some() || include_points || include_occluded || count_only || group_by.is_some()

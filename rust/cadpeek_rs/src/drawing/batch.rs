@@ -115,12 +115,18 @@ impl Batch {
     }
     fn chain(&self, doc: &CadDocument, item: &mut Value) -> Result<(), String> {
         let obj = item.as_object_mut().ok_or("expected dimension")?;
+        let baseline = obj.remove("baseline_from");
         let chain = obj
             .remove("chain")
             .map(|b| b.as_bool().ok_or("chain must be boolean"))
             .transpose()?
             .unwrap_or(false);
-        let prior = match obj.remove("continue_from") {
+        let continued = obj.remove("continue_from");
+        if baseline.is_some() && (continued.is_some() || chain || !obj.contains_key("offset")) {
+            return Err("baseline_from needs its own offset and cannot continue a chain".into());
+        }
+        let is_base = baseline.is_some();
+        let prior = match continued.or(baseline) {
             Some(idx) if !chain => self.indexed.get(
                 &idx.as_u64()
                     .ok_or("continue_from must be an earlier index")?
@@ -148,7 +154,12 @@ impl Batch {
         } else {
             ("y", d.definition_point.x - d.second_point.x)
         };
-        let start = [d.second_point.x, d.second_point.y];
+        let witness = if is_base {
+            d.first_point
+        } else {
+            d.second_point
+        };
+        let start = [witness.x, witness.y];
         if obj.get("axis").is_some_and(|v| *v != axis)
             || obj
                 .get("from")

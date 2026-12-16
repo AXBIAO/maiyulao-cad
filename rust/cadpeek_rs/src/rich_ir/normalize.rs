@@ -733,8 +733,9 @@ fn resolve_lineweight_mm_x100(
         LineWeight::Value(_) => lw.millimeters(),
         _ => None,
     };
-    mm.filter(|&v| v.is_finite() && v > 0.0)
-        .map(|v| (v * 100.0).round().clamp(1.0, 2110.0) as u16)
+    // Zero is an explicit hairline, not a missing/default lineweight.
+    mm.filter(|&v| v.is_finite() && v >= 0.0)
+        .map(|v| (v * 100.0).round().clamp(0.0, 2110.0) as u16)
 }
 
 // ============================================================================
@@ -869,6 +870,37 @@ impl<'a> RichBuildCtx<'a> {
             linetype_name: "continuous".to_string(),
             linetype_scale_x1000: 1000,
         })
+    }
+
+    fn emit_leader_head(
+        &mut self,
+        tip: [f64; 2],
+        next: [f64; 2],
+        size: f64,
+        style: StyleId,
+        clip_id: Option<u32>,
+    ) {
+        let dx = next[0] - tip[0];
+        let dy = next[1] - tip[1];
+        let length = dx.hypot(dy);
+        if length <= 0. || !length.is_finite() || !size.is_finite() || size <= 0. {
+            return;
+        }
+        let scale = size.min(length * 0.35) / length;
+        let (x, y) = (dx * scale, dy * scale);
+        self.primitives.push(RichPrimitive::FilledContours {
+            contours: vec![vec![
+                tip,
+                [tip[0] + x - y / 6., tip[1] + y + x / 6.],
+                [tip[0] + x + y / 6., tip[1] + y - x / 6.],
+            ]],
+            fill_rule: RichFillRule::EvenOdd,
+            use_fill_palette: false,
+            alpha_override: None,
+            gradient: None,
+            style,
+            clip_id,
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2479,6 +2511,20 @@ impl<'a> RichBuildCtx<'a> {
                             [wx, wy]
                         })
                         .collect();
+                    if ld.arrow_enabled {
+                        let size = self
+                            .doc
+                            .dim_styles
+                            .get(&ld.dimension_style)
+                            .map_or(ld.arrow_size, |s| s.dimasz * s.dimscale);
+                        self.emit_leader_head(
+                            wpts[0],
+                            wpts[1],
+                            size * mat_scale,
+                            style_id,
+                            clip_id,
+                        );
+                    }
                     self.primitives.push(RichPrimitive::StrokePolyline {
                         pts: wpts,
                         closed: false,
@@ -2522,32 +2568,13 @@ impl<'a> RichBuildCtx<'a> {
                                         explicit_dash_px: None,
                                         clip_id,
                                     });
-                                    let dx = nxt[0] - tip[0];
-                                    let dy = nxt[1] - tip[1];
-                                    let d = dx.hypot(dy);
-                                    if d > 1e-6 {
-                                        let alen = (5.0 / self.px_per_unit.max(1e-9)).min(d * 0.35);
-                                        let ux = dx / d;
-                                        let uy = dy / d;
-                                        let px = -uy;
-                                        let py = ux;
-                                        let bx = tip[0] + ux * alen;
-                                        let by = tip[1] + uy * alen;
-                                        let aw = alen * 0.32;
-                                        self.primitives.push(RichPrimitive::FilledContours {
-                                            contours: vec![vec![
-                                                tip,
-                                                [bx + px * aw, by + py * aw],
-                                                [bx - px * aw, by - py * aw],
-                                            ]],
-                                            fill_rule: RichFillRule::EvenOdd,
-                                            use_fill_palette: false,
-                                            alpha_override: Some(255),
-                                            gradient: None,
-                                            style: style_id,
-                                            clip_id,
-                                        });
-                                    }
+                                    self.emit_leader_head(
+                                        tip,
+                                        nxt,
+                                        ml.context.arrowhead_size * mat_scale,
+                                        style_id,
+                                        clip_id,
+                                    );
                                 }
                             }
                         }

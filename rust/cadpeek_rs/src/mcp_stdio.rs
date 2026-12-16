@@ -14,7 +14,7 @@ use crate::domains::{
     enrich_audit_json_with_domain_filtered_returning_grid,
 };
 use crate::health_annotate::{audit_with_health, ReviewAnnotation};
-use crate::pdf_export::export_pdf_impl_with_layers;
+use crate::pdf_export::export_pdf_options;
 use crate::render::{
     compute_robust_bbox_for_doc, render_file_with_labels, resolve_raster_out_path,
 };
@@ -1272,6 +1272,23 @@ fn tool_cad_query(args: &Value) -> Result<Value, String> {
 }
 
 fn query_with_context(args: &Value, file: &str) -> Result<Value, String> {
+    if let Some(key) = opt_str(args, "suggest_links") {
+        crate::verify_file_snapshot_version(Path::new(file), opt_str(args, "snapshot_version"))?;
+        let filters = args.as_object().is_none_or(|obj| {
+            obj.keys().any(|k| {
+                !matches!(
+                    k.as_str(),
+                    "file" | "layout" | "suggest_links" | "no_rotate" | "snapshot_version"
+                )
+            })
+        });
+        return crate::drawing::suggest_links(
+            file,
+            key,
+            opt_str(args, "layout").unwrap_or("auto"),
+            filters,
+        );
+    }
     let with_axes = opt_bool(args, "with_axes", false);
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
@@ -1958,13 +1975,37 @@ fn tool_cad_pdf(args: &Value) -> Result<Value, String> {
     }
 
     let bbox = resolve_bbox_or_norm_cached_opts(args, file, layout, !no_rotate, true)?;
-    let res = export_pdf_impl_with_layers(
-        file, out, layout, !no_rotate, theme, bbox, font, ctb, grid, layers_opt,
+    let res = export_pdf_options(
+        file,
+        out,
+        layout,
+        !no_rotate,
+        theme,
+        bbox,
+        font,
+        ctb,
+        grid,
+        layers_opt,
+        opt_bool(args, "plot", false),
+        opt_str(args, "stb_layers"),
     )?;
     serde_json::to_value(&res).map_err(|e| format!("Failed serializing PDF result: {e}"))
 }
 
 fn tool_cad_render(args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
+    if args.get("stb_layers").is_some() && !opt_bool(args, "plot", false) {
+        return Err("InvalidArgs: stb_layers requires plot".into());
+    }
+    if opt_bool(args, "plot", false)
+        && (!req_str(args, "out")?.to_ascii_lowercase().ends_with(".pdf")
+            || ["preview", "tiles", "split_frames"]
+                .iter()
+                .any(|k| opt_bool(args, k, false))
+            || args.get("source").is_some()
+            || args.get("export_cad_dir").is_some())
+    {
+        return Err("InvalidArgs: plot requires full layout PDF output".into());
+    }
     let file = req_str(args, "file")?;
     if args.get("source").is_some() {
         let result = source_action(args, crate::scene_ir::source::Action::Render {

@@ -25,7 +25,7 @@ use _rust_core::batch_frames::{
 };
 use _rust_core::health_annotate::{audit_with_health, ReviewAnnotation};
 use _rust_core::mcp_stdio::run_mcp_stdio_with_profile;
-use _rust_core::pdf_export::export_pdf_impl_with_layers;
+use _rust_core::pdf_export::export_pdf_options;
 use _rust_core::render::{
     compute_robust_bbox_for_doc, load_font_bytes, render_file_ex, render_file_with_labels,
     RenderOutcome,
@@ -483,6 +483,12 @@ struct MeasureArgs {
 
 #[derive(Args)]
 struct RenderArgs {
+    /// Plot a full paper layout to PDF using its mm page size and physical lineweights
+    #[arg(long,conflicts_with_all=["source","preview","tiles","split_frames","export_cad_dir","bbox","norm","grid"])]
+    plot: bool,
+    /// JSON object mapping CAD layers to named STB styles (PDF plot only)
+    #[arg(long,requires_all=["plot","ctb"])]
+    stb_layers: Option<String>,
     /// Path to .dwg or .dxf file
     file: String,
     /// Highlight a native entity or viewport path by source_ref in an isolated PNG
@@ -793,6 +799,9 @@ AI AGENT NOTES:
         /// Count by layer, type or block_name (implies --count-only)
         #[arg(long)]
         group_by: Option<String>,
+        /// Preview a possible width binding for a Model linear dimension handle
+        #[arg(long)]
+        suggest_links: Option<String>,
         /// Match-by-example template bbox (xmin,ymin,xmax,ymax) to find all similar exploded symbols
         #[arg(long, allow_hyphen_values = true)]
         like_bbox: Option<String>,
@@ -2325,6 +2334,8 @@ fn execute_pdf_cmd(
     font: Option<&str>,
     split_frames: bool,
     layers: Option<&[String]>,
+    plot: bool,
+    stb_layers: Option<&str>,
     json: bool,
     v7_ctx: Option<(Option<&Path>, &cad_plugin_api::RulePack, bool)>,
 ) -> Result<(), String> {
@@ -2354,8 +2365,8 @@ fn execute_pdf_cmd(
         return Ok(());
     }
     let bb = resolve_bbox_or_norm(file, layout, !no_rotate, bbox, norm)?;
-    let res = export_pdf_impl_with_layers(
-        file, out, layout, !no_rotate, theme, bb, font, ctb, grid, layers,
+    let res = export_pdf_options(
+        file, out, layout, !no_rotate, theme, bb, font, ctb, grid, layers, plot, stb_layers,
     )?;
     if json {
         let mut val = serde_json::to_value(&res)
@@ -3071,6 +3082,7 @@ fn run() -> Result<(), String> {
             instances,
             count_only,
             group_by,
+            suggest_links,
             like_bbox,
             min_score,
             allow_scale,
@@ -3092,6 +3104,32 @@ fn run() -> Result<(), String> {
                 None
             };
             let kinds = parse_csv_list(&entity_type);
+            if let Some(key) = suggest_links {
+                let filters = source.is_some()
+                    || bbox.is_some()
+                    || norm.is_some()
+                    || !layer.is_empty()
+                    || !kinds.is_empty()
+                    || block.is_some()
+                    || include_points
+                    || include_occluded
+                    || text.is_some()
+                    || regex
+                    || instances
+                    || count_only
+                    || group_by.is_some()
+                    || like_bbox.is_some()
+                    || with_axes
+                    || offset != 0
+                    || limit != 200
+                    || save_context
+                    || context.is_some()
+                    || allow_scale
+                    || allow_mirror;
+                let res = _rust_core::drawing::suggest_links(&file, &key, &layout, filters)?;
+                _rust_core::verify_file_snapshot_version(Path::new(&file), snap_token.as_deref())?;
+                return print_json_pretty(&res);
+            }
             let instances = _rust_core::scene_ir::instance_mode(&kinds, instances, group_by.as_deref())?;
             if count_only || group_by.is_some() {
                 if source.is_some() || text.is_some() || like_bbox.is_some() || offset != 0 {
@@ -3775,6 +3813,8 @@ fn run() -> Result<(), String> {
         })?,
         Commands::Render(boxed) => {
             let RenderArgs {
+                plot,
+                stb_layers,
                 file,
                 source,
                 out,
@@ -3807,6 +3847,9 @@ fn run() -> Result<(), String> {
                 save_context,
                 json,
             } = *boxed;
+            if plot && !out.to_ascii_lowercase().ends_with(".pdf") {
+                return Err("InvalidArgs: plot requires PDF output".into());
+            }
             if let Some(id) = source {
                 use _rust_core::scene_ir::source::{run, Action};
                 return print_json_pretty(&run(&file, &layout, !no_rotate, &id, Action::Render { out: &out, max_px })?);
@@ -3935,6 +3978,8 @@ fn run() -> Result<(), String> {
                         font.as_deref(),
                         split_frames,
                         layers_opt,
+                        plot,
+                        stb_layers.as_deref(),
                         json,
                         v7_ctx,
                     )?,
@@ -4082,6 +4127,8 @@ fn run() -> Result<(), String> {
                 grid,
                 font.as_deref(),
                 split_frames,
+                None,
+                false,
                 None,
                 json,
                 None,

@@ -1754,6 +1754,31 @@ pub(crate) fn expand_insert_boxes_for_smart_bbox(
     );
 }
 
+// The native multi-leader bounds only include control points. Include the
+// displayed text as visual extents, never as additional leader vertices.
+pub(crate) fn leader_text_box(
+    ml: &acadrust::entities::MultiLeader,
+    text: &str,
+) -> Option<[(f64, f64); 4]> {
+    let h = ml.context.text_height.abs();
+    if text.is_empty() || h == 0. || !h.is_finite() {
+        return None;
+    }
+    let p = ml.context.text_location;
+    let w = text
+        .lines()
+        .map(|s| estimate_cad_text_width(s, h, 1.))
+        .fold(h, f64::max)
+        .max(ml.context.text_width);
+    let half = h * text.lines().count() as f64 * 0.85;
+    Some([
+        (p.x, p.y - half),
+        (p.x + w, p.y - half),
+        (p.x + w, p.y + half),
+        (p.x, p.y + half),
+    ])
+}
+
 pub(crate) fn entity_bbox_rotated(
     doc: &CadDocument,
     e: &EntityType,
@@ -1823,6 +1848,24 @@ pub(crate) fn entity_bbox_rotated_indexed(
         }
         EntityType::MText(m) => {
             return mtext_visual_corners_2d(m, &decode_ctx).and_then(|pts| box_of_pts(&pts));
+        }
+        EntityType::MultiLeader(ml) if ml.context.has_text_contents => {
+            let text = decode_ctx.strip_mtext(&ml.context.text_string, "");
+            if let Some(bounds) = leader_text_box(ml, &text) {
+                let mut pts = bounds.to_vec();
+                for root in &ml.context.leader_roots {
+                    let p = root.connection_point;
+                    pts.push((p.x, p.y));
+                    pts.push((
+                        p.x + root.direction.x * root.landing_distance,
+                        p.y + root.direction.y * root.landing_distance,
+                    ));
+                    for line in &root.lines {
+                        pts.extend(line.points.iter().map(|p| (p.x, p.y)))
+                    }
+                }
+                return box_of_pts(&pts);
+            }
         }
         EntityType::Dimension(d) => {
             let pts = dimension_bbox_points_2d(doc, e, d);

@@ -142,7 +142,26 @@ pub(super) enum Shape {
         #[serde(default)]
         rotation_deg: f64,
     },
+    Leader {
+        points: Vec<Point>,
+        style: Option<String>,
+        arrow: Option<bool>,
+    },
+    Multileader {
+        points: Vec<Point>,
+        at: Point,
+        value: String,
+        height: f64,
+        arrow_size: Option<f64>,
+    },
+    Table {
+        at: Point,
+        cells: Vec<Vec<String>>,
+        row_height: f64,
+        column_width: f64,
+    },
     Dimension {
+        vertex: Option<Point>,
         text_override: Option<String>,
         style: Option<String>,
         from: Point,
@@ -162,6 +181,7 @@ pub(super) enum DimensionMode {
     Aligned,
     Radius,
     Diameter,
+    Angular,
 }
 
 #[derive(Deserialize, Clone, Copy)]
@@ -188,11 +208,17 @@ pub(super) struct Style {
 pub(super) struct Sheet {
     pub name: String,
     pub paper_mm: Point,
+    pub plot_lineweights: Option<bool>,
+    pub plot_scale: Option<String>,
+    pub plot_style: Option<String>,
+    pub plot_offset_mm: Option<Point>,
     pub viewports: Vec<View>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct View {
+    #[serde(default)]
+    pub locked: bool,
     pub center: Point,
     pub size: Point,
     pub view_center: Point,

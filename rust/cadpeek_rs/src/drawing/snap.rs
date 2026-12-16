@@ -227,7 +227,7 @@ pub(super) fn points(
         }
         Ok(())
     };
-    for key in ["from", "to", "at", "center", "origin", "pick"] {
+    for key in ["from", "to", "at", "center", "origin", "pick", "vertex"] {
         if let Some(v) = item.get_mut(key) {
             visit(v, if key == "to" { from } else { None }, key, None)?;
             if key == "from" {

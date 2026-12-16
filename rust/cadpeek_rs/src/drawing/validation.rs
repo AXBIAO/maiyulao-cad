@@ -15,11 +15,15 @@ fn same_geometry(doc: &CadDocument, read: &CadDocument, a: &EntityType, b: &Enti
     }
     match (a, b) {
         (AttributeDefinition(_), AttributeDefinition(_)) => crate::writeback::same_attributes(a, b),
-        (Ellipse(_), Ellipse(_)) | (Hatch(_), Hatch(_)) | (Spline(_), Spline(_)) => {
-            crate::writeback::same_geometry_payload(a, b)
-        }
+        (Leader(_), Leader(_))
+        | (MultiLeader(_), MultiLeader(_))
+        | (Table(_), Table(_))
+        | (Ellipse(_), Ellipse(_))
+        | (Hatch(_), Hatch(_))
+        | (Spline(_), Spline(_)) => crate::writeback::same_geometry_payload(a, b),
         (Viewport(x), Viewport(y)) => {
             x.id == y.id
+                && x.is_locked() == y.is_locked()
                 && pt(x.center, y.center)
                 && near(x.width, y.width)
                 && near(x.height, y.height)
@@ -74,6 +78,12 @@ fn same_geometry(doc: &CadDocument, read: &CadDocument, a: &EntityType, b: &Enti
             _ => {
                 use acadrust::entities::Dimension as D;
                 let witnesses = match (x.as_ref(), y.as_ref()) {
+                    (D::Angular3Pt(a), D::Angular3Pt(b)) => {
+                        pt(a.angle_vertex, b.angle_vertex)
+                            && pt(a.first_point, b.first_point)
+                            && pt(a.second_point, b.second_point)
+                            && pt(a.definition_point, b.definition_point)
+                    }
                     (D::Aligned(a), D::Aligned(b)) => {
                         pt(a.first_point, b.first_point)
                             && pt(a.second_point, b.second_point)
@@ -210,6 +220,7 @@ pub(super) fn verify_settings(doc: &CadDocument, read: &CadDocument) -> Result<(
             || !near(style.dimexo, saved.dimexo)
             || !near(style.dimgap, saved.dimgap)
             || style.dimdec != saved.dimdec
+            || style.dimadec != saved.dimadec
         {
             return Err(format!("dimension style changed: {}", style.name));
         }
@@ -229,6 +240,16 @@ pub(super) fn verify_settings(doc: &CadDocument, read: &CadDocument) -> Result<(
                 .ok_or("layout missing")?;
             if !near(l.paper_width, saved.paper_width)
                 || !near(l.paper_height, saved.paper_height)
+                || l.plot_paper_units != saved.plot_paper_units
+                || l.plot_type != saved.plot_type
+                || l.plot_rotation != saved.plot_rotation
+                || l.plot_style_sheet != saved.plot_style_sheet
+                || l.plot_flags.print_lineweights != saved.plot_flags.print_lineweights
+                || l.plot_flags.plot_plot_styles != saved.plot_flags.plot_plot_styles
+                || !near(l.plot_origin_x, saved.plot_origin_x)
+                || !near(l.plot_origin_y, saved.plot_origin_y)
+                || !near(l.plot_scale_numerator, saved.plot_scale_numerator)
+                || !near(l.plot_scale_denominator, saved.plot_scale_denominator)
                 || l.block_record != saved.block_record
             {
                 return Err(format!("layout settings changed: {}", l.name));

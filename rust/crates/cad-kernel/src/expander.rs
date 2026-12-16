@@ -57,7 +57,7 @@ pub fn build_layer_states(doc: &CadDocument) -> HashMap<String, LayerState> {
         } else {
             ly.line_type.clone()
         };
-        let lw = ly.line_weight.millimeters().filter(|&v| v > 0.0);
+        let lw = ly.line_weight.millimeters().filter(|&v| v >= 0.0);
         let transparency_alpha = match ly.transparency {
             acadrust::types::Transparency::Explicit(val) => 255u8.saturating_sub(val).max(16),
             _ => 255,

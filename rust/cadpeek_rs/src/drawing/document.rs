@@ -42,7 +42,7 @@ pub(super) fn build(d: Drawing) -> Result<(CadDocument, Batch), String> {
             d.entities
                 .iter()
                 .filter_map(|item| {
-                    if item["type"] != "dimension" {
+                    if item["type"] != "dimension" || item["axis"].is_null() {
                         return None;
                     }
                     let i = usize::from(item["axis"] == "y");
@@ -58,6 +58,7 @@ pub(super) fn build(d: Drawing) -> Result<(CadDocument, Batch), String> {
         style.dimtxt = positive(h, "dimension_height")?;
         style.dimzin = 10;
         style.dimdec = 3;
+        style.dimadec = style.dimdec;
         style.dimasz = h * 0.7;
         style.dimexe = h * 0.5;
         style.dimexo = h * 0.25;
@@ -163,7 +164,9 @@ pub(super) fn build(d: Drawing) -> Result<(CadDocument, Batch), String> {
 
 pub(super) fn weight(item: &Item) -> usize {
     match &item.shape {
-        Shape::Polyline { points, .. } => points.len(),
+        Shape::Polyline { points, .. } | Shape::Leader { points, .. } => points.len(),
+        Shape::Multileader { points, value, .. } => points.len() * 3 + value.len(),
+        Shape::Table { cells, .. } => cells.iter().flatten().map(|s| s.len() + 2).sum(),
         Shape::Dimension { .. } => 10,
         Shape::Spline { control_points, .. } => control_points.len() * 8,
         Shape::Hatch { points, holes, .. } => {

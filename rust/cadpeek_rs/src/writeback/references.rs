@@ -42,6 +42,11 @@ pub(crate) fn check_references(
         if deleted.is_empty() {
             continue;
         }
+        if let EntityType::Leader(leader) = entity {
+            if linked(&leader.annotation_handle) {
+                return reject(c.handle, "LEADER annotation");
+            }
+        }
         if c.reactors.iter().any(linked) || xdata(&c.extended_data) {
             return reject(c.handle, "reactor or XDATA");
         }
