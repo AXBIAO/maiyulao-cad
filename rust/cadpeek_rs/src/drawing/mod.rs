@@ -7,6 +7,8 @@ mod dimensions;
 mod document;
 mod entities;
 mod layouts;
+mod parameters;
+mod path;
 mod properties;
 mod schema;
 mod snap;

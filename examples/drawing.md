@@ -89,15 +89,17 @@ not editable targets.
 | Command | Native operation |
 | --- | --- |
 | `add` | Entity fields as in `create`; optional `id` |
-| `offset` | LINE, positive `distance`, `side` left/right relative to drawing direction |
-| `trim` | LINE, `against` finite cutting lines and `pick` inside the interval to remove. First survivor retains the source handle. For a split, `result_handles` and aliases `id.0`, `id.1` follow source direction. |
-| `extend` | LINE to finite boundary LINE `to`; optional `end` start/end |
-| `break` | Project `at` (alias `from`) onto a LINE to split it, or remove the interval between `at` and `to`. Both projections must be interior. Same survivor convention as `trim`. |
+| `offset` | LINE, ARC, CIRCLE or LWPOLYLINE; positive `distance`, `side` left/right relative to drawing direction. ARC/CIRCLE also accept inside/outside. |
+| `trim` | Finite curves in `against` and a `pick` in the interval to remove. First survivor retains the source handle. For a split, `result_handles` and aliases `id.0`, `id.1` follow source direction. |
+| `extend` | Extend a LINE, ARC or end segment of an open LWPOLYLINE to the first hit on finite curve `to`; specify `end` start/end when both are possible. |
+| `break` | Project `at` (alias `from`) and optional `to` onto the curve. One interior point splits an open path; two interior points remove a gap. Closed curves require two points and remove the forward interval. |
 | `fillet` | Two LINE `refs` or `handles`, `radius` in model units. A positive radius inserts a native tangent ARC. Zero trims/extends to a sharp corner, retaining both handles. |
 | `chamfer` | Two LINE `refs` or `handles`, positive setbacks `distance` and optional `distance2` (defaults to the first). Creates a LINE. |
 | `mirror` | `refs` or `handles`, `axis` of two XY points. `keep_source` defaults to true. False updates in place, without new handles. |
 | `array` | One `ref` or `handle_hex`, `rows`, `cols`, signed Model XY `spacing:[dx,dy]`. Row-major, original included as cell zero. Independent copies, not an associative array. |
-| `join` | `refs` or `handles` in chain order, optional endpoint `tolerance` in drawing units. Compatible lines become one LWPOLYLINE, replacing the inputs. |
+| `join` | `refs` or `handles` in chain order, optional endpoint `tolerance` in drawing units. Compatible LINE, ARC and open LWPOLYLINE inputs become one LWPOLYLINE with signed bulges. |
+| `bind_parameter` | Bind a named `parameter` on a linear dimension to explicit `targets` (see example below). |
+| `set_parameter` | Address the driver by `handle_hex` and supply `parameter` and positive `value` in Model units. |
 | `set` | Layer, color, lineweight, linetype; LINE from/to; TEXT value. For a private, regenerable XY linear dimension: text_override, offset, from/to. Shared or nonstandard dimension graphics are refused. For an attributed INSERT, supply only `attributes`. |
 
 For crossing lines use `picks` to select the two **retained** sides in input
@@ -150,12 +152,84 @@ The writer may normalize the DXF inline attribute owner from the containing
 layout to the same parent INSERT.
 
 Model points accept `[x,y]` or `{"snap":"midpoint","of":"edge"}` with optional
-XY `offset`. Use `endpoint` with `end` start/end or `near`; LINE/ARC `midpoint`;
-`intersection` with `of` two finite LINE references; LINE `perpendicular`
-with `base` (defaults to the line's resolved `from`); LINE/CIRCLE `nearest`
-with `near`; ARC/CIRCLE `center`; CIRCLE `quadrant` index 0..3 counterclockwise
-from +X; LWPOLYLINE `vertex` with zero-based `index`. Unsupported or ambiguous
-constructions fail the request rather than using display chords.
+XY `offset`. Use `endpoint` with `end` start/end or `near`, `intersection`
+with two references in `of`, `nearest` with `near`, and `perpendicular` or
+`tangent` with `base` (defaults to the resolved `from`). Use `near` to choose
+between multiple intersections or tangent points. A tie is an error. Use
+`center` or `quadrant` (index 0..3 counterclockwise from +X) on circular
+curves, and `vertex` with a zero-based `index` on LWPOLYLINE.
+
+`midpoint` and `{"snap":"parameter","of":"path","index":1,"parameter":0.25}`
+use fractions of a single native segment, not the chord of an arc. Specify
+the segment index for multi-segment paths. CIRCLE starts at +X, CCW.
+`snaps` on created entity rows and edit changes records the unshifted point
+and source handles with segment parameters where applicable. `source_intervals`
+on trim/break gives the retained ranges in segment-index-plus-fraction units
+(a range can cross the closing seam). These are historical receipts, not links.
+
+Curve operations use Model XY LINE, ARC, CIRCLE and LWPOLYLINE with circular
+bulges. Cutting a circle produces a native ARC. Unsupported cases such as
+coincident supporting circles, collapsed or multi-result offsets, variable-width
+or vertex-ID remapping, and ambiguous picks fail instead of tessellating.
+
+## Persistent one-way dimensions
+
+The [parametric opening](parametric-opening.json) binds the dimension to the
+right jamb, two wall endpoints, leaf, swing radius and a WIDTH attribute.
+Only the driver handle, parameter name and snapshot are needed on reopening.
+
+```sh
+maiyulao-cad annotate --create examples/parametric-opening.json -o base.dwg --json > base.json
+jq '{snapshot_version,operations:[{op:"set_parameter",parameter:"width",value:1000,handle_hex:.changes[-1].handle_hex}]}' base.json |
+  maiyulao-cad annotate base.dwg --edit - -o wider.dwg --json
+```
+
+For MCP pass the creation object to `cad_annotate` as `create` with `out`;
+then call it with `file`, a new `out` and the same `edit` object used here:
+
+```python
+from pathlib import Path
+import json
+from cadpeek import create_drawing, edit_drawing
+
+r = create_drawing(json.loads(Path("examples/parametric-opening.json").read_text()), "base.dxf")
+edit = {"snapshot_version": r["snapshot_version"], "operations": [{
+    "op": "set_parameter", "handle_hex": r["changes"][-1]["handle_hex"],
+    "parameter": "width", "value": 1000
+}]}
+updated = edit_drawing("base.dxf", edit, "wider.dxf")
+assert updated["associations_updated"]
+```
+
+This prototype stores `CADPEEK_PARAM_V1` XDATA on a private, horizontal or
+vertical Model dimension without text overrides. It fixes the first witness
+and moves the second along the measured axis. Each of 1..32 distinct targets
+uses `of` and `field`. LINE `from`, `to` or `translate` adds the change
+times `direction:[dx,dy]`. ARC/CIRCLE `radius` and INSERT `attribute` (with
+`tag`) must already match the dimension and take the new value. Each target
+can have only one driver. Stale target geometry, conflicting ownership or
+a collapsed/reversed line aborts publication. The caller chooses the directions
+and design limits. No automatic inference, two-way solver or third-party
+CAD regeneration is implied. Keep the XDATA when processing files externally.
+
+## Engineering dimensions
+
+```json
+[
+  {"type":"dimension","mode":"aligned","from":[0,0],"to":[3000,4000],"offset":300},
+  {"type":"dimension","mode":"radius","of":"swing","offset":120},
+  {"type":"dimension","mode":"diameter","of":"rim","parameter":0.25}
+]
+```
+
+`aligned` uses a signed normal offset, and accepts `of` an open single span
+instead of `from` and `to`. Radial modes take a center and rim point via
+`from` and `to` or an `of` reference to one circular span. The optional
+parameter selects the rim point (default arc midpoint or circle +X).
+`offset` is a nonnegative leader extension for radial modes. These references
+are one-shot. Dimension styles also take `arrow_type` (`closed_filled` or
+`architectural_tick`), `extension_length`, `extension_offset` and `text_gap`.
+For ticks `arrow_size` sets DIMTSZ, the half length of the slash.
 
 For block counts, `types:["INSERT"]` alone is equivalent to `instances:true`,
 not a filter on expanded children. Do not mix it with other entity types.

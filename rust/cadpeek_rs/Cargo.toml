@@ -103,6 +103,7 @@ tempfile = { workspace = true }
 tiny-skia = "0.12"
 curvo = { version = "=0.3.3", default-features = false }
 kurbo = "0.13.1"
+cavalier_contours = "0.9.0"
 nalgebra = { version = "0.35", default-features = false, features = ["std"] }
 xxhash-rust = { version = "0.8", features = ["xxh3", "std"] }
 yoke = { version = "0.8", features = ["derive"] }

@@ -1,8 +1,12 @@
 //! One-shot point expressions in native Model coordinates, never display chords.
-use super::{batch::Batch, schema::Point};
+use super::{
+    batch::{hex, Batch},
+    path::{select, Path},
+    schema::Point,
+};
 use acadrust::{CadDocument, EntityType, Vector3};
 use geo::line_intersection::{line_intersection, LineIntersection};
-use kurbo::{Line, ParamCurve, ParamCurveNearest, Point as P};
+use kurbo::{Line, Point as P};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -41,6 +45,7 @@ struct Snap {
     of: Value,
     end: Option<String>,
     index: Option<usize>,
+    parameter: Option<f64>,
     near: Option<Point>,
     base: Option<Point>,
     #[serde(default)]
@@ -52,6 +57,7 @@ fn resolve(
     batch: &Batch,
     s: Snap,
     from: Option<Point>,
+    trace: &mut Value,
 ) -> Result<Point, String> {
     let entity = |id: &str| batch.source(doc, id);
     let at = |[x, y]: Point| P::new(x, y);
@@ -70,88 +76,127 @@ fn resolve(
         _ => Err("invalid endpoint selector"),
     };
     let mode = s.snap.as_str();
+    trace["snap"] = json!(mode);
+    let mut sources = vec![];
+    let mut source = |e: &EntityType, path: &Path, t: Option<f64>| {
+        let mut src = json!({"handle_hex":hex(e.common().handle)});
+        if let Some(t) = t {
+            let index = (t.floor() as usize).min(path.spans.len() - 1);
+            src["segment_index"] = json!(index);
+            src["parameter"] = json!(t - index as f64);
+        }
+        sources.push(src);
+    };
     if (s.end.is_some() && mode != "endpoint")
-        || (s.index.is_some() && !matches!(mode, "vertex" | "quadrant"))
-        || (s.base.is_some() && mode != "perpendicular")
+        || (s.index.is_some() && !matches!(mode, "vertex" | "quadrant" | "parameter" | "midpoint"))
+        || (s.base.is_some() && !matches!(mode, "perpendicular" | "tangent"))
+        || (s.parameter.is_some() && mode != "parameter")
     {
         return Err("invalid selector for snap mode".into());
     }
     let p = if mode == "intersection" {
         let [a, b]: [String; 2] =
             serde_json::from_value(s.of).map_err(|_| "intersection needs two references")?;
-        hit(line(entity(&a)?)?, line(entity(&b)?)?)?.ok_or("no intersection on finite lines")?
+        let (ea, eb) = (entity(&a)?, entity(&b)?);
+        let (pa, pb) = (Path::new(ea)?, Path::new(eb)?);
+        let hits = pa.hits(&pb)?;
+        let p = select(hits.iter().map(|hit| hit.point).collect(), s.near.map(at))?;
+        for hit in hits.iter().filter(|hit| hit.point == p) {
+            source(ea, &pa, Some(hit.first));
+            source(eb, &pb, Some(hit.second));
+        }
+        p
     } else {
         let e = entity(s.of.as_str().ok_or("expected snap reference")?)?;
-        match e {
-            EntityType::Line(_) => {
-                let l = line(e)?;
-                match mode {
-                    "midpoint" => l.midpoint(),
-                    "endpoint" => endpoint(l.p0, l.p1)?,
-                    "nearest" | "perpendicular" => {
-                        let base = if mode == "nearest" {
-                            s.near
-                        } else {
-                            s.base.or(from)
-                        }
-                        .ok_or("missing near or perpendicular base")?;
-                        let base = at(base);
-                        let nearest = l.eval(l.nearest(base, 0.).t);
-                        let d = l.p1 - l.p0;
-                        if mode == "perpendicular"
-                            && ((base - l.p0).dot(d) < 0. || (base - l.p1).dot(d) > 0.)
-                        {
-                            return Err("perpendicular foot outside segment".into());
-                        }
-                        nearest
+        let path = Path::new(e)?;
+        let spans = &path.spans;
+        let mut param = None;
+        let p = match mode {
+            "nearest" => {
+                let (t, p) = path.nearest(at(s.near.ok_or("nearest requires near")?))?;
+                param = Some(t);
+                p
+            }
+            "tangent" | "perpendicular" => {
+                let base = at(s.base.or(from).ok_or("missing base")?);
+                let mut pts = vec![];
+                for (i, span) in spans.iter().enumerate() {
+                    for p in span.feet(base, mode == "tangent")? {
+                        pts.push((p, i as f64 + span.parameter(p)));
                     }
-                    _ => return Err("unsupported LINE snap".into()),
+                }
+                let p = select(
+                    pts.iter().map(|(p, _)| *p).collect(),
+                    s.near.map(at).or((mode == "perpendicular").then_some(base)),
+                )?;
+                for (_, t) in pts.into_iter().filter(|(q, _)| *q == p) {
+                    source(e, &path, Some(t))
+                }
+                p
+            }
+            "parameter" | "midpoint" => {
+                let t = if mode == "midpoint" {
+                    0.5
+                } else {
+                    s.parameter.ok_or("missing parameter")?
+                };
+                if !(0. ..=1.).contains(&t) || (spans.len() > 1 && s.index.is_none()) {
+                    return Err("expected segment index and parameter 0..1".into());
+                }
+                param = Some(s.index.unwrap_or(0) as f64 + t);
+                spans
+                    .get(s.index.unwrap_or(0))
+                    .ok_or("invalid segment index")?
+                    .at(t)
+            }
+            "endpoint" if !path.closed => {
+                let p = endpoint(spans[0].chord.p0, spans.last().unwrap().chord.p1)?;
+                param = Some(
+                    if s.end.as_deref() == Some("end") || p != spans[0].chord.p0 {
+                        spans.len() as f64
+                    } else {
+                        0.
+                    },
+                );
+                p
+            }
+            "vertex" if matches!(e, EntityType::LwPolyline(_)) => {
+                let i = s.index.ok_or("vertex requires index")?;
+                param = Some(i as f64);
+                if i == spans.len() && !path.closed {
+                    spans[i - 1].chord.p1
+                } else {
+                    spans.get(i).ok_or("invalid vertex index")?.chord.p0
                 }
             }
-            EntityType::Arc(a) if a.normal == Vector3::UNIT_Z && a.center.z == 0. => match mode {
-                "center" => xy(a.center),
-                "midpoint" => xy(a.midpoint()),
-                "endpoint" => endpoint(xy(a.start_point()), xy(a.end_point()))?,
-                _ => return Err("unsupported ARC snap".into()),
-            },
-            EntityType::Circle(c) if c.normal == Vector3::UNIT_Z && c.center.z == 0. => {
+            "center" | "quadrant" if spans.len() == 1 => {
+                let arc = spans[0].arc.ok_or("expected circular curve")?;
                 match mode {
-                    "center" => xy(c.center),
+                    "center" => arc.center,
                     "quadrant" => {
                         let d = [(1., 0.), (0., 1.), (-1., 0.), (0., -1.)];
                         let (x, y) = d
                             .get(s.index.ok_or("quadrant requires index 0..3")?)
                             .ok_or("invalid quadrant")?;
-                        xy(c.center) + kurbo::Vec2::new(*x, *y) * c.radius
-                    }
-                    "nearest" => {
-                        let d = at(s.near.ok_or("nearest requires near")?) - xy(c.center);
-                        if d.hypot() == 0. {
-                            return Err("AMBIGUOUS_SNAP: near is the center".into());
+                        let q = arc.center + kurbo::Vec2::new(*x, *y) * arc.radii.x;
+                        param = Some(spans[0].parameter(q));
+                        if spans[0].parameter(q) > 1. {
+                            return Err("quadrant outside arc".into());
                         }
-                        xy(c.center) + d.normalize() * c.radius
+                        q
                     }
                     _ => return Err("unsupported CIRCLE snap".into()),
                 }
             }
-            EntityType::LwPolyline(p) if p.normal == Vector3::UNIT_Z && p.elevation == 0. => {
-                let vertex = |i: usize| {
-                    p.vertices
-                        .get(i)
-                        .map(|v| P::new(v.location.x, v.location.y))
-                        .ok_or("invalid vertex index")
-                };
-                match mode {
-                    "vertex" => vertex(s.index.ok_or("vertex requires index")?)?,
-                    "endpoint" if !p.is_closed => {
-                        endpoint(vertex(0)?, vertex(p.vertices.len() - 1)?)?
-                    }
-                    _ => return Err("specify a polyline vertex".into()),
-                }
-            }
             _ => return Err("unsupported source for XY snap".into()),
+        };
+        if !matches!(mode, "perpendicular" | "tangent") {
+            source(e, &path, param)
         }
+        p
     };
+    trace["sources"] = Value::Array(sources);
+    trace["point"] = json!(coords(p));
     let result = p + kurbo::Vec2::new(s.offset[0], s.offset[1]);
     if !result.is_finite() {
         return Err("non-finite snap".into());
@@ -159,18 +204,32 @@ fn resolve(
     Ok(coords(result))
 }
 
-pub(super) fn points(doc: &CadDocument, batch: &Batch, item: &mut Value) -> Result<(), String> {
+pub(super) fn points(
+    doc: &CadDocument,
+    batch: &Batch,
+    item: &mut Value,
+) -> Result<Vec<Value>, String> {
     let mut from = None;
-    let visit = |v: &mut Value, base: Option<Point>| -> Result<(), String> {
+    let mut traces = vec![];
+    let mut visit = |v: &mut Value,
+                     base: Option<Point>,
+                     key: &str,
+                     index: Option<usize>|
+     -> Result<(), String> {
         if v.is_object() {
             let s = serde_json::from_value(v.take()).map_err(|e| e.to_string())?;
-            *v = json!(resolve(doc, batch, s, base)?);
+            let mut trace = json!({"field":key});
+            if let Some(i) = index {
+                trace["index"] = json!(i)
+            }
+            *v = json!(resolve(doc, batch, s, base, &mut trace)?);
+            traces.push(trace);
         }
         Ok(())
     };
     for key in ["from", "to", "at", "center", "origin", "pick"] {
         if let Some(v) = item.get_mut(key) {
-            visit(v, if key == "to" { from } else { None })?;
+            visit(v, if key == "to" { from } else { None }, key, None)?;
             if key == "from" {
                 from = serde_json::from_value(v.clone()).ok();
             }
@@ -178,10 +237,10 @@ pub(super) fn points(doc: &CadDocument, batch: &Batch, item: &mut Value) -> Resu
     }
     for key in ["points", "control_points", "axis", "picks"] {
         if let Some(list) = item.get_mut(key).and_then(Value::as_array_mut) {
-            for v in list {
-                visit(v, None)?;
+            for (i, v) in list.iter_mut().enumerate() {
+                visit(v, None, key, Some(i))?;
             }
         }
     }
-    Ok(())
+    Ok(traces)
 }

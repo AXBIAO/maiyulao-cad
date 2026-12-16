@@ -2,18 +2,20 @@
 use super::{
     batch::{handle, hex, Batch},
     entities::{point, positive},
+    path::{Path, EPS},
     properties::{self, Weight},
     schema::Point,
-    snap::{coords, hit, line},
+    snap::{coords, line},
     transforms::validate,
 };
 use acadrust::{CadDocument, EntityType, Handle, LwPolyline, Vector2};
-use kurbo::{Line, ParamCurve, ParamCurveNearest, Point as P};
+use kurbo::{Line, Point as P};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
 mod construction;
+mod cut;
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -133,38 +135,6 @@ fn insert(doc: &mut CadDocument, mut e: EntityType) -> Result<Handle, String> {
     doc.add_entity(e).map_err(|e| e.to_string())
 }
 
-fn split(
-    doc: &mut CadDocument,
-    batch: &mut Batch,
-    h: Handle,
-    a: f64,
-    b: f64,
-    result: &mut Value,
-) -> Result<Vec<Handle>, String> {
-    let source = target(doc, h)?;
-    let l = line(source)?;
-    if !(0.0..=1.0).contains(&a) || !(a..=1.0).contains(&b) || (a == 0. && b == 1.) {
-        return Err("invalid split interval".into());
-    }
-    let first = segment(
-        source,
-        if a > 0. {
-            l.subsegment(0.0..a)
-        } else {
-            l.subsegment(b..1.0)
-        },
-    )?;
-    let mut out = vec![h];
-    if a > 0. && b < 1. {
-        batch.reserve(1, 1)?;
-        out.push(insert(doc, segment(source, l.subsegment(b..1.0))?)?);
-    }
-    replace(doc, h, first)?;
-    batch.modified.insert(h);
-    result["removed_length"] = json!((b - a) * l.length());
-    Ok(out)
-}
-
 pub(super) fn apply(
     doc: &mut CadDocument,
     batch: &mut Batch,
@@ -207,16 +177,28 @@ pub(super) fn apply(
         }
         Command::Break { handle_hex, at, to } => {
             let h = handle(&handle_hex)?;
-            let l = line(target(doc, h)?)?;
-            let param = |[x, y]: Point| l.nearest(P::new(x, y), 0.).t;
-            let a = param(at);
-            let b = to.map(param).unwrap_or(a);
-            if a <= 0. || a >= 1. || b <= 0. || b >= 1. || (to.is_some() && a == b) {
+            let path = Path::new(target(doc, h)?)?;
+            let a = path.nearest(P::new(at[0], at[1]))?.0;
+            let b = if let Some(q) = to {
+                path.nearest(P::new(q[0], q[1]))?.0
+            } else {
+                a
+            };
+            let n = path.spans.len() as f64;
+            if (to.is_some() && (a - b).abs() <= EPS)
+                || (path.closed && to.is_none())
+                || (!path.closed && (a.min(b) <= 0. || a.max(b) >= n))
+            {
                 return Err(
                     "break requires distinct interior projections; omit to for a single cut".into(),
                 );
             }
-            split(doc, batch, h, a.min(b), a.max(b), &mut result)?
+            let interval = if path.closed {
+                (a, if b < a { b + n } else { b })
+            } else {
+                (a.min(b), a.max(b))
+            };
+            cut::split(doc, batch, h, &path, interval, &mut result)?
         }
         Command::Fillet {
             handles,
@@ -247,21 +229,10 @@ pub(super) fn apply(
             side,
         } => {
             existing = 0;
-            batch.reserve(1, 1)?;
             let source = target(doc, handle(&handle_hex)?)?;
-            let l = line(source)?;
-            let sign = match side.as_str() {
-                "left" => 1.,
-                "right" => -1.,
-                _ => return Err("side must be left or right".into()),
-            };
-            let delta =
-                (l.p1 - l.p0).normalize().turn_90() * (sign * positive(distance, "distance")?);
-            let shifted = Line::new(l.p0 + delta, l.p1 + delta);
-            if shifted.p0 == l.p0 || shifted.p1 == l.p1 {
-                return Err("offset below coordinate resolution".into());
-            }
-            let h = insert(doc, segment(source, shifted)?)?;
+            let shifted = cut::offset(source, positive(distance, "distance")?, &side)?;
+            batch.reserve(1, Path::new(&shifted)?.spans.len())?;
+            let h = insert(doc, shifted)?;
             result["new_handle_hex"] = json!(hex(h));
             vec![h]
         }
@@ -272,25 +243,33 @@ pub(super) fn apply(
         } => {
             let h = handle(&handle_hex)?;
             let source = target(doc, h)?;
-            let l = line(source)?;
+            let path = Path::new(source)?;
             if against.is_empty() || against.len() > 1024 {
                 return Err("expected 1..1024 cutting edges".into());
             }
-            let mut cuts = vec![0., 1.];
+            let n = path.spans.len() as f64;
+            let mut cuts = if path.closed { vec![] } else { vec![0., n] };
             for key in against {
-                let p = hit(l, line(batch.source(doc, &key)?)?)?
-                    .ok_or_else(|| format!("cutting edge {key} misses target"))?;
-                cuts.push(l.nearest(p, 0.).t);
+                let hits = path.hits(&Path::new(batch.source(doc, &key)?)?)?;
+                if hits.is_empty() {
+                    return Err(format!("cutting edge {key} misses target"));
+                }
+                cuts.extend(hits.into_iter().map(|hit| hit.first));
             }
             cuts.sort_by(f64::total_cmp);
-            cuts.dedup();
-            let t = l.nearest(P::new(pick[0], pick[1]), 0.).t;
-            if cuts.len() < 3 || cuts.iter().any(|c| (c - t).abs() <= 64. * f64::EPSILON) {
+            cuts.dedup_by(|a, b| (*a - *b).abs() <= EPS);
+            let t = path.nearest(P::new(pick[0], pick[1]))?.0;
+            let required = if path.closed { 2 } else { 3 };
+            if cuts.len() < required || cuts.iter().any(|c| (c - t).abs() <= EPS) {
                 return Err("trim needs an interior cut and a pick away from cuts".into());
             }
             let i = cuts.partition_point(|v| *v < t);
-            let (a, b) = (cuts[i - 1], cuts[i]);
-            split(doc, batch, h, a, b, &mut result)?
+            let interval = if i == 0 || i == cuts.len() {
+                (*cuts.last().unwrap(), cuts[0] + n)
+            } else {
+                (cuts[i - 1], cuts[i])
+            };
+            cut::split(doc, batch, h, &path, interval, &mut result)?
         }
         Command::Extend {
             handle_hex,
@@ -299,29 +278,13 @@ pub(super) fn apply(
         } => {
             let h = handle(&handle_hex)?;
             let source = target(doc, h)?;
-            let l = line(source)?;
-            let bound = line(batch.source(doc, &to)?)?;
-            let p = l
-                .crossing_point(bound)
-                .filter(|v| v.is_finite())
-                .ok_or("no unique intersection")?;
-            let t = (p - bound.p0).dot(bound.p1 - bound.p0) / (bound.p1 - bound.p0).hypot2();
-            if !(0.0..=1.0).contains(&t) {
-                return Err("extension misses boundary segment".into());
-            }
-            let d = l.p1 - l.p0;
-            let extended = match end.as_deref() {
-                None | Some("start") if (p - l.p0).dot(d) < 0. => Line::new(p, l.p1),
-                None | Some("end") if (p - l.p1).dot(d) > 0. => Line::new(l.p0, p),
-                _ => return Err("intersection does not extend the selected end".into()),
-            };
-            replace(doc, h, segment(source, extended)?)?;
+            let extended = cut::extend(source, batch.source(doc, &to)?, end.as_deref())?;
+            replace(doc, h, extended)?;
             batch.modified.insert(h);
             vec![h]
         }
         Command::Join { handles, tolerance } => {
             existing = 0;
-            batch.reserve(1, handles.len())?;
             if !(2..=1024).contains(&handles.len()) || tolerance < 0. {
                 return Err("join needs 2..1024 ordered lines and nonnegative tolerance".into());
             }
@@ -334,10 +297,27 @@ pub(super) fn apply(
             }
             let mut common = target(doc, ids[0])?.common().clone();
             let mut points: Vec<P> = Vec::new();
+            let mut bulges = Vec::<f64>::new();
             for &id in &ids {
                 let e = target(doc, id)?;
                 let c = e.common();
-                let mut l = line(e)?;
+                let path = Path::new(e)?;
+                if path.closed {
+                    return Err("join requires open paths".into());
+                }
+                if let EntityType::LwPolyline(p) = e {
+                    cut::simple(p)?;
+                    if p.constant_width != 0. || p.plinegen {
+                        return Err("unsupported join width or PLINEGEN".into());
+                    }
+                }
+                let mut pts = vec![path.spans[0].chord.p0];
+                let mut bs = vec![];
+                for span in path.spans {
+                    pts.push(span.chord.p1);
+                    bs.push(span.arc.map_or(0., |a| (a.sweep_angle / 4.).tan()));
+                }
+                let l = Line::new(pts[0], *pts.last().unwrap());
                 if c.layer != common.layer
                     || c.line_weight != common.line_weight
                     || c.linetype != common.linetype
@@ -352,11 +332,20 @@ pub(super) fn apply(
                 {
                     return Err("join requires compatible independent line properties".into());
                 }
-                if points.len() == 2
+                if id == ids[1]
                     && points[0].distance(l.p0).min(points[0].distance(l.p1)) <= tolerance
-                    && points[1].distance(l.p0).min(points[1].distance(l.p1)) > tolerance
+                    && points
+                        .last()
+                        .unwrap()
+                        .distance(l.p0)
+                        .min(points.last().unwrap().distance(l.p1))
+                        > tolerance
                 {
                     points.reverse();
+                    bulges.reverse();
+                    for b in &mut bulges {
+                        *b = -*b;
+                    }
                 }
                 if let Some(last) = points.last() {
                     match (
@@ -364,7 +353,13 @@ pub(super) fn apply(
                         last.distance(l.p1) <= tolerance,
                     ) {
                         (true, false) => {}
-                        (false, true) => l = l.reversed(),
+                        (false, true) => {
+                            pts.reverse();
+                            bs.reverse();
+                            for b in &mut bs {
+                                *b = -*b;
+                            }
+                        }
                         _ => {
                             return Err(
                                 "join needs an ordered chain with unique matching endpoints".into(),
@@ -374,8 +369,13 @@ pub(super) fn apply(
                 } else {
                     points.push(l.p0);
                 }
-                points.push(l.p1);
+                points.extend(pts.into_iter().skip(1));
+                bulges.extend(bs);
+                if points.len() > 4096 {
+                    return Err("join exceeds 4096 vertices".into());
+                }
             }
+            batch.reserve(1, points.len())?;
             let closed = points[0].distance(*points.last().unwrap()) <= tolerance;
             if closed {
                 points.pop();
@@ -390,6 +390,9 @@ pub(super) fn apply(
             }
             let mut poly =
                 LwPolyline::from_points(points.iter().map(|p| Vector2::new(p.x, p.y)).collect());
+            for (v, b) in poly.vertices.iter_mut().zip(bulges) {
+                v.bulge = b
+            }
             if closed {
                 poly.close();
             }

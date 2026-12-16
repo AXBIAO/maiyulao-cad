@@ -903,9 +903,10 @@ const DIFF_ARGS: &[ArgSpec] = &[
 macro_rules! operations_schema {
     () => { r#"{"type":"array","minItems":1,"maxItems":1024,"items":{
         "type":"object","required":["op"],
-        "description":"Ordered XY Model commands. Address a source by handle_hex (edit) or ref (earlier id). add takes entity fields; set takes layer/color/lineweight/linetype, TEXT value, LINE from/to or linear dimension text_override/offset/from/to. Line commands: offset distance/side, trim against and pick, extend to a finite LINE, join ordered handles. Use id to name results (id.0/id.1 after a split). Existing transforms require etype and exact block for INSERT. Snap point: {snap,of,end?,near?,index?,base?,offset?}; endpoint start/end, midpoint, center, vertex/quadrant index, perpendicular, nearest, intersection of two line refs.",
+        "description":"Ordered XY Model commands. Address a source by handle_hex (edit) or ref (earlier id). add takes entity fields; set takes layer/color/lineweight/linetype, TEXT value, LINE from/to or linear dimension text_override/offset/from/to. LINE/ARC/CIRCLE/LWPOLYLINE: offset distance/side, trim against and pick, extend open ends to a finite boundary, join ordered open paths. Use id to name results (id.0/id.1 after a split). Transforms require etype and exact block for INSERT. Snap point: {snap,of,end?,near?,index?,base?,offset?,parameter?}; endpoint start/end, midpoint, center, vertex/quadrant index, parameter 0..1 with segment index, perpendicular, tangent, nearest, intersection of two curve refs. Use near to select among solutions.",
         "properties":{
-            "op":{"enum":["add","set","offset","trim","extend","join","break","fillet","chamfer","mirror","array","move_insert","move","copy","rotate","scale","delete"]},
+            "op":{"enum":["add","set","offset","trim","extend","join","break","fillet","chamfer","mirror","array","bind_parameter","set_parameter","move_insert","move","copy","rotate","scale","delete"]},
+            "targets":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","required":["of","field"],"properties":{"of":{"type":"string"},"field":{"enum":["from","to","translate","radius","attribute"]},"direction":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}},"tag":{"type":"string"}}},"description":"Explicit dependents of a linear dimension. LINE fields require direction per unit change; attribute requires tag. Radius or attribute must equal the driving value."},
             "attributes":{"type":"object","additionalProperties":{"type":"string"},"description":"INSERT tag values by ATTDEF name. Use set with attributes only for an existing instance."},
             "keep_source":{"type":"boolean","default":true},
             "rows":{"type":"integer","minimum":1},"cols":{"type":"integer","minimum":1},
@@ -917,7 +918,7 @@ macro_rules! operations_schema {
             "type":{"type":"string"},"etype":{"type":"string"},"block":{"type":"string"},
             "layer":{"type":"string"},"color":{"type":"integer"},"linetype":{"type":"string"},
             "lineweight":{"type":["integer","string"]},"text_override":{"type":"string"},"offset":{"type":"number"},
-            "distance":{"type":"number","exclusiveMinimum":0},"side":{"enum":["left","right"]},
+            "distance":{"type":"number","exclusiveMinimum":0},"side":{"enum":["left","right","inside","outside"]},
             "against":{"type":"array","items":{"type":"string"}},"end":{"enum":["start","end"]},
             "handles":{"type":"array","items":{"type":"string"}},"refs":{"type":"array","items":{"type":"string"}},
             "tolerance":{"type":"number","minimum":0},"delta":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},
@@ -932,7 +933,7 @@ macro_rules! operations_schema {
                 {"properties":{"op":{"const":"fillet"}},"required":["radius"]},
                 {"properties":{"op":{"const":"chamfer"}},"required":["distance"]}
              ]},
-            {"properties":{"op":{"enum":["move_insert","move","copy","rotate","scale","delete","offset","set","trim","extend","array","break"]}},
+            {"properties":{"op":{"enum":["move_insert","move","copy","rotate","scale","delete","offset","set","trim","extend","array","break","bind_parameter","set_parameter"]}},
              "oneOf":[{"required":["ref"]},{"required":["handle_hex"]}],
              "anyOf":[
                 {"properties":{"op":{"const":"move_insert"}},"required":["block","delta"]},
@@ -944,7 +945,9 @@ macro_rules! operations_schema {
                 {"properties":{"op":{"const":"trim"}},"required":["against","pick"]},
                 {"properties":{"op":{"const":"extend"}},"required":["to"]},
                 {"properties":{"op":{"const":"array"}},"required":["rows","cols","spacing"]},
-                {"properties":{"op":{"const":"break"}},"description":"Project at (or from) and optional to onto the interior of a LINE.","oneOf":[{"required":["at"]},{"required":["from"]}]},
+                {"properties":{"op":{"const":"break"}},"description":"Project at (alias from) and optional to onto a curve. Closed paths require both points and remove the forward interval.","oneOf":[{"required":["at"]},{"required":["from"]}]},
+                {"properties":{"op":{"const":"bind_parameter"},"parameter":{"type":"string"}},"required":["parameter","targets"]},
+                {"properties":{"op":{"const":"set_parameter"},"parameter":{"type":"string"},"value":{"type":"number","exclusiveMinimum":0}},"required":["parameter","value"]},
                 {"properties":{"op":{"const":"offset"}},"required":["distance","side"]}
              ]}
         ]
@@ -957,7 +960,7 @@ const DRAWING_SCHEMA: &str = concat!(r#"{
     "properties":{
         "units":{"enum":["mm","cm","m","in","ft"]},
         "dimension_height":{"type":"number","exclusiveMinimum":0},
-        "dimension_styles":{"type":"array","maxItems":128,"items":{"type":"object","required":["name","text_height"],"properties":{"name":{"type":"string"},"text_height":{"type":"number","exclusiveMinimum":0},"arrow_size":{"type":"number","exclusiveMinimum":0},"decimals":{"type":"integer","minimum":0,"maximum":8}}}},
+        "dimension_styles":{"type":"array","maxItems":128,"items":{"type":"object","required":["name","text_height"],"properties":{"name":{"type":"string"},"text_height":{"type":"number","exclusiveMinimum":0},"arrow_size":{"type":"number","exclusiveMinimum":0},"arrow_type":{"enum":["architectural_tick","closed_filled"]},"extension_length":{"type":"number","minimum":0},"extension_offset":{"type":"number","minimum":0},"text_gap":{"type":"number","minimum":0},"decimals":{"type":"integer","minimum":0,"maximum":8}}}},
         "layouts":{"type":"array","maxItems":64,"items":{"type":"object","required":["name","paper_mm","viewports"],"properties":{"name":{"type":"string"},"paper_mm":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number","exclusiveMinimum":0}},"viewports":{"type":"array","minItems":1,"items":{"type":"object","required":["center","size","view_center"],"oneOf":[{"required":["view_height"]},{"required":["scale"]}],"description":"center and size in paper mm; view_center and view_height in model units, or scale denominator (50 = 1:50)."}}}}},
         "operations":"#,operations_schema!(),r#",
         "linetypes":{"type":"array","items":{"type":"object","required":["name","pattern"],"description":"pattern: up to 12 signed lengths (dash +, gap -, dot 0)"}},
@@ -966,7 +969,7 @@ const DRAWING_SCHEMA: &str = concat!(r#"{
         "entities":{"type":"array","minItems":1,"items":{
             "type":"object","required":["type"],
             "properties":{"type":{"enum":["line","rect","polyline","circle","arc","text","insert","dimension","ellipse","spline","mtext","hatch"]},"layer":{"type":"string","default":"0"},"attributes":{"type":"object","additionalProperties":{"type":"string"},"description":"INSERT only: values keyed by declared ATTDEF tags."}},
-            "description":"Optional id, layer, color, lineweight, linetype. Model points [x,y] or {snap,of,...} referencing earlier ids. line/rect: from,to. polyline: points,closed?,bulges?. circle: center,radius. arc: center,radius,start_deg,end_deg (CCW). text: at,value,height,rotation_deg?,justify? (MC etc). insert: at,block,scale?,rotation_deg?. dimension: from,to,axis (x or y),offset,style?,text_override?; chain:true with axis or continue_from index inherits start. ellipse: center,major_axis,ratio. spline: degree,control_points. mtext: at,value,height,width,rotation_deg?. hatch: points,holes?,pattern (SOLID or ANSI31),pattern_scale?,pattern_angle?,origin?."
+            "description":"Optional id, layer, color, lineweight, linetype. Model points [x,y] or {snap,of,...} referencing earlier ids. line/rect: from,to. polyline: points,closed?,bulges?. circle: center,radius. arc: center,radius,start_deg,end_deg (CCW). text: at,value,height,rotation_deg?,justify? (MC etc). insert: at,block,scale?,rotation_deg?. dimension: from,to,axis (x or y),offset,style?,text_override?; chain:true or continue_from index. Alternatively mode aligned with offset and from/to or of; radius/diameter with of, parameter 0..1 and optional leader offset. ellipse: center,major_axis,ratio. spline: degree,control_points. mtext: at,value,height,width,rotation_deg?. hatch: points,holes?,pattern (SOLID or ANSI31),pattern_scale?,pattern_angle?,origin?."
         }}
     }
 }"#);

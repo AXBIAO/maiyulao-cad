@@ -256,6 +256,7 @@ pub(super) fn add_item(
         }
         Dimension {
             text_override,
+            mode,
             style,
             from,
             to,
@@ -263,6 +264,7 @@ pub(super) fn add_item(
             offset,
         } => dimension(
             doc,
+            mode,
             from,
             to,
             axis,

@@ -1,17 +1,63 @@
 use super::{
     entities::{block_record, point},
-    schema::{Axis, Point},
+    path::Path,
+    schema::{Axis, DimensionMode, Point},
+    snap::coords,
 };
 use acadrust::{
-    entities::{Dimension, DimensionLinear},
+    entities::{
+        Dimension, DimensionAligned, DimensionDiameter, DimensionLinear, DimensionRadius, Solid,
+    },
     CadDocument, EntityType, Handle, Vector3,
 };
+use serde_json::{json, Value};
+
+pub(super) fn resolve(
+    doc: &CadDocument,
+    batch: &super::batch::Batch,
+    raw: &mut Value,
+) -> Result<(), String> {
+    let obj = raw.as_object_mut().ok_or("missing dimension")?;
+    if let Some(key) = obj.remove("of") {
+        if obj.contains_key("from") || obj.contains_key("to") {
+            return Err("use of or witnesses, not both".into());
+        }
+        let src = batch.source(doc, key.as_str().ok_or("expected curve reference")?)?;
+        let path = Path::new(src)?;
+        let [s] = path.spans.as_slice() else {
+            return Err("expected one span".into());
+        };
+        let (a, b) = match obj["mode"].as_str() {
+            Some("aligned") if !path.closed => (s.chord.p0, s.chord.p1),
+            Some("radius" | "diameter") => {
+                let arc = s.arc.ok_or("expected circular source")?;
+                let t = match obj.remove("parameter") {
+                    Some(t) => t
+                        .as_f64()
+                        .filter(|t| (0. ..=1.).contains(t))
+                        .ok_or("expected parameter 0..1")?,
+                    None if path.closed => 0.,
+                    None => 0.5,
+                };
+                (arc.center, s.at(t))
+            }
+            _ => return Err("unsupported dimension source".into()),
+        };
+        obj.insert("from".into(), json!(coords(a)));
+        obj.insert("to".into(), json!(coords(b)));
+    }
+    if matches!(obj["mode"].as_str(), Some("radius" | "diameter")) {
+        obj.entry("offset").or_insert(json!(0.));
+    }
+    Ok(())
+}
 
 pub(super) fn dimension(
     doc: &mut CadDocument,
+    mode: DimensionMode,
     from: Point,
     to: Point,
-    axis: Axis,
+    axis: Option<Axis>,
     offset: f64,
     index: usize,
     layer: &str,
@@ -20,6 +66,76 @@ pub(super) fn dimension(
 ) -> Result<EntityType, String> {
     let a = point(from);
     let b = point(to);
+    let style = doc.dim_styles.get(style).ok_or("missing dimension style")?;
+    let height = style.dimtxt;
+    if a == b {
+        return Err("coincident dimension points".into());
+    }
+    let mut dim = match (mode, axis) {
+        (DimensionMode::Linear, Some(axis)) => linear(from, to, axis, offset, height)?,
+        (DimensionMode::Aligned, None) => {
+            if offset == 0. {
+                return Err("aligned requires nonzero offset".into());
+            }
+            let mut d = DimensionAligned::new(a, b);
+            d.set_offset(offset);
+            let normal = (d.definition_point - b).normalize();
+            d.base.text_middle_point = (a + b) * 0.5 + normal * (offset.abs() + height);
+            Dimension::Aligned(d)
+        }
+        (DimensionMode::Radius | DimensionMode::Diameter, None) => {
+            if offset < 0. {
+                return Err("negative radial offset".into());
+            }
+            let mut radial = if matches!(mode, DimensionMode::Radius) {
+                let mut d = DimensionRadius::new(a, b);
+                d.leader_length = offset;
+                Dimension::Radius(d)
+            } else {
+                let mut d = DimensionDiameter::new(b, a + (a - b));
+                d.leader_length = offset;
+                Dimension::Diameter(d)
+            };
+            let dir = (b - a).normalize();
+            radial.base_mut().text_middle_point = if offset > 0. {
+                b + dir * offset
+            } else {
+                (a + b) * 0.5
+            } + Vector3::new(-dir.y, dir.x, 0.) * height;
+            radial
+        }
+        _ => return Err("axis is required only for linear dimensions".into()),
+    };
+    let base = dim.base_mut();
+    base.text_user_positioned = true;
+    base.style_name = style.name.clone();
+    base.common.layer = layer.into();
+    if let Some(text) = text_override {
+        super::properties::check_text(&text)?;
+        base.set_text_override(Some(text));
+    }
+    base.block_name = format!("*D{index}");
+    let owner = block_record(doc, &base.block_name, true)?;
+    let entity = EntityType::Dimension(Box::new(dim));
+    let parts = graphics(doc, &entity);
+    if parts.is_empty() {
+        return Err("failed to generate dimension graphics".into());
+    }
+    for mut part in parts {
+        part.common_mut().owner_handle = owner;
+        doc.add_entity(part).map_err(|e| e.to_string())?;
+    }
+    Ok(entity)
+}
+
+fn linear(
+    from: Point,
+    to: Point,
+    axis: Axis,
+    offset: f64,
+    height: f64,
+) -> Result<Dimension, String> {
+    let (a, b) = (point(from), point(to));
     let mut dim = match axis {
         Axis::X => DimensionLinear::horizontal(a, b),
         Axis::Y => DimensionLinear::vertical(a, b),
@@ -39,35 +155,77 @@ pub(super) fn dimension(
     }
     dim.definition_point = point(end);
     end[along] = from[along] * 0.5 + to[along] * 0.5;
-    let style = doc.dim_styles.get(style).ok_or("missing dimension style")?;
-    dim.base.style_name = style.name.clone();
-    let height = style.dimtxt;
     end[across] += offset.signum()
         * height
         * match axis {
             Axis::X => 1.0,
             Axis::Y => 2.0,
         };
-    dim.base.text_user_positioned = true;
     dim.base.text_middle_point = point(end);
-    dim.base.common.layer = layer.into();
-    if let Some(text) = text_override {
-        super::properties::check_text(&text)?;
-        dim.base.set_text_override(Some(text));
+    Ok(Dimension::Linear(dim))
+}
+
+// The native exploder provides witnesses and formatted text, but omits
+// radial heads and ignores DIMTSZ when building the cached display block.
+fn graphics(doc: &mut CadDocument, e: &EntityType) -> Vec<EntityType> {
+    let mut parts = doc.explode_entity(e);
+    let EntityType::Dimension(dim) = e else {
+        return parts;
+    };
+    let base = dim.base();
+    let Some(style) = doc.dim_styles.get(&base.style_name) else {
+        return parts;
+    };
+    let size = style.dimasz * style.dimscale;
+    let tick = style.dimtsz * style.dimscale;
+    let radial = match dim.as_ref() {
+        Dimension::Radius(d) => Some((d.angle_vertex, d.definition_point, d.leader_length, "R")),
+        Dimension::Diameter(d) => Some((
+            d.definition_point,
+            d.angle_vertex,
+            d.leader_length,
+            "\u{00d8}",
+        )),
+        _ => None,
+    };
+    if let Some((a, b, extra, prefix)) = radial {
+        if base.text_override().is_none() {
+            for part in &mut parts {
+                if let EntityType::MText(t) = part {
+                    t.value = t.value.replacen("\\A1;", &format!("\\A1;{prefix}"), 1);
+                }
+            }
+        }
+        let head = |tip: Vector3, toward: Vector3| {
+            let u = (toward - tip).normalize() * size;
+            let v = Vector3::new(-u.y, u.x, 0.) * (1. / 6.);
+            EntityType::Solid(Solid::triangle(tip, tip + u + v, tip + u - v))
+        };
+        parts.push(head(b, a));
+        if matches!(dim.as_ref(), Dimension::Diameter(_)) {
+            parts.push(head(a, b))
+        }
+        if extra > 0. {
+            parts.push(EntityType::Line(acadrust::Line::from_points(
+                b,
+                b + (b - a).normalize() * extra,
+            )))
+        }
     }
-    dim.base.block_name = format!("*D{index}");
-    let owner = block_record(doc, &dim.base.block_name, true)?;
-    let entity = EntityType::Dimension(Box::new(Dimension::Linear(dim)));
-    // Keep the editable DIMENSION and cache its style-derived display geometry for CAD viewers.
-    let parts = doc.explode_entity(&entity);
-    if parts.is_empty() {
-        return Err("failed to generate dimension graphics".into());
+    if tick > 0. {
+        for p in &mut parts {
+            if let EntityType::Solid(s) = p {
+                let tip = s.first_corner;
+                let u = ((s.second_corner + s.third_corner) * 0.5 - tip).normalize();
+                let v = Vector3::new(u.x - u.y, u.x + u.y, 0.)
+                    * (tick * std::f64::consts::FRAC_1_SQRT_2);
+                let mut l = acadrust::Line::from_points(tip - v, tip + v);
+                l.common = s.common.clone();
+                *p = EntityType::Line(l);
+            }
+        }
     }
-    for mut part in parts {
-        part.common_mut().owner_handle = owner;
-        doc.add_entity(part).map_err(|e| e.to_string())?;
-    }
-    Ok(entity)
+    parts
 }
 
 pub(super) fn styles(
@@ -93,8 +251,17 @@ pub(super) fn styles(
         style.dimtxt = h;
         style.dimasz = positive(s.arrow_size.unwrap_or(h * 0.7), "arrow_size")?;
         style.dimdec = s.decimals.unwrap_or(3);
-        style.dimexe = h * 0.5;
-        style.dimexo = h * 0.25;
+        style.dimtsz = match s.arrow_type.as_deref() {
+            Some("architectural_tick") => style.dimasz,
+            None | Some("closed_filled") => 0.,
+            _ => return Err("invalid arrow_type".into()),
+        };
+        style.dimexe = s.extension_length.unwrap_or(h * 0.5);
+        style.dimexo = s.extension_offset.unwrap_or(h * 0.25);
+        style.dimgap = s.text_gap.unwrap_or(style.dimgap);
+        if style.dimexe < 0. || style.dimexo < 0. || style.dimgap < 0. {
+            return Err("negative dimension style spacing".into());
+        }
         doc.dim_styles.add(style).map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -211,7 +378,7 @@ pub(super) fn update(
         if let EntityType::Dimension(dim) = &mut detached {
             dim.base_mut().block_name.clear();
         }
-        doc.explode_entity(&detached)
+        graphics(doc, &detached)
     };
     let old = regenerate(&src);
     let parts = regenerate(&next);

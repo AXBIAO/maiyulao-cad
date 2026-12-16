@@ -115,6 +115,7 @@ pub fn edit(file: &str, spec: &Value, out: &str) -> Result<Value, String> {
         dwg,
         &working,
         |read| {
+            super::parameters::verify(&working, read)?;
             let issues = writeback::writeback_differences(&working, read);
             if !issues.is_empty() {
                 return Err(format!("LOSSY_WRITE_REFUSED: {}", issues.join(", ")));
@@ -137,6 +138,6 @@ pub fn edit(file: &str, spec: &Value, out: &str) -> Result<Value, String> {
         json!({"ok":true,"mode":"edit","out_path":out,"format":format,
         "input_snapshot_version":request.snapshot_version,"snapshot_version":output_version,
         "changes":batch.changes,"entities":batch.entities(&working),
-        "readback_verified":true,"scope":if batch.changes.len()==batch.actions.len() && batch.actions.iter().all(|op|op.legacy()){"model_insert_only"}else{"model_entities"},"associations_updated":false}),
+        "readback_verified":true,"scope":if batch.changes.len()==batch.actions.len() && batch.actions.iter().all(|op|op.legacy()){"model_insert_only"}else{"model_entities"},"associations_updated":batch.associations_updated}),
     )
 }

@@ -23,6 +23,8 @@ pub(super) struct Batch {
     pub deleted: HashSet<Handle>,
     pub changes: Vec<Value>,
     pub actions: Vec<Change>,
+    pub associations_updated: bool,
+    snaps: HashMap<Handle, Vec<Value>>,
     dims: usize,
     next_dim: usize,
     chains: HashMap<String, Handle>,
@@ -105,7 +107,10 @@ impl Batch {
     pub fn entities(&self, doc: &CadDocument) -> Value {
         self.created.iter().filter_map(|(i,kind,id,h)|{
             let entity=doc.get_entity(*h)?;
-            Some(json!({"index":i,"type":kind,"etype":entity.as_entity().entity_type(),"id":id,"handle_hex":hex(*h)}))
+            let kind=if kind=="circle" && matches!(entity,EntityType::Arc(_)){"arc"}else{kind.as_str()};
+            let mut row=json!({"index":i,"type":kind,"etype":entity.as_entity().entity_type(),"id":id,"handle_hex":hex(*h)});
+            if let Some(snaps)=self.snaps.get(h){row["snaps"]=json!(snaps)}
+            Some(row)
         }).collect()
     }
     fn chain(&self, doc: &CadDocument, item: &mut Value) -> Result<(), String> {
@@ -178,18 +183,23 @@ impl Batch {
         let id = take_id(&mut raw)?;
         let kind = raw["type"].as_str().ok_or("missing type")?.to_owned();
         let axis = if kind == "dimension" {
-            self.chain(doc, &mut raw)?;
             self.dimension_index(doc)?;
-            Some(
-                raw["axis"]
-                    .as_str()
-                    .ok_or("dimension requires axis")?
-                    .to_owned(),
-            )
+            if raw.get("mode").is_none() || raw["mode"] == "linear" {
+                self.chain(doc, &mut raw)?;
+                Some(
+                    raw["axis"]
+                        .as_str()
+                        .ok_or("dimension requires axis")?
+                        .to_owned(),
+                )
+            } else {
+                super::dimensions::resolve(doc, self, &mut raw)?;
+                None
+            }
         } else {
             None
         };
-        snap::points(doc, self, &mut raw)?;
+        let snaps = snap::points(doc, self, &mut raw)?;
         let item: Item = serde_json::from_value(raw).map_err(|e| e.to_string())?;
         let weight = match &item.shape {
             Shape::Insert { block, .. } => {
@@ -210,6 +220,9 @@ impl Batch {
         };
         self.reserve(1, weight)?;
         let h = entities::add_item(doc, item, None, self.next_dim)?;
+        if !snaps.is_empty() {
+            self.snaps.insert(h, snaps);
+        }
         if let Some(axis) = axis {
             self.chains.insert(axis, h);
             self.indexed.insert(i, h);
@@ -249,7 +262,7 @@ impl Batch {
                     return Ok(json!({"op":"add","handle_hex":hex(h),"id":id}));
                 }
                 let id = take_id(&mut raw)?;
-                snap::points(doc, self, &mut raw)?;
+                let snaps = snap::points(doc, self, &mut raw)?;
                 if let Some(key) = raw.as_object_mut().unwrap().remove("ref") {
                     if raw.get("handle_hex").is_some() {
                         return Err("use ref or handle_hex".into());
@@ -262,44 +275,49 @@ impl Batch {
                 } else if !editing && raw.get("handle_hex").is_some() {
                     return Err("create requires a previous id".into());
                 }
-                let (mut change, outputs, existing) = if matches!(
-                    raw["op"].as_str(),
-                    Some(
-                        "set"
-                            | "offset"
-                            | "trim"
-                            | "extend"
-                            | "join"
-                            | "break"
-                            | "fillet"
-                            | "chamfer"
-                            | "mirror"
-                            | "array"
-                    )
-                ) {
-                    derive::apply(doc, self, raw)?
-                } else {
-                    let op: Operation = serde_json::from_value(raw).map_err(|e| e.to_string())?;
-                    let action = Change::resolve(doc, op, &mut seen)?;
-                    if let Some(h) = action.deletion() {
-                        self.deleted.insert(h);
-                    }
-                    if let Some(h) = action.modifies_original() {
-                        self.modified.insert(h);
-                    }
-                    let result = action.apply(doc)?;
-                    let h = result
-                        .get("new_handle_hex")
-                        .unwrap_or(&result["handle_hex"]);
-                    let outputs = if action.deletion().is_some() {
-                        vec![]
+                let (mut change, outputs, existing) =
+                    if matches!(raw["op"].as_str(), Some("bind_parameter" | "set_parameter")) {
+                        let (receipt, h) = super::parameters::apply(doc, self, raw)?;
+                        (receipt, vec![h], 1)
+                    } else if matches!(
+                        raw["op"].as_str(),
+                        Some(
+                            "set"
+                                | "offset"
+                                | "trim"
+                                | "extend"
+                                | "join"
+                                | "break"
+                                | "fillet"
+                                | "chamfer"
+                                | "mirror"
+                                | "array"
+                        )
+                    ) {
+                        derive::apply(doc, self, raw)?
                     } else {
-                        vec![handle(h.as_str().ok_or("missing handle")?)?]
+                        let op: Operation =
+                            serde_json::from_value(raw).map_err(|e| e.to_string())?;
+                        let action = Change::resolve(doc, op, &mut seen)?;
+                        if let Some(h) = action.deletion() {
+                            self.deleted.insert(h);
+                        }
+                        if let Some(h) = action.modifies_original() {
+                            self.modified.insert(h);
+                        }
+                        let result = action.apply(doc)?;
+                        let h = result
+                            .get("new_handle_hex")
+                            .unwrap_or(&result["handle_hex"]);
+                        let outputs = if action.deletion().is_some() {
+                            vec![]
+                        } else {
+                            vec![handle(h.as_str().ok_or("missing handle")?)?]
+                        };
+                        self.actions.push(action);
+                        let existing = usize::from(result.get("new_handle_hex").is_none());
+                        (result, outputs, existing)
                     };
-                    self.actions.push(action);
-                    let existing = usize::from(result.get("new_handle_hex").is_none());
-                    (result, outputs, existing)
-                };
                 if let Some(id) = &id {
                     if outputs.is_empty() {
                         return Err("cannot name a deleted object".into());
@@ -331,11 +349,16 @@ impl Batch {
                     });
                     self.created.push((base + i, kind, name, h));
                 }
+                if !snaps.is_empty() {
+                    change["snaps"] = Value::Array(snaps)
+                }
                 Ok(change)
             };
             let change = run().map_err(|e| format!("InvalidArgs: operations[{i}]: {e}"))?;
             self.changes.push(change);
         }
+        super::parameters::check(doc)
+            .map_err(|e| format!("InvalidArgs: parameter validation: {e}"))?;
         Ok(())
     }
 }

@@ -71,7 +71,38 @@ fn same_geometry(doc: &CadDocument, read: &CadDocument, a: &EntityType, b: &Enti
                     && pt(x.definition_point, y.definition_point)
                     && near(x.rotation, y.rotation)
             }
-            _ => false,
+            _ => {
+                use acadrust::entities::Dimension as D;
+                let witnesses = match (x.as_ref(), y.as_ref()) {
+                    (D::Aligned(a), D::Aligned(b)) => {
+                        pt(a.first_point, b.first_point)
+                            && pt(a.second_point, b.second_point)
+                            && pt(a.definition_point, b.definition_point)
+                    }
+                    (D::Radius(a), D::Radius(b)) => {
+                        pt(a.angle_vertex, b.angle_vertex)
+                            && pt(a.definition_point, b.definition_point)
+                            && near(a.leader_length, b.leader_length)
+                    }
+                    (D::Diameter(a), D::Diameter(b)) => {
+                        pt(a.angle_vertex, b.angle_vertex)
+                            && pt(a.definition_point, b.definition_point)
+                            && near(a.leader_length, b.leader_length)
+                    }
+                    _ => false,
+                };
+                witnesses
+                    && near(x.measurement(), y.measurement())
+                    && x.base().style_name == y.base().style_name
+                    && x.base().text_override().unwrap_or("<>")
+                        == y.base().text_override().unwrap_or("<>")
+                    && pt(x.base().text_middle_point, y.base().text_middle_point)
+                    && doc
+                        .block_records
+                        .get(&x.base().block_name)
+                        .zip(read.block_records.get(&y.base().block_name))
+                        .is_some_and(|(a, b)| a.handle == b.handle)
+            }
         },
         (MText(x), MText(y)) => {
             x.value == y.value
@@ -92,6 +123,7 @@ fn same_geometry(doc: &CadDocument, read: &CadDocument, a: &EntityType, b: &Enti
 }
 
 pub(super) fn verify(doc: &CadDocument, read: &CadDocument) -> Result<(), String> {
+    super::parameters::verify(doc, read)?;
     if read.version != doc.version
         || read.header.insertion_units != doc.header.insertion_units
         || doc.layers.iter().any(|l| {
@@ -173,6 +205,10 @@ pub(super) fn verify_settings(doc: &CadDocument, read: &CadDocument) -> Result<(
             .ok_or("missing dimension style")?;
         if !near(style.dimtxt, saved.dimtxt)
             || !near(style.dimasz, saved.dimasz)
+            || !near(style.dimtsz, saved.dimtsz)
+            || !near(style.dimexe, saved.dimexe)
+            || !near(style.dimexo, saved.dimexo)
+            || !near(style.dimgap, saved.dimgap)
             || style.dimdec != saved.dimdec
         {
             return Err(format!("dimension style changed: {}", style.name));

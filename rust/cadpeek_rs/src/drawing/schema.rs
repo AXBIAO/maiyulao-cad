@@ -147,9 +147,21 @@ pub(super) enum Shape {
         style: Option<String>,
         from: Point,
         to: Point,
-        axis: Axis,
+        axis: Option<Axis>,
+        #[serde(default)]
+        mode: DimensionMode,
         offset: f64,
     },
+}
+
+#[derive(Deserialize, Clone, Copy, Default)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum DimensionMode {
+    #[default]
+    Linear,
+    Aligned,
+    Radius,
+    Diameter,
 }
 
 #[derive(Deserialize, Clone, Copy)]
@@ -165,6 +177,10 @@ pub(super) struct Style {
     pub name: String,
     pub text_height: f64,
     pub arrow_size: Option<f64>,
+    pub arrow_type: Option<String>,
+    pub extension_offset: Option<f64>,
+    pub extension_length: Option<f64>,
+    pub text_gap: Option<f64>,
     pub decimals: Option<i16>,
 }
 #[derive(Deserialize)]
