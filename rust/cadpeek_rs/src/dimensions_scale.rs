@@ -871,22 +871,12 @@ pub(crate) fn bind_dim_targets_rs(
     if dims.is_empty() || anchors.is_empty() {
         return;
     }
-    let diag = bbox
-        .map(|b| b.width.hypot(b.height))
-        .unwrap_or(1.0)
-        .max(1e-6);
-    let mut hs: Vec<f64> = texts
-        .iter()
-        .map(|t| t.height.abs())
-        .filter(|h| *h > 1e-6)
-        .collect();
-    let med_h = if hs.is_empty() {
-        0.0
-    } else {
-        hs.sort_by(f64::total_cmp);
-        hs[hs.len() / 2]
-    };
-    let snap_tol = (diag * 0.0025).max(med_h * 0.25).max(1e-5);
+    let (sw, sh) = bbox.map(|b| (b.width, b.height)).unwrap_or((1.0, 1.0));
+    let hs: Vec<f64> = texts.iter().map(|t| t.height.abs()).collect();
+    let sctx = cad_kernel::ScaleContext::new(sw, sh, &hs, 0, None);
+    let snap_tol = (sctx.sheet_diag * 0.0025)
+        .max(sctx.median_text_h * 0.25)
+        .max(sctx.snap_tol());
 
     let items: Vec<GeomWithData<rstar::primitives::Rectangle<[f64; 2]>, usize>> = anchors
         .iter()
@@ -1243,7 +1233,7 @@ pub(crate) fn text_entity_visual_center_ocs(
             let p0 = t.insertion_point;
             let p1 = t.alignment_point.unwrap_or(p0);
             let span = (p1.x - p0.x).hypot(p1.y - p0.y);
-            let w = if span > 1e-3 {
+            let w = if span > h.abs() * 1e-3 {
                 span
             } else {
                 estimate_cad_text_width(txt, h, eff_wf)
@@ -1312,8 +1302,9 @@ pub(crate) fn mtext_entity_visual_center_wcs(
 }
 
 pub(crate) fn find_table_title_rs(texts: &[TextItem], bbox: [f64; 4], row_h: f64) -> Option<String> {
-    let [tx0, _ty0, tx1, ty1] = bbox;
-    let tw = (tx1 - tx0).max(1e-6);
+    let [tx0, ty0, tx1, ty1] = bbox;
+    let tbl_sctx = cad_kernel::ScaleContext::from_span_and_text_h(tx1 - tx0, ty1 - ty0, row_h);
+    let tw = (tx1 - tx0).max(tbl_sctx.geom_eps());
     let mid_x = 0.5 * (tx0 + tx1);
     let mut best: Option<(f64, String)> = None;
     for t in texts {
@@ -1327,7 +1318,7 @@ pub(crate) fn find_table_title_rs(texts: &[TextItem], bbox: [f64; 4], row_h: f64
         let max_gap = (row_h * 3.8)
             .max(t.height.abs() * 3.8)
             .max(row_h * 0.5)
-            .max(1e-4);
+            .max(tbl_sctx.collinear_tol());
         let dy = t.cy - ty1;
         if dy <= 0.0 || dy > max_gap {
             continue;
