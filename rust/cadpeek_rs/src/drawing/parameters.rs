@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
-pub(super) const APP: &str = "CADPEEK_PARAM_V1";
+pub(crate) const APP: &str = "CADPEEK_PARAM_V1";
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -167,6 +167,25 @@ fn load(doc: &CadDocument, h: Handle, rec: &Record) -> Result<(String, Links), S
         return Err("stale parameter: linked geometry changed independently".into());
     }
     Ok((name.clone(), links))
+}
+
+pub(super) fn describe_link(doc: &CadDocument, driver: Handle, target: Handle, row: &mut Value) {
+    let Some(data) = doc
+        .get_entity(driver)
+        .and_then(|e| e.common().extended_data.get_record(APP))
+    else {
+        return;
+    };
+    row["driver_hex"] = json!(hex(driver));
+    match load(doc, driver, data) {
+        Ok((name, links)) => {
+            row["parameter"] = json!(name);
+            if let Some((_, rule)) = links.into_iter().find(|(h, _)| *h == target) {
+                row["rule"] = json!(rule);
+            }
+        }
+        Err(error) => row["invalid_link"] = json!(error),
+    }
 }
 
 pub(super) fn check(doc: &CadDocument) -> Result<(), String> {

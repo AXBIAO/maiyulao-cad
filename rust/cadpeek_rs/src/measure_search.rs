@@ -134,6 +134,7 @@ struct LyAcc {
 }
 
 struct Quantities<'a> {
+    breakdown: scene_ir::length::Breakdown,
     by_block: Vec<BlockStatRow>,
     layers: HashMap<String, LyAcc>,
     vis_entities: usize,
@@ -167,6 +168,7 @@ fn collect_quantities<'a>(
     let mut total_inserts = 0usize;
     let mut total_length = 0.0_f64;
     let mut skipped_nonfinite_len = 0usize;
+    let mut breakdown = scene_ir::length::Breakdown::default();
 
     let intersects_nb = |bb: [f64; 4]| -> bool {
         if let Some(nb) = norm_region {
@@ -213,6 +215,7 @@ fn collect_quantities<'a>(
             0.0
         } else {
             let contribution = length_policy.contribution(&scene.layers, ent);
+            breakdown.add(contribution);
             if let Some(totals) = &mut xclip {
                 totals.add(ent, contribution)?;
             }
@@ -296,6 +299,7 @@ fn collect_quantities<'a>(
     by_block.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.block.cmp(&b.block)));
 
     Ok(Quantities {
+        breakdown,
         by_block, layers: ly_map, vis_entities, total_inserts, total_length,
         skipped_nonfinite_len, xclip,
     })
@@ -346,6 +350,7 @@ pub fn measure_only(
         rows.sort_by(|(a,x),(b,y)| y.entity_count.cmp(&x.entity_count).then_with(|| a.cmp(b)));
         out["total_visible_entities"] = json!(q.vis_entities);
         out["total_linear_length"] = json!(round_sig12(q.total_length * factor));
+        out["length_basis"] = q.breakdown.report(factor, bounds);
         out["by_layer"] = serde_json::Value::Array(rows.into_iter().map(|(layer,row)| json!({
             "layer":layer, "entity_count":row.entity_count,
             "total_length":round_sig12(row.total_length * factor), "types":row.types,
@@ -445,6 +450,7 @@ pub fn stats_impl_with_all_opts(
         }
     }
     let Quantities {
+        breakdown,
         by_block, layers: ly_map, vis_entities, total_inserts, total_length,
         skipped_nonfinite_len, xclip,
     } = totals;
@@ -712,6 +718,8 @@ pub fn stats_impl_with_all_opts(
         total_visible_entities: vis_entities,
         total_inserts,
         total_linear_length: out_linear_length,
+        length_basis: (!is_paperspace).then(|| breakdown.report(s_mult, norm_region)),
+        meters_per_scaled_unit: resolved_to_m.filter(|_| !is_paperspace),
         xclip,
         total_closed_area: out_closed_area,
         net_area_error: crate::scene_ir::NetAreaError::new(

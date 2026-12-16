@@ -114,7 +114,7 @@ pub(crate) fn same_review(a: &EntityType, b: &EntityType) -> bool {
     }
 }
 
-pub(super) fn same_common(a: &EntityCommon, b: &EntityCommon) -> bool {
+pub(crate) fn same_common(a: &EntityCommon, b: &EntityCommon) -> bool {
     a.handle == b.handle
         && a.owner_handle == b.owner_handle
         && a.layer == b.layer

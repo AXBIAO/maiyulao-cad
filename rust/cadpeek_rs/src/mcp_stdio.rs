@@ -1272,17 +1272,24 @@ fn tool_cad_query(args: &Value) -> Result<Value, String> {
 }
 
 fn query_with_context(args: &Value, file: &str) -> Result<Value, String> {
-    if let Some(key) = opt_str(args, "suggest_links") {
+    let link_field = if args.get("dependencies").is_some() { "dependencies" } else { "suggest_links" };
+    if args.get(link_field).is_some() {
+        let key = req_str(args, link_field)?;
         crate::verify_file_snapshot_version(Path::new(file), opt_str(args, "snapshot_version"))?;
         let filters = args.as_object().is_none_or(|obj| {
             obj.keys().any(|k| {
                 !matches!(
                     k.as_str(),
-                    "file" | "layout" | "suggest_links" | "no_rotate" | "snapshot_version"
-                )
+                    "file" | "layout" | "no_rotate" | "snapshot_version"
+                ) && k != link_field
             })
         });
-        return crate::drawing::suggest_links(
+        let query = if link_field == "dependencies" {
+            crate::drawing::dependencies
+        } else {
+            crate::drawing::suggest_links
+        };
+        return query(
             file,
             key,
             opt_str(args, "layout").unwrap_or("auto"),

@@ -129,18 +129,48 @@ pub(super) fn validate(
     etype: &str,
     block: Option<&str>,
 ) -> Result<(), String> {
+    validate_action(doc, e, etype, block, false)
+}
+fn validate_action(
+    doc: &CadDocument,
+    e: &EntityType,
+    etype: &str,
+    block: Option<&str>,
+    in_place: bool,
+) -> Result<(), String> {
     if cad_kernel::as_insert(e).is_some_and(|ins| ins.has_attributes()) {
         return Err(
             "expected a static XY INSERT with exact block name and no attributes or array".into(),
         );
     }
-    validate_placement(doc, e, etype, block)
+    placement(doc, e, etype, block, in_place)
 }
 pub(super) fn validate_placement(
     doc: &CadDocument,
     e: &EntityType,
     etype: &str,
     block: Option<&str>,
+) -> Result<(), String> {
+    placement(doc, e, etype, block, false)
+}
+
+pub(super) fn validate_transform(doc: &CadDocument, e: &EntityType) -> Result<(), String> {
+    let ins = cad_kernel::as_insert(e);
+    validate_action(
+        doc,
+        e,
+        e.as_entity().entity_type(),
+        ins.map(|i| i.block_name.as_str()),
+        true,
+    )
+}
+
+fn placement(
+    doc: &CadDocument,
+    e: &EntityType,
+    etype: &str,
+    block: Option<&str>,
+    in_place: bool,
 ) -> Result<(), String> {
     let c = e.common();
     if c.owner_handle
@@ -149,11 +179,32 @@ pub(super) fn validate_placement(
             .get("*Model_Space")
             .ok_or("missing Model")?
             .handle
-        || c.xdictionary_handle.is_some()
-        || !c.reactors.is_empty()
-        || doc.layers.get(&c.layer).is_none_or(|l| l.is_locked())
     {
-        return Err("expected an unlocked independent top-level Model entity".into());
+        return Err("expected a top-level Model entity".into());
+    }
+    if doc.layers.get(&c.layer).is_none_or(|l| l.is_locked()) {
+        return Err(format!("locked or missing layer {}", c.layer));
+    }
+    if let Some(id) = c.xdictionary_handle {
+        return Err(format!("protected extension dictionary {id}"));
+    }
+    for &id in &c.reactors {
+        // A GROUP stores membership, not geometry. Copies and replacements
+        // must never inherit its reactor without updating the reverse link.
+        if in_place
+            && doc
+                .get_group_by_handle(id)
+                .is_some_and(|g| g.entities.contains(&c.handle))
+        {
+            continue;
+        }
+        return Err(format!(
+            "protected reactor {:X} ({}) on {:X}; query --dependencies {:X}",
+            id.value(),
+            super::dependencies::reactor_kind(doc, id),
+            c.handle.value(),
+            c.handle.value()
+        ));
     }
     if let Some(ins) = cad_kernel::as_insert(e) {
         let br = resolve_insert_block(doc, ins).ok_or("missing block definition")?;
@@ -227,7 +278,8 @@ impl Change {
             return Err("null or repeated handle".into());
         }
         let before = doc.get_entity_arc(handle).ok_or("unknown entity")?;
-        validate(doc, &before, etype, block)?;
+        let in_place = !matches!(action, Operation::Copy { .. } | Operation::Delete { .. });
+        validate_action(doc, &before, etype, block, in_place)?;
         action.matrix()?;
         Ok(Self {
             handle,

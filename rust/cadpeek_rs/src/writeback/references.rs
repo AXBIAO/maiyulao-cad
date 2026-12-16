@@ -1,9 +1,139 @@
 //! A perfectly faithful serialization of an already dangling link is still
 //! a bad edit. Check incoming links on the original, not just the readback.
-use acadrust::objects::ObjectType;
+use acadrust::objects::{AssociativeData, AssociativeObject, ObjectType};
 use acadrust::xdata::{ExtendedData, XDataValue};
 use acadrust::{CadDocument, EntityType, Handle};
 use std::collections::HashSet;
+
+pub(crate) fn dependency(a: &AssociativeObject) -> Option<&acadrust::objects::AssocDependency> {
+    match &a.data {
+        AssociativeData::Dependency(d) => Some(d),
+        AssociativeData::GeomDependency(d) => Some(&d.dependency),
+        AssociativeData::ValueDependency(d) => Some(&d.dependency),
+        _ => None,
+    }
+}
+
+/// Traverse stored references, not proximity. A reactor is a notification
+/// target; its semantic dependency, if any, points in the other direction.
+pub(crate) fn visit(
+    doc: &CadDocument,
+    deleted: &HashSet<Handle>,
+    targets: &HashSet<Handle>,
+    mut edge: impl FnMut(Handle, Handle, &str) -> Result<(), String>,
+) -> Result<(), String> {
+    let xdata = |owner,
+                 data: &ExtendedData,
+                 emit: &mut dyn FnMut(Handle, Handle, &str) -> Result<(), String>| {
+        for r in data.records() {
+            for value in &r.values {
+                if let XDataValue::Handle(h) = value {
+                    emit(
+                        owner,
+                        *h,
+                        if r.application_name == crate::drawing::PARAM_APP {
+                            "parameter"
+                        } else {
+                            "XDATA"
+                        },
+                    )?;
+                }
+            }
+        }
+        Ok::<_, String>(())
+    };
+    for e in doc.entities() {
+        let c = e.common();
+        let id = c.handle;
+        if deleted.contains(&id) {
+            continue;
+        }
+        if let EntityType::Hatch(h) = e {
+            for p in &h.paths {
+                for &to in &p.boundary_handles {
+                    edge(id, to, "HATCH boundary")?;
+                }
+            }
+        }
+        if let EntityType::Leader(l) = e {
+            edge(id, l.annotation_handle, "LEADER annotation")?;
+        }
+        for &to in &c.reactors {
+            edge(id, to, "reactor")?;
+        }
+        if let Some(to) = c.xdictionary_handle {
+            edge(id, to, "extension_dictionary")?;
+        }
+        xdata(id, &c.extended_data, &mut edge)?;
+        if let Some(ins) = cad_kernel::as_insert(e) {
+            if let Some(block) = crate::expander::resolve_insert_block(doc, ins) {
+                edge(id, block.handle, "block_definition")?;
+            }
+            for attr in &ins.attributes {
+                let a = &attr.common;
+                edge(id, a.handle, "attribute")?;
+                for &to in &a.reactors {
+                    edge(a.handle, to, "reactor")?;
+                }
+                xdata(a.handle, &a.extended_data, &mut edge)?;
+            }
+        }
+    }
+    let mut targets: Vec<_> = targets.iter().copied().collect();
+    targets.sort_unstable();
+    for (id, obj) in crate::iter_object_entries_deterministic(doc) {
+        match obj {
+            ObjectType::Associative(a) => {
+                crate::cache_version::check_cancelled()?;
+                for &h in &targets {
+                    if a.references_handle(h) {
+                        edge(id, h, &a.dxf_name)?;
+                    }
+                }
+            }
+            ObjectType::XRecord(r) => {
+                if !r.entries_complete && !deleted.is_empty() {
+                    return Err(format!("LOSSY_WRITE_REFUSED: incomplete XRECORD {id}"));
+                }
+                for h in r
+                    .entries
+                    .iter()
+                    .filter_map(|v| v.value.as_handle())
+                    .chain(r.object_references.iter().map(|r| r.handle))
+                    .chain(r.reactors.iter().copied())
+                {
+                    edge(id, h, "XRECORD")?;
+                }
+            }
+            ObjectType::Dictionary(d) => {
+                for h in d.values() {
+                    edge(id, h, "dictionary")?;
+                }
+            }
+            ObjectType::Group(g) => {
+                for &h in &g.entities {
+                    edge(id, h, "GROUP")?;
+                }
+            }
+            ObjectType::SortEntitiesTable(t) => {
+                for e in t.entries() {
+                    edge(id, e.entity_handle, "draw order")?;
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut objects: Vec<_> = doc.object_xdata.iter().collect();
+    objects.sort_unstable_by_key(|(&id, _)| id);
+    for (id, data) in objects {
+        xdata(*id, data, &mut edge)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn blocks_modification(doc: &CadDocument, owner: Handle, kind: &str) -> bool {
+    kind == "HATCH boundary" || matches!(doc.objects.get(&owner), Some(ObjectType::Associative(_)))
+}
 
 pub(crate) fn check_references(
     doc: &CadDocument,
@@ -13,84 +143,16 @@ pub(crate) fn check_references(
     if modified.is_empty() {
         return Ok(());
     }
-    let linked = |h: &Handle| deleted.contains(h);
-    let xdata = |data: &ExtendedData| {
-        data.records().iter().any(|r| {
-            r.values
-                .iter()
-                .any(|v| matches!(v, XDataValue::Handle(h) if linked(h)))
-        })
-    };
-    let reject = |owner: Handle, kind: &str| {
-        Err(format!(
-            "LOSSY_WRITE_REFUSED: {kind} reference from {owner} would be invalidated"
-        ))
-    };
-    for entity in doc.entities() {
-        let c = entity.common();
-        if deleted.contains(&c.handle) {
-            continue;
+    visit(doc, deleted, modified, |owner, target, kind| {
+        if deleted.contains(&target)
+            || (modified.contains(&target) && blocks_modification(doc, owner, kind))
+        {
+            return Err(format!(
+                "LOSSY_WRITE_REFUSED: {kind} reference from {owner} to {target} would be invalidated"
+            ));
         }
-        if let EntityType::Hatch(h) = entity {
-            if h.paths
-                .iter()
-                .any(|p| p.boundary_handles.iter().any(|id| modified.contains(id)))
-            {
-                return reject(c.handle, "HATCH boundary");
-            }
-        }
-        if deleted.is_empty() {
-            continue;
-        }
-        if let EntityType::Leader(leader) = entity {
-            if linked(&leader.annotation_handle) {
-                return reject(c.handle, "LEADER annotation");
-            }
-        }
-        if c.reactors.iter().any(linked) || xdata(&c.extended_data) {
-            return reject(c.handle, "reactor or XDATA");
-        }
-        if let Some(ins) = cad_kernel::as_insert(entity) {
-            for attr in &ins.attributes {
-                if xdata(&attr.common.extended_data) || attr.common.reactors.iter().any(linked) {
-                    return reject(attr.common.handle, "ATTRIB");
-                }
-            }
-        }
-    }
-    if deleted.is_empty() {
-        return Ok(());
-    }
-    for (id, obj) in crate::iter_object_entries_deterministic(doc) {
-        let kind = match obj {
-            ObjectType::XRecord(r)
-                if !r.entries_complete
-                    || r.entries
-                        .iter()
-                        .any(|v| v.value.as_handle().is_some_and(|h| linked(&h)))
-                    || r.object_references.iter().any(|r| linked(&r.handle))
-                    || r.reactors.iter().any(linked) =>
-            {
-                "XRECORD"
-            }
-            ObjectType::Dictionary(d) if d.values().any(|h| linked(&h)) => "dictionary",
-            ObjectType::Group(g) if g.entities.iter().any(linked) => "GROUP",
-            ObjectType::SortEntitiesTable(t) if t.entries().any(|e| linked(&e.entity_handle)) => {
-                "draw order"
-            }
-            _ => continue,
-        };
-        return reject(id, kind);
-    }
-    if let Some(id) = doc
-        .object_xdata
-        .iter()
-        .filter_map(|(&id, d)| xdata(d).then_some(id))
-        .min()
-    {
-        return reject(id, "object XDATA");
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 pub(super) fn same_object(a: &ObjectType, b: &ObjectType) -> bool {

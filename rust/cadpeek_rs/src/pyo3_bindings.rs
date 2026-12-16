@@ -909,7 +909,7 @@ fn annotate_review_dxf_json(
 }
 
 #[pyfunction]
-#[pyo3(signature = (path, layout="auto", bbox=None, layers=None, types=None, block_name=None, include_points=false, limit=200, auto_rotate=true, offset=0, include_occluded=false, source=None, count_only=false, group_by=None, suggest_links=None))]
+#[pyo3(signature = (path, layout="auto", bbox=None, layers=None, types=None, block_name=None, include_points=false, limit=200, auto_rotate=true, offset=0, include_occluded=false, source=None, count_only=false, group_by=None, suggest_links=None, dependencies=None))]
 #[allow(clippy::too_many_arguments)]
 fn query_file(
     py: Python<'_>,
@@ -928,6 +928,7 @@ fn query_file(
     count_only: bool,
     group_by: Option<String>,
     suggest_links: Option<String>,
+    dependencies: Option<String>,
 ) -> PyResult<String> {
     if let Some(b) = bbox {
         if !(b.0.is_finite() && b.1.is_finite() && b.2.is_finite() && b.3.is_finite()) {
@@ -942,8 +943,9 @@ fn query_file(
     let type_vec = types.unwrap_or_default();
     let out = compute(py, || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
-            if let Some(key) = suggest_links {
+            if let Some(key) = dependencies.as_ref().or(suggest_links.as_ref()) {
                 let filters = bb.is_some()
+                    || (dependencies.is_some() && suggest_links.is_some())
                     || !layer_vec.is_empty()
                     || !type_vec.is_empty()
                     || block_name.is_some()
@@ -954,7 +956,8 @@ fn query_file(
                     || source.is_some()
                     || offset != 0
                     || limit != 200;
-                return drawing::suggest_links(&path, &key, &layout_owned, filters)
+                let query = if dependencies.is_some() { drawing::dependencies } else { drawing::suggest_links };
+                return query(&path, key, &layout_owned, filters)
                     .map(|v| v.to_string());
             }
             if let Some(selector) = source {

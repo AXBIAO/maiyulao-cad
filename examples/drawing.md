@@ -274,6 +274,62 @@ For the legacy move_insert operation, use 1–1,024 distinct top-level Model INS
 
 Check `changes` and `readback_verified`, then inspect the rendered result. The writer checks selected native properties after reopening the file. This check cannot certify every third-party CAD property or design constraint. The example deliberately leaves the wall opening in place. With `associations_updated: false`, the moved door no longer fits that opening. Review the surrounding geometry before using the result.
 
+## Check dependencies and verify intent before publishing
+
+Use `query drawing.dwg --dependencies 362 --json` (MCP `cad_query` or
+Python `query_entities` with `dependencies="362"`). This is a direct,
+read-only Model handle lookup, not a spatial filter. `outgoing` follows
+stored references; `incoming` lists records pointing back. A reactor can
+point to an associative dependency that itself reads or writes this entity.
+Inspect `owner_type`, `read`, `write`, and explicit parameter rules. A null
+`transform_blocker` does not certify a batch or an incomplete source.
+Native constraint groups are not solved. Reciprocal ordinary GROUP links
+can survive in-place move, rotate and scale, not copy or deletion.
+
+Pass the same edit object to CLI, MCP or Python. For example, after checking
+the target is a LINE, test the far endpoint and forbid extra changes:
+
+```python
+from cadpeek import edit_drawing, query_entities
+
+links = query_entities("part.dwg", dependencies="38")
+request = {
+    "snapshot_version": links["snapshot_version"],
+    "operations": [{"op": "move", "etype": "LINE", "handle_hex": "38", "delta": [100, 0]}],
+    "assertions": [
+        {"type": "changed_handles", "handles": ["38"]},
+        {"type": "position", "point": "end", "handle_hex": "38",
+         "expected": [400, 150], "tolerance": 1e-8},
+    ],
+}
+preview = edit_drawing("part.dwg", dict(request, dry_run=True), "result.dwg")
+print(preview["impact"])
+# After reviewing, submit request without dry_run against the same source.
+```
+
+`dry_run` stages and reopens a temporary file, then discards it. It still
+requires a fresh output path; `published` is false and the output snapshot
+is null. Any failed assertion prevents publication. `position` checks XY
+distance for LINE `start`/`end` or, by default, an INSERT point or ARC/CIRCLE
+center. `radius` checks ARC/CIRCLE; `length` checks XY LINE, ARC, CIRCLE
+and LWPOLYLINE including bulges. Tolerances are absolute native drawing units.
+Use a handle or a batch ID. `changed_handles` checks the exact union of
+added, removed and modified top-level Model entities, not individual steps
+or private dimension graphics. `impact` lists those handles and up to 128
+selected before/after fields. It is a same-transaction receipt, not an
+identity assumption for `diff` on arbitrary drawings. Without assertions,
+readback verifies fidelity, not compliance with an unstated design goal.
+
+For Model `measure` and `measure --only lengths`, `length_basis.by_reason`
+separates linear geometry, projected geometry, multiline and excluded rows
+using the same selection as `total_linear_length` (before XCLIP). Counts
+are scene rows, not unique physical parts. `linear_scale` is already applied.
+For full measure and loops, use `meters_per_scaled_unit` with the scaled
+area, not a second application of the drawing scale. When only formatted
+dimension text suggests a unit or DIMPOST suffixes disagree, confirm the
+unit before requesting square metres. `area_certainty` describes geometry
+independently of unit calibration.
+
 ## Edit multiple native entities
 
 Use `query --layout Model --no-rotate --json` for primitive handles or `--instances` for inserts. Choose source document 0 and an empty block path for model primitives. Each request accepts up to 1,024 distinct handles from one snapshot. Include the exact `etype` and `handle_hex` for each operation. For INSERT also supply `block` from `raw_block_name`. Use the same spec for CLI, MCP and Python.

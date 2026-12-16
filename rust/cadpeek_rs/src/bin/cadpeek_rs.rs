@@ -802,6 +802,9 @@ AI AGENT NOTES:
         /// Preview a possible width binding for a Model linear dimension handle
         #[arg(long)]
         suggest_links: Option<String>,
+        /// Inspect incoming and outgoing native links for a Model entity handle
+        #[arg(long, conflicts_with = "suggest_links")]
+        dependencies: Option<String>,
         /// Match-by-example template bbox (xmin,ymin,xmax,ymax) to find all similar exploded symbols
         #[arg(long, allow_hyphen_values = true)]
         like_bbox: Option<String>,
@@ -3083,6 +3086,7 @@ fn run() -> Result<(), String> {
             count_only,
             group_by,
             suggest_links,
+            dependencies,
             like_bbox,
             min_score,
             allow_scale,
@@ -3104,7 +3108,7 @@ fn run() -> Result<(), String> {
                 None
             };
             let kinds = parse_csv_list(&entity_type);
-            if let Some(key) = suggest_links {
+            if let Some(key) = dependencies.as_ref().or(suggest_links.as_ref()) {
                 let filters = source.is_some()
                     || bbox.is_some()
                     || norm.is_some()
@@ -3126,7 +3130,12 @@ fn run() -> Result<(), String> {
                     || context.is_some()
                     || allow_scale
                     || allow_mirror;
-                let res = _rust_core::drawing::suggest_links(&file, &key, &layout, filters)?;
+                let query = if dependencies.is_some() {
+                    _rust_core::drawing::dependencies
+                } else {
+                    _rust_core::drawing::suggest_links
+                };
+                let res = query(&file, key, &layout, filters)?;
                 _rust_core::verify_file_snapshot_version(Path::new(&file), snap_token.as_deref())?;
                 return print_json_pretty(&res);
             }
@@ -4953,10 +4962,10 @@ fn run() -> Result<(), String> {
             let file = file.ok_or("InvalidArgs: provide a source drawing or --create <spec.json>")?;
             if let Some(spec) = edit {
                 let result = _rust_core::drawing::edit_from_file(&file, &spec, &out)?;
-                if json {
+                if json || result["published"] != true {
                     print_json_pretty(&result)?;
                 } else {
-                    println!("Saved edits to {out} (Model entities only, no association updates)");
+                    println!("Saved verified Model edits to {out}");
                 }
                 return Ok(());
             }

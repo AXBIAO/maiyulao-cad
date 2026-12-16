@@ -2095,6 +2095,8 @@ pub struct ClosedLoopsResult {
     pub header_insunits_area_m2: Option<f64>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub area_m2_confidence: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub meters_per_scaled_unit: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scale_zones: Vec<crate::ScaleZoneRow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -12655,6 +12657,7 @@ fn scaled_closed_loops(
         total_net_area_m2,
         header_insunits_area_m2,
         area_m2_confidence,
+        meters_per_scaled_unit: resolved_to_m,
         scale_zones,
         total_net_area_m2_declared,
         calibrated_scale,
@@ -14070,6 +14073,7 @@ pub fn extract_closed_loops_rs_with_all_opts(
             scale_source: bd.paper.units_source.clone(),
             header_insunits_area_m2: None,
             area_m2_confidence: "unavailable".to_string(),
+            meters_per_scaled_unit: None,
             scale_zones: Vec::new(),
             area_m2_unavailable_reason: Some("paperspace_sheet_units_not_building_m2".to_string()),
             unit_mismatch_warning: None,

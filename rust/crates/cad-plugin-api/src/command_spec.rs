@@ -780,6 +780,7 @@ const QUERY_ARGS: &[ArgSpec] = &[
     flg("count_only", "--count-only", None, ArgType::Boolean, false, Some("false"), &[], "Count matches in one layout before pagination, without rows"),
     flg("group_by", "--group-by", None, ArgType::String, false, None, &["layer","type","block_name"], "Group counts by layer, type or block_name (instances). No offset, source, text or like_bbox."),
     flg("suggest_links","--suggest-links",None,ArgType::String,false,None,&[],"Read-only: give a Model linear DIMENSION handle to preview a width binding. No filters. Review evidence and submit proposal separately to annotate edit."),
+    flg("dependencies","--dependencies",None,ArgType::String,false,None,&[],"Direct incoming/outgoing native references and transform restrictions for a top-level Model entity handle. No filters. Use edit.dry_run to verify a specific operation."),
     flg("like_bbox", "--like-bbox", None, ArgType::Bbox, false, None, &[], "Match-by-example template bbox 'xmin,ymin,xmax,ymax' to find all rotated/mirrored/scaled copies of an exploded symbol"),
     flg("min_score", "--min-score", None, ArgType::Number, false, Some("0.85"), &[], "Minimum geometric similarity score [0..1] for like_bbox matching"),
     flg("allow_scale", "--allow-scale", None, ArgType::Boolean, false, Some("false"), &[], "Allow scaled copies (0.5x..2.0x) when matching like_bbox"),
@@ -993,6 +994,16 @@ const EDIT_SCHEMA: &str = concat!(r#"{
     "type":"object","additionalProperties":false,"required":["snapshot_version","operations"],
     "properties":{
         "snapshot_version":{"type":"string","minLength":1,"description":"From create, edit or query for this input file"},
+        "dry_run":{"type":"boolean","default":false,"description":"Stage and verify the actual file without publishing. Supply a new same-format out path."},
+        "assertions":{"type":"array","maxItems":1024,"description":"Verify staged Model entities before publication. Native drawing coordinates, absolute tolerance. Handles may be batch IDs.",
+            "items":{"oneOf":[
+                {"type":"object","additionalProperties":false,"required":["type","handles"],"properties":{
+                    "type":{"const":"changed_handles"},"handles":{"type":"array","uniqueItems":true,"items":{"type":"string"},"description":"Exact union of added, removed and modified top-level Model handles."}}},
+                {"type":"object","additionalProperties":false,"required":["type","handle_hex","expected","tolerance"],"properties":{
+                    "type":{"enum":["length","radius"]},"handle_hex":{"type":"string"},"expected":{"type":"number"},"tolerance":{"type":"number","minimum":0}}},
+                {"type":"object","additionalProperties":false,"required":["type","handle_hex","expected","tolerance"],"properties":{
+                    "type":{"const":"position"},"handle_hex":{"type":"string"},"point":{"enum":["origin","start","end"],"default":"origin","description":"XY insertion point or circle/arc center (origin), or LINE start/end."},"expected":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}},"tolerance":{"type":"number","minimum":0}}}
+            ]}},
         "operations":"#,operations_schema!(),r#"
     }
 }"#);
@@ -1000,7 +1011,7 @@ const EDIT_SCHEMA: &str = concat!(r#"{
 const ANNOTATE_ARGS: &[ArgSpec] = &[
     ArgSpec {
         mcp_schema_json: Some(EDIT_SCHEMA),
-        ..flg("edit", "--edit", None, ArgType::Path, false, None, &[], "Add, set, offset, trim, extend, join or transform independent Model entities. Supply file, edit and a new same-format out. CLI takes JSON path or -; MCP takes an object. No associative updates.")
+        ..flg("edit", "--edit", None, ArgType::Path, false, None, &[], "Edit Model entities with optional dry_run and readback assertions. Supply file, edit and a new same-format out. CLI takes JSON path or -; MCP takes an object. Only explicit supported links propagate.")
     },
     pos("file", ArgType::Path, false, "Source .dwg or .dxf file for edits or review. Omit for create."),
     ArgSpec {

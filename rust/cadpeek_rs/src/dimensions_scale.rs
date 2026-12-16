@@ -1904,12 +1904,16 @@ pub(crate) fn resolve_m_per_cad_with_vote(
     let declared_to_m = raw_unit_mismatch.map(|w| w.declared_scale_to_m);
     let note_m = declared_unit_vote.verified_len_to_m().or(declared_to_m);
     let hdr_valid_to_m = if header_insunits != 0 { header_to_m } else { None };
-    let dimpost_m = median_f64(
-        &samples
-            .iter()
-            .filter_map(|s| s.dimpost_unit_to_m)
-            .collect::<Vec<_>>(),
-    );
+    // Unit suffixes are discrete declarations. Averaging mm and inches
+    // would manufacture a conversion factor present in neither dimension.
+    let mut suffixes = samples.iter().filter_map(|s| s.dimpost_unit_to_m);
+    let dimpost_m = suffixes.next();
+    if suffixes.any(|m| Some(m) != dimpost_m) {
+        if let Some(cal) = &mut cal_opt {
+            cal.confidence = "low";
+        }
+        return (None, cal_opt, "conflict".into(), Some("mixed_dimpost_units".into()), true);
+    }
     let explicit_em = median_f64(
         &samples
             .iter()
@@ -2136,7 +2140,7 @@ pub(crate) fn resolve_m_per_cad_with_vote(
                 };
                 cal.confidence = if note_corroborates { "high" } else { "medium" };
                 return (
-                    Some(em),
+                    Some(hm),
                     cal_opt,
                     "insunits+dimlfac_evidence".to_string(),
                     None,
@@ -2302,9 +2306,12 @@ pub(crate) fn resolve_m_per_cad_with_vote(
         }
         return (Some(dimlfac * nm), cal_opt, "note".to_string(), None, false);
     }
-    if let Some(em) = explicit_em {
-        cal.confidence = "medium";
-        return (Some(em), cal_opt, "note".to_string(), None, false);
+    if explicit_em.is_some() {
+        // Both *D graphics and overrides can contain rounded display text.
+        // Their ratio to geometry can corroborate a unit, never define one.
+        cal.confidence = "low";
+        return (None, cal_opt, "uncalibrated".into(),
+                Some("dimension_text_requires_explicit_unit".into()), false);
     }
     cal.confidence = "low";
     (
@@ -2571,6 +2578,10 @@ pub struct StatsOutput {
     pub total_visible_entities: usize,
     pub total_inserts: usize,
     pub total_linear_length: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub length_basis: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub meters_per_scaled_unit: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub xclip: Option<serde_json::Value>,
     pub total_closed_area: Option<f64>,
