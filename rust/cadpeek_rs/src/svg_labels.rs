@@ -922,6 +922,7 @@ pub(crate) fn export_labels_from_scene_with_overwrite(
             etype: it.etype.clone(),
             layer: it.layer.clone(),
             aci: 7,
+            rgb: None,
             height: (it.height_px * scale_inv).max(1e-3),
             handle: it.handle.clone(),
             visual_bbox: None,

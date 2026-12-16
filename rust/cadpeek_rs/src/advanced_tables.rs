@@ -2868,6 +2868,7 @@ mod tests {
             height: 3.0,
             handle: None,
             visual_bbox: None,
+            ..Default::default()
         }
     }
 

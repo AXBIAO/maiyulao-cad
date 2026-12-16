@@ -332,3 +332,194 @@ def test_pr49_mcp_idempotent_labels_json_and_explicit_overwrite_compat(tmp_path:
     res_ow = json.loads(cp_ow.stdout)["result"]
     assert res_ow["isError"] is False, res_ow
     assert json.loads(victim.read_text(encoding="utf-8"))["label_count"] >= 1
+
+
+# ---------------------------------------------------------------------------
+# Issue #45: Lossless 24-bit True-Color RGB across `inspect` and `query`
+# ---------------------------------------------------------------------------
+
+ORANGE_RGB = (255, 128, 0)
+ORANGE_TRUE_COLOR_420 = (255 << 16) | (128 << 8) | 0  # 16744448
+
+
+def _make_true_color_matrix_dxf(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    doc = ezdxf.new("R2010", units=4)
+    msp = doc.modelspace()
+
+    # Layer with 24-bit True-Color (group code 420 = 16744448)
+    ly_tc = doc.layers.add("TC_ORANGE_LAYER")
+    ly_tc.rgb = ORANGE_RGB
+
+    # Layer with classic ACI color 3 (green)
+    doc.layers.add("ACI_GREEN_LAYER", color=3)
+
+    # 1. Top-level TEXT with explicit 24-bit RGB (420 = 16744448)
+    t_top = msp.add_text("TOP_EXPLICIT_RGB", dxfattribs={"height": 5.0, "insert": (10.0, 100.0)})
+    t_top.rgb = ORANGE_RGB
+
+    # 2. Top-level TEXT & LINE inheriting 24-bit RGB via ByLayer (256)
+    msp.add_text(
+        "TOP_BYLAYER_RGB",
+        dxfattribs={"height": 5.0, "insert": (10.0, 90.0), "layer": "TC_ORANGE_LAYER", "color": 256},
+    )
+    msp.add_line(
+        (0.0, 0.0),
+        (200.0, 0.0),
+        dxfattribs={"layer": "TC_ORANGE_LAYER", "color": 256},
+    )
+
+    # 3. Explicit entity ACI (1 = red) on a True-Color layer must override layer RGB (no `rgb` emitted)
+    msp.add_text(
+        "EXPLICIT_ACI_ON_TC_LAYER",
+        dxfattribs={"height": 5.0, "insert": (10.0, 80.0), "layer": "TC_ORANGE_LAYER", "color": 1},
+    )
+
+    # 4. Classic ACI ByLayer entity (ACI 3, no `rgb` field)
+    msp.add_text(
+        "CLASSIC_ACI_BYLAYER",
+        dxfattribs={"height": 5.0, "insert": (10.0, 70.0), "layer": "ACI_GREEN_LAYER", "color": 256},
+    )
+
+    # 5. Block containing:
+    #    - explicit 24-bit RGB TEXT inside block
+    #    - layer "0" ByBlock (color=0) TEXT inheriting parent INSERT's 24-bit RGB
+    #    - layer "0" ByLayer (color=256) TEXT inheriting parent INSERT's layer RGB
+    blk = doc.blocks.new(name="RGB_PROBE_BLK")
+    bt_exp = blk.add_text("BLK_EXPLICIT_RGB", dxfattribs={"height": 4.0, "insert": (0.0, 0.0)})
+    bt_exp.rgb = ORANGE_RGB
+
+    blk.add_text(
+        "BLK_BYBLOCK_ON_ZERO",
+        dxfattribs={"height": 4.0, "insert": (0.0, -8.0), "layer": "0", "color": 0},
+    )
+    blk.add_attdef(
+        tag="STATUS",
+        text="DEFAULT",
+        insert=(0.0, -16.0),
+        dxfattribs={"height": 4.0, "layer": "0", "color": 0},
+    )
+
+    # Insert #1: on layer "0", parent INSERT has explicit 24-bit RGB (420 = 16744448)
+    ins_rgb = msp.add_blockref("RGB_PROBE_BLK", (80.0, 100.0), dxfattribs={"layer": "0"})
+    ins_rgb.rgb = ORANGE_RGB
+    att = ins_rgb.add_attrib("STATUS", "ATT_BYBLOCK_RGB", (80.0, 84.0), dxfattribs={"height": 4.0, "layer": "0", "color": 0})
+    assert att.dxf.color == 0
+
+    # 6. Block with layer-"0" ByLayer child inserted onto TC_ORANGE_LAYER
+    blk_ly0 = doc.blocks.new(name="ZERO_BYLAYER_BLK")
+    blk_ly0.add_text(
+        "BLK_LAYER0_BYLAYER_INHERIT",
+        dxfattribs={"height": 4.0, "insert": (0.0, 0.0), "layer": "0", "color": 256},
+    )
+    msp.add_blockref(
+        "ZERO_BYLAYER_BLK",
+        (80.0, 60.0),
+        dxfattribs={"layer": "TC_ORANGE_LAYER", "color": 256},
+    )
+
+    # 7. Nested 2-level INSERT chain: OUTER_INS (explicit RGB) -> MID_INS (ByBlock) -> INNER TEXT (ByBlock)
+    blk_inner = doc.blocks.new(name="INNER_BYBLOCK_BLK")
+    blk_inner.add_text(
+        "NESTED_BYBLOCK_RGB",
+        dxfattribs={"height": 4.0, "insert": (0.0, 0.0), "layer": "0", "color": 0},
+    )
+    blk_outer = doc.blocks.new(name="OUTER_WRAP_BLK")
+    blk_outer.add_blockref(
+        "INNER_BYBLOCK_BLK",
+        (0.0, 0.0),
+        dxfattribs={"layer": "0", "color": 0},
+    )
+    ins_outer = msp.add_blockref("OUTER_WRAP_BLK", (80.0, 40.0), dxfattribs={"layer": "0"})
+    ins_outer.rgb = ORANGE_RGB
+
+    doc.saveas(path)
+    return path
+
+
+def test_issue45_inspect_and_query_preserve_24bit_rgb_across_inheritance_chains(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / ".git").mkdir()
+    dxf = _make_true_color_matrix_dxf(tmp_path / "true_color_matrix.dxf")
+
+    expected_orange_texts = {
+        "TOP_EXPLICIT_RGB",
+        "TOP_BYLAYER_RGB",
+        "BLK_EXPLICIT_RGB",
+        "BLK_BYBLOCK_ON_ZERO",
+        "ATT_BYBLOCK_RGB",
+        "BLK_LAYER0_BYLAYER_INHERIT",
+        "NESTED_BYBLOCK_RGB",
+    }
+
+    # 1. CLI `inspect --json` (summary mode) and `inspect --full --json` (streaming mode)
+    for extra_flags in (["--json"], ["--full", "--json"]):
+        cp_ins = _run_cli(["inspect", str(dxf), *extra_flags], cwd=tmp_path)
+        assert cp_ins.returncode == 0, cp_ins.stderr
+        ins_payload = json.loads(cp_ins.stdout)["inspect"]
+        by_text = {item["text"]: item for item in ins_payload["texts"]}
+
+        for label in expected_orange_texts:
+            assert label in by_text, f"missing {label} in inspect ({extra_flags})"
+            assert by_text[label].get("rgb") == [255, 128, 0], (extra_flags, label, by_text[label])
+            assert isinstance(by_text[label]["aci"], int)
+
+        # Explicit entity ACI overrides layer True-Color; classic ACI omits `rgb`
+        assert by_text["EXPLICIT_ACI_ON_TC_LAYER"]["aci"] == 1
+        assert "rgb" not in by_text["EXPLICIT_ACI_ON_TC_LAYER"]
+        assert by_text["CLASSIC_ACI_BYLAYER"]["aci"] == 3
+        assert "rgb" not in by_text["CLASSIC_ACI_BYLAYER"]
+
+    # 2. CLI `query --type ANY_TEXT --json`
+    cp_q_text = _run_cli(["query", str(dxf), "--type", "ANY_TEXT", "--json"], cwd=tmp_path)
+    assert cp_q_text.returncode == 0, cp_q_text.stderr
+    q_entities = json.loads(cp_q_text.stdout)["entities"]
+    q_by_text = {ent["text"]: ent for ent in q_entities if ent.get("text")}
+
+    for label in expected_orange_texts:
+        assert label in q_by_text, f"missing {label} in query --type ANY_TEXT"
+        assert q_by_text[label].get("rgb") == [255, 128, 0], (label, q_by_text[label])
+        assert isinstance(q_by_text[label]["aci"], int)
+
+    assert q_by_text["EXPLICIT_ACI_ON_TC_LAYER"]["aci"] == 1
+    assert "rgb" not in q_by_text["EXPLICIT_ACI_ON_TC_LAYER"]
+    assert q_by_text["CLASSIC_ACI_BYLAYER"]["aci"] == 3
+    assert "rgb" not in q_by_text["CLASSIC_ACI_BYLAYER"]
+
+    # 3. Unfiltered paged CLI `query` (exercises shallow/windowed QueryPage & non-text geometry)
+    cp_q_all = _run_cli(["query", str(dxf), "--limit", "50", "--json"], cwd=tmp_path)
+    assert cp_q_all.returncode == 0, cp_q_all.stderr
+    all_ents = json.loads(cp_q_all.stdout)["entities"]
+    lines = [e for e in all_ents if e["etype"] == "LINE"]
+    assert len(lines) == 1
+    assert lines[0].get("rgb") == [255, 128, 0]
+    assert isinstance(lines[0]["aci"], int)
+
+    # 4. MCP `cad_inspect` and `cad_query` parity
+    mcp_reqs = b"".join(
+        [
+            json.dumps(_call_msg(1, "cad_inspect", {"file": str(dxf), "full": True})).encode("utf-8")
+            + b"\n",
+            json.dumps(
+                _call_msg(2, "cad_query", {"file": str(dxf), "types": "ANY_TEXT"})
+            ).encode("utf-8")
+            + b"\n",
+            json.dumps(
+                _call_msg(3, "cad_query", {"file": str(dxf), "text": "BLK_BYBLOCK_ON_ZERO"})
+            ).encode("utf-8")
+            + b"\n",
+        ]
+    )
+    cp_mcp = _run_mcp_batch(mcp_reqs, cwd=tmp_path)
+    assert cp_mcp.returncode == 0, cp_mcp.stderr.decode("utf-8", "replace")
+    mcp_res = {
+        r["id"]: json.loads(r["result"]["content"][0]["text"])
+        for r in map(json.loads, cp_mcp.stdout.splitlines())
+    }
+    mcp_ins_texts = {t["text"]: t for t in mcp_res[1]["texts"]}
+    mcp_q_texts = {e["text"]: e for e in mcp_res[2]["entities"] if e.get("text")}
+    for label in expected_orange_texts:
+        assert mcp_ins_texts[label]["rgb"] == [255, 128, 0]
+        assert mcp_q_texts[label]["rgb"] == [255, 128, 0]
+    assert mcp_res[3]["entities"][0]["rgb"] == [255, 128, 0]

@@ -1478,6 +1478,8 @@ pub struct SceneEntity {
     pub handle_hex: String,
     pub etype: String,
     pub layer: String,
+    pub aci: u16,
+    pub rgb: Option<[u8; 3]>,
     pub space: String,
     pub block_path: Arc<[String]>,
     /// Chain of INSERT instance handles from outermost to innermost (with `[row,col]` for MINSERT
@@ -1604,6 +1606,9 @@ impl Serialize for QueryEntity<'_> {
             source_ref: Option<String>,
             etype: &'a str,
             layer: &'a str,
+            aci: u16,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            rgb: Option<[u8; 3]>,
             space: &'a str,
             block_path: &'a [String],
             #[serde(default, skip_serializing_if = "<[String]>::is_empty")]
@@ -1634,6 +1639,8 @@ impl Serialize for QueryEntity<'_> {
             source_ref: viewport_ref.map(|(row, hash)| source::viewport_key(e.handle, row, hash)),
             etype: &e.etype,
             layer: &e.layer,
+            aci: if e.aci == 0 { 7 } else { e.aci },
+            rgb: e.rgb,
             space: &e.space,
             block_path: &e.block_path,
             insert_handle_path: &e.insert_handle_path,
@@ -3420,6 +3427,9 @@ struct BuildCtx<'a> {
     decode_ctx: Arc<crate::decode_ctx::DocDecodeCtx>,
     layers: &'a LayerTable,
     parent_nonplot: bool,
+    parent_color: (u16, Option<[u8; 3]>),
+    parent_layer_color: (u16, Option<[u8; 3]>),
+    current_entity_color: (u16, Option<[u8; 3]>),
     xclip: &'a XClipIndex,
     model_clips: &'a mut BTreeMap<Arc<[String]>, ActiveClip>,
     sort_index: &'a crate::rich_ir::SortOrderIndex<'a>,
@@ -3504,6 +3514,10 @@ impl<'a> BuildCtx<'a> {
         }
         ent.source_document_id = self.source_document_id;
         ent.nonplot_in_source = self.parent_nonplot || !self.layers.is_plottable(&ent.layer);
+        if ent.aci == 0 && ent.rgb.is_none() {
+            ent.aci = self.current_entity_color.0;
+            ent.rgb = self.current_entity_color.1;
+        }
         if ent.insert_handle_path.is_empty() && !self.insert_handle_stack.is_empty() {
             ent.insert_handle_path = self.insert_handle_stack.clone();
         }
@@ -3560,8 +3574,31 @@ impl<'a> BuildCtx<'a> {
         } else {
             !self.layers.is_plottable(&eff_layer)
         };
+        let prev_parent_color = self.parent_color;
+        let prev_parent_layer_color = self.parent_layer_color;
+        let prev_entity_color = self.current_entity_color;
+        let eff_layer_color = if inherited_parent {
+            self.layers
+                .get(&eff_layer)
+                .map(|ls| (ls.aci.clamp(1, 255) as u16, ls.true_color.map(|(r, g, b)| [r, g, b])))
+                .unwrap_or(prev_parent_layer_color)
+        } else {
+            self.layers
+                .get(&eff_layer)
+                .map(|ls| (ls.aci.clamp(1, 255) as u16, ls.true_color.map(|(r, g, b)| [r, g, b])))
+                .unwrap_or((7, None))
+        };
+        let resolved_color = match c.color {
+            acadrust::Color::Rgb { r, g, b } => (7, Some([r, g, b])),
+            acadrust::Color::ByBlock | acadrust::Color::Index(0) => prev_parent_color,
+            acadrust::Color::ByLayer | acadrust::Color::None => eff_layer_color,
+            acadrust::Color::Index(idx) => (u16::from(idx), None),
+        };
+        self.current_entity_color = resolved_color;
 
         if let Some(ins) = cad_kernel::as_insert(e) {
+            self.parent_color = resolved_color;
+            self.parent_layer_color = eff_layer_color;
             let res = self.visit_insert(
                 ins,
                 eff_mat,
@@ -3574,6 +3611,9 @@ impl<'a> BuildCtx<'a> {
                 stack,
             );
             self.parent_nonplot = prev_nonplot;
+            self.parent_color = prev_parent_color;
+            self.parent_layer_color = prev_parent_layer_color;
+            self.current_entity_color = prev_entity_color;
             return res;
         }
         let handle = c.handle.value();
@@ -3583,6 +3623,7 @@ impl<'a> BuildCtx<'a> {
         let mut placed_parts = None;
         let bounds = self.visit_leaf_entity(e, eff_mat, eff_layer, space, block_path, clips, handle, handle_hex, etype, &mut placed_parts);
         self.parent_nonplot = prev_nonplot;
+        self.current_entity_color = prev_entity_color;
         if bounds.is_none() && self.entities.len() == first && crate::cad_trace::is_enabled() {
             let reason = match e {
                 EntityType::AttributeDefinition(a) =>
@@ -5344,6 +5385,9 @@ impl<'a> BuildCtx<'a> {
                     decode_ctx: Arc::clone(&xref.decode_ctx),
                     layers: &prep.layers,
                     parent_nonplot: self.parent_nonplot,
+                    parent_color: self.parent_color,
+                    parent_layer_color: self.parent_layer_color,
+                    current_entity_color: self.current_entity_color,
                     xclip: &prep.xclip,
                     model_clips: self.model_clips,
                     sort_index: &prep.sort_index,
@@ -5464,6 +5508,34 @@ impl<'a> BuildCtx<'a> {
                         if !att_inherited {
                             self.parent_nonplot = !self.layers.is_plottable(&a_layer);
                         }
+                        let prev_ec = self.current_entity_color;
+                        let att_layer_color = if att_inherited {
+                            self.layers
+                                .get(&a_layer)
+                                .map(|ls| {
+                                    (
+                                        ls.aci.clamp(1, 255) as u16,
+                                        ls.true_color.map(|(r, g, b)| [r, g, b]),
+                                    )
+                                })
+                                .unwrap_or(self.parent_layer_color)
+                        } else {
+                            self.layers
+                                .get(&a_layer)
+                                .map(|ls| {
+                                    (
+                                        ls.aci.clamp(1, 255) as u16,
+                                        ls.true_color.map(|(r, g, b)| [r, g, b]),
+                                    )
+                                })
+                                .unwrap_or((7, None))
+                        };
+                        self.current_entity_color = match att.common.color {
+                            acadrust::Color::Rgb { r, g, b } => (7, Some([r, g, b])),
+                            acadrust::Color::ByBlock | acadrust::Color::Index(0) => self.parent_color,
+                            acadrust::Color::ByLayer | acadrust::Color::None => att_layer_color,
+                            acadrust::Color::Index(idx) => (u16::from(idx), None),
+                        };
                         let ah = att.common.handle.value();
                         if let Some(abb) = self.visit_attrib(
                             att,
@@ -5483,6 +5555,7 @@ impl<'a> BuildCtx<'a> {
                         } else {
                             self.skipped(ah, "ATTRIB", space, "empty_text_or_invalid_anchor");
                         }
+                        self.current_entity_color = prev_ec;
                         self.parent_nonplot = prev_np;
                     }
                 }
@@ -5732,7 +5805,8 @@ fn stitch_collinear_scene_text_tokens(entities: &mut Vec<SceneEntity>) {
                 text: t.to_string(),
                 etype: ent.etype.clone(),
                 layer: ent.layer.clone(),
-                aci: 7,
+                aci: if ent.aci == 0 { 7 } else { ent.aci },
+                rgb: ent.rgb,
                 height: h,
                 handle: Some(ent.handle_hex.clone()),
                 visual_bbox: Some(ent.bbox),
@@ -5775,6 +5849,8 @@ fn stitch_collinear_scene_text_tokens(entities: &mut Vec<SceneEntity>) {
                 contributors: Some(Box::new(contributors)),
                 etype: "STITCHED_TOKEN".to_string(),
                 layer: st.layer,
+                aci: src.aci,
+                rgb: src.rgb,
                 space: src.space.clone(),
                 block_path: src.block_path.clone(),
                 bbox,
@@ -5921,6 +5997,9 @@ fn build_scene_with_diagnostics(
         decode_ctx: Arc::clone(&decode_ctx),
         layers: &layers,
         parent_nonplot: false,
+        parent_color: (7, None),
+        parent_layer_color: (7, None),
+        current_entity_color: (7, None),
         xclip: &xclip,
         sort_index: &sort_index,
         style_fonts: &style_fonts,
@@ -6143,11 +6222,28 @@ fn build_scene_with_diagnostics(
                         vp.center.x + 0.5 * vp.width,
                         vp.center.y + 0.5 * vp.height,
                     ];
+                    let (vp_aci, vp_rgb) = match vp.common.color {
+                        acadrust::Color::Rgb { r, g, b } => (7, Some([r, g, b])),
+                        acadrust::Color::ByLayer | acadrust::Color::None => ctx
+                            .layers
+                            .get(&vp.common.layer)
+                            .map(|ls| {
+                                (
+                                    ls.aci.clamp(1, 255) as u16,
+                                    ls.true_color.map(|(r, g, b)| [r, g, b]),
+                                )
+                            })
+                            .unwrap_or((7, None)),
+                        acadrust::Color::Index(idx) if idx > 0 => (u16::from(idx), None),
+                        _ => (7, None),
+                    };
                     ctx.entities.push(SceneEntity {
                         handle: h,
                         handle_hex: format!("{h:X}"),
                         etype: "VIEWPORT".to_string(),
                         layer: vp.common.layer.clone(),
+                        aci: vp_aci,
+                        rgb: vp_rgb,
                         space: raw_layout.clone(),
                         block_path: Arc::default(),
                         bbox: rect_box,
@@ -6811,6 +6907,8 @@ fn owned_query_row(include_points: bool) -> impl Fn(usize, &SceneEntity) -> Scen
                 handle_hex: src.handle_hex.clone(),
                 etype: src.etype.clone(),
                 layer: src.layer.clone(),
+                aci: src.aci,
+                rgb: src.rgb,
                 space: src.space.clone(),
                 block_path: src.block_path.clone(),
                 insert_handle_path: src.insert_handle_path.clone(),

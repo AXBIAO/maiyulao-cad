@@ -329,19 +329,19 @@ fn inspect_with_rows(
             .unwrap_or(true)
     }
 
-    fn eff_entity_aci(
-        e: &EntityType,
+    fn resolve_effective_entity_color(
+        color: Color,
         eff_layer: &str,
         layer_states: &HashMap<String, LayerState>,
-        parent_aci: u16,
-    ) -> u16 {
-        match e.common().color {
-            Color::ByLayer => layer_states
-                .get(&eff_layer.to_ascii_lowercase())
-                .map(|ls| ls.aci)
-                .unwrap_or(7),
-            Color::ByBlock => parent_aci,
-            c => c.index().unwrap_or(7),
+        parent_color: (u16, Option<[u8; 3]>),
+    ) -> (u16, Option<[u8; 3]>) {
+        match color {
+            Color::Rgb { r, g, b } => (7, Some([r, g, b])),
+            Color::ByBlock | Color::Index(0) => parent_color,
+            Color::ByLayer | Color::None => crate::doc_loader::get_ascii_ci(layer_states, eff_layer)
+                .map(|ls| (ls.aci, ls.true_color.map(|(r, g, b)| [r, g, b])))
+                .unwrap_or((7, None)),
+            Color::Index(idx) => (u16::from(idx), None),
         }
     }
 
@@ -353,6 +353,7 @@ fn inspect_with_rows(
         tb: &acadrust::entities::Table,
         ly: &str,
         aci: u16,
+        rgb: Option<[u8; 3]>,
         mat: [f64; 6],
         blk_bboxes: &HashMap<String, (f64, f64, f64, f64)>,
         xclip_index: &crate::scene_ir::XClipIndex,
@@ -473,6 +474,7 @@ fn inspect_with_rows(
                         etype: "ACAD_TABLE_CELL".to_string(),
                         layer: ly.to_string(),
                         aci,
+                        rgb,
                         height: 0.0,
                         handle: handle_str.clone(),
                         visual_bbox: None,
@@ -564,6 +566,7 @@ fn inspect_with_rows(
                     etype: "ACAD_TABLE_FIELD".to_string(),
                     layer: ly.to_string(),
                     aci,
+                    rgb,
                     height: 0.0,
                     handle: handle_str.clone(),
                     visual_bbox: None,
@@ -587,6 +590,7 @@ fn inspect_with_rows(
                     etype: "ACAD_TABLE_FIELD".to_string(),
                     layer: ly.to_string(),
                     aci,
+                    rgb,
                     height: 0.0,
                     handle: handle_str.clone(),
                     visual_bbox: None,
@@ -646,7 +650,7 @@ fn inspect_with_rows(
         anno_active_scale_name: &str,
         parent_mat: [f64; 6],
         parent_layer: &str,
-        parent_aci: u16,
+        parent_color: (u16, Option<[u8; 3]>),
         clips: &[crate::scene_ir::ActiveClip],
         do_rot: bool,
         cos_a: f64,
@@ -703,7 +707,8 @@ fn inspect_with_rows(
                 parent_mat
             };
             let ly = eff_ly.to_string();
-            let aci = eff_entity_aci(be, eff_ly, layer_states, parent_aci);
+            let (aci, rgb) =
+                resolve_effective_entity_color(be.common().color, eff_ly, layer_states, parent_color);
             let h_hex = Some(format!("{:X}", be.common().handle.value()));
             match be {
                 EntityType::Text(t) => {
@@ -740,6 +745,7 @@ fn inspect_with_rows(
                             etype: "TEXT".to_string(),
                             layer: ly,
                             aci,
+                            rgb,
                             height: norm_coord(t.height * sc),
                             handle: h_hex,
                             visual_bbox: vb,
@@ -777,6 +783,7 @@ fn inspect_with_rows(
                             etype: "MTEXT".to_string(),
                             layer: ly,
                             aci,
+                            rgb,
                             height: norm_coord(m.height * sc),
                             handle: h_hex,
                             visual_bbox: vb,
@@ -812,6 +819,7 @@ fn inspect_with_rows(
                                     etype: "ATTRIB".to_string(),
                                     layer: ly,
                                     aci,
+                                    rgb,
                                     height: norm_coord(att.height * sc),
                                     handle: h_hex,
                                     visual_bbox: vb,
@@ -857,6 +865,7 @@ fn inspect_with_rows(
                                     etype: "ATTRIB".to_string(),
                                     layer: ly,
                                     aci,
+                                    rgb,
                                     height: norm_coord(attdef.height * sc),
                                     handle: h_hex,
                                     visual_bbox: vb,
@@ -895,6 +904,7 @@ fn inspect_with_rows(
                                 etype: "MULTILEADER".to_string(),
                                 layer: ly,
                                 aci,
+                                rgb,
                                 height: norm_coord(ml.context.text_height * sc),
                                 handle: h_hex,
                                 visual_bbox: None,
@@ -917,6 +927,7 @@ fn inspect_with_rows(
                                 etype: "TOLERANCE".to_string(),
                                 layer: ly,
                                 aci,
+                                rgb,
                                 height: 0.0,
                                 handle: h_hex,
                                 visual_bbox: None,
@@ -932,6 +943,7 @@ fn inspect_with_rows(
                         tb,
                         &ly,
                         aci,
+                        rgb,
                         parent_mat,
                         blk_bboxes,
                         xclip_index,
@@ -1019,6 +1031,12 @@ fn inspect_with_rows(
                                     cos_a,
                                     sin_a,
                                 );
+                                let (att_aci, att_rgb) = resolve_effective_entity_color(
+                                    att.common.color,
+                                    att_ly,
+                                    layer_states,
+                                    (aci, rgb),
+                                );
                                 out_texts.push(TextItem {
                                     x: rx,
                                     y: ry,
@@ -1027,7 +1045,8 @@ fn inspect_with_rows(
                                     text: txt,
                                     etype: "ATTRIB".to_string(),
                                     layer: att_ly.to_string(),
-                                    aci: eff_entity_aci(be, att_ly, layer_states, aci),
+                                    aci: att_aci,
+                                    rgb: att_rgb,
                                     height: norm_coord(att.height * sc),
                                     handle: att_h,
                                     visual_bbox: vb,
@@ -1071,7 +1090,7 @@ fn inspect_with_rows(
                             anno_active_scale_name,
                             next_mat,
                             &ly,
-                            aci,
+                            (aci, rgb),
                             &next_clips,
                             do_rot,
                             cos_a,
@@ -1124,6 +1143,7 @@ fn inspect_with_rows(
                                         etype: p_etype.to_string(),
                                         layer: ly.clone(),
                                         aci,
+                                        rgb,
                                         height: norm_coord((th * sc).abs()),
                                         handle: h_hex.clone(),
                                         visual_bbox: None,
@@ -1199,7 +1219,7 @@ fn inspect_with_rows(
                         anno_active_scale_name.as_str(),
                         vp_mat,
                         "",
-                        7,
+                        (7, None),
                         &vp_clips,
                         do_rot,
                         cos_a,
@@ -1237,7 +1257,8 @@ fn inspect_with_rows(
         visible_entities += 1;
         let dt = dxftype_name(e);
         let ly = e.common().layer.clone();
-        let aci = entity_aci_rs(e, &layer_states);
+        let (aci, rgb) =
+            resolve_effective_entity_color(e.common().color, &ly, &layer_states, (7, None));
         let h_hex_str = format!("{:X}", e.common().handle.value());
         *entity_types.entry(dt.to_string()).or_insert(0) += 1;
         *layers_counts.entry(ly.clone()).or_insert(0) += 1;
@@ -1289,6 +1310,7 @@ fn inspect_with_rows(
                         etype: "TEXT".to_string(),
                         layer: ly,
                         aci,
+                        rgb,
                         height: norm_coord(eff_h),
                         handle: Some(h_hex_str),
                         visual_bbox: vb,
@@ -1328,6 +1350,7 @@ fn inspect_with_rows(
                         etype: "MTEXT".to_string(),
                         layer: ly,
                         aci,
+                        rgb,
                         height: norm_coord(eff_h),
                         handle: Some(h_hex_str),
                         visual_bbox: vb,
@@ -1358,6 +1381,7 @@ fn inspect_with_rows(
                             etype: "MULTILEADER".to_string(),
                             layer: ly,
                             aci,
+                            rgb,
                             height: norm_coord(ml.context.text_height),
                             handle: Some(h_hex_str),
                             visual_bbox: None,
@@ -1405,6 +1429,7 @@ fn inspect_with_rows(
                     tb,
                     &ly,
                     aci,
+                    rgb,
                     [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
                     &blk_bboxes,
                     &xclip_index,
@@ -1434,6 +1459,7 @@ fn inspect_with_rows(
                         etype: "TOLERANCE".to_string(),
                         layer: ly,
                         aci,
+                        rgb,
                         height: 0.0,
                         handle: Some(h_hex_str),
                         visual_bbox: None,
@@ -1475,6 +1501,12 @@ fn inspect_with_rows(
                             cos_a,
                             sin_a,
                         );
+                        let (att_aci, att_rgb) = resolve_effective_entity_color(
+                            att.common.color,
+                            att_ly,
+                            &layer_states,
+                            (aci, rgb),
+                        );
                         texts.push(TextItem {
                             x: rx,
                             y: ry,
@@ -1483,7 +1515,8 @@ fn inspect_with_rows(
                             text: txt,
                             etype: "ATTRIB".to_string(),
                             layer: att_ly.to_owned(),
-                            aci,
+                            aci: att_aci,
+                            rgb: att_rgb,
                             height: norm_coord(att.height),
                             handle: Some(att_h),
                             visual_bbox: vb,
@@ -1522,7 +1555,7 @@ fn inspect_with_rows(
                         anno_active_scale_name.as_str(),
                         mat,
                         &ly,
-                        aci,
+                        (aci, rgb),
                         top_clips.as_slice(),
                         do_rot,
                         cos_a,
@@ -1629,6 +1662,7 @@ fn inspect_with_rows(
                                     etype: p_etype.to_string(),
                                     layer: ly.clone(),
                                     aci,
+                                    rgb,
                                     height: norm_coord(th.abs()),
                                     handle: Some(h_hex_str.clone()),
                                     visual_bbox: None,
@@ -1777,7 +1811,8 @@ fn inspect_with_rows(
                         text: txt.to_string(),
                         etype: se.etype.clone(),
                         layer: se.layer.clone(),
-                        aci: 7,
+                        aci: if se.aci == 0 { 7 } else { se.aci },
+                        rgb: se.rgb,
                         height: norm_coord(se.height),
                         handle: if h_upper.is_empty() {
                             None
@@ -2216,7 +2251,12 @@ fn inspect_with_rows(
                     ps_boxes.push(eb);
                 }
                 let ply = pe.common().layer.clone();
-                let paci = entity_aci_rs(pe, &layer_states);
+                let (paci, prgb) = resolve_effective_entity_color(
+                    pe.common().color,
+                    &ply,
+                    &layer_states,
+                    (7, None),
+                );
                 let ph_hex = format!("{:X}", pe.common().handle.value());
                 match pe {
                     EntityType::Text(t) => {
@@ -2246,6 +2286,7 @@ fn inspect_with_rows(
                                 etype: "TEXT".to_string(),
                                 layer: ply,
                                 aci: paci,
+                                rgb: prgb,
                                 height: norm_coord(t.height),
                                 handle: Some(ph_hex),
                                 visual_bbox: vb,
@@ -2276,6 +2317,7 @@ fn inspect_with_rows(
                                 etype: "MTEXT".to_string(),
                                 layer: ply,
                                 aci: paci,
+                                rgb: prgb,
                                 height: norm_coord(m.height),
                                 handle: Some(ph_hex),
                                 visual_bbox: vb,
@@ -2290,6 +2332,7 @@ fn inspect_with_rows(
                             tb,
                             &ply,
                             paci,
+                            prgb,
                             [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
                             &blk_bboxes,
                             &xclip_index,
@@ -2324,6 +2367,12 @@ fn inspect_with_rows(
                                     1.0,
                                     0.0,
                                 );
+                                let (att_aci, att_rgb) = resolve_effective_entity_color(
+                                    att.common.color,
+                                    att_ly,
+                                    &layer_states,
+                                    (paci, prgb),
+                                );
                                 ps_texts.push(TextItem {
                                     x: norm_coord(ox),
                                     y: norm_coord(oy),
@@ -2332,7 +2381,8 @@ fn inspect_with_rows(
                                     text: txt,
                                     etype: "ATTRIB".to_string(),
                                     layer: att_ly.to_owned(),
-                                    aci: paci,
+                                    aci: att_aci,
+                                    rgb: att_rgb,
                                     height: norm_coord(att.height),
                                     handle: Some(ph_hex.clone()),
                                     visual_bbox: vb,
@@ -2371,7 +2421,7 @@ fn inspect_with_rows(
                                 anno_active_scale_name.as_str(),
                                 mat,
                                 &ply,
-                                paci,
+                                (paci, prgb),
                                 ps_clips.as_slice(),
                                 false,
                                 1.0,
@@ -3811,6 +3861,7 @@ pub(crate) fn collect_stitched_with<T>(
             etype: "STITCHED_TOKEN".to_string(),
             layer: first.layer.clone(),
             aci: first.aci,
+            rgb: first.rgb,
             height: first.height,
             handle: first.handle.clone(),
             visual_bbox: stitched_vb,

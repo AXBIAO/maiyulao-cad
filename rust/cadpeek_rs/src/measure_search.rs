@@ -779,6 +779,10 @@ pub struct SearchHit {
     pub y: f64,
     pub layer: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aci: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rgb: Option<[u8; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handle: Option<String>,
     pub suggested_bbox: [f64; 4],
 }
@@ -788,6 +792,10 @@ pub struct SearchEntityItem {
     pub etype: &'static str,
     pub source: &'static str,
     pub layer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aci: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rgb: Option<[u8; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handle: Option<String>,
     pub text: String,
@@ -953,6 +961,8 @@ pub fn search_inspect_output_filtered_paged(
                 x: r2(t.x),
                 y: r2(t.y),
                 layer: t.layer.clone(),
+                aci: Some(t.aci),
+                rgb: t.rgb,
                 handle: t.handle.clone(),
                 suggested_bbox: [
                     r2(t.x - span),
@@ -971,6 +981,8 @@ pub fn search_inspect_output_filtered_paged(
                 x: r2(vl.x),
                 y: r2(vl.y),
                 layer: vl.layer.clone(),
+                aci: None,
+                rgb: None,
                 handle: None,
                 suggested_bbox: [
                     r2(vl.x - span),
@@ -1001,6 +1013,8 @@ pub fn search_inspect_output_filtered_paged(
                 x: r2(cc.x),
                 y: r2(cc.y),
                 layer: cc_layer.to_string(),
+                aci: None,
+                rgb: None,
                 handle: cc.handles.first().cloned(),
                 suggested_bbox: [
                     r2(cc.bbox[0] - span),
@@ -1019,6 +1033,8 @@ pub fn search_inspect_output_filtered_paged(
                 x: r2(d.x),
                 y: r2(d.y),
                 layer: d.layer.clone(),
+                aci: Some(d.aci),
+                rgb: None,
                 handle: d.handle.clone(),
                 suggested_bbox: [
                     r2(d.x - span),
@@ -1049,6 +1065,8 @@ pub fn search_inspect_output_filtered_paged(
                 x: r2(cx),
                 y: r2(cy),
                 layer: tbl.layer.clone(),
+                aci: None,
+                rgb: None,
                 handle: tbl.handle.clone(),
                 suggested_bbox: sb,
             });
@@ -1061,6 +1079,8 @@ pub fn search_inspect_output_filtered_paged(
                     x: r2(cx),
                     y: r2(cy),
                     layer: tbl.layer.clone(),
+                    aci: None,
+                    rgb: None,
                     handle: tbl.handle.clone(),
                     suggested_bbox: sb,
                 });
@@ -1087,6 +1107,8 @@ pub fn search_inspect_output_filtered_paged(
                 x: r2(cx),
                 y: r2(cy),
                 layer: String::new(),
+                aci: None,
+                rgb: None,
                 handle: tbl.handle.clone(),
                 suggested_bbox: sb,
             });
@@ -1099,6 +1121,8 @@ pub fn search_inspect_output_filtered_paged(
                     x: r2(cx),
                     y: r2(cy),
                     layer: String::new(),
+                    aci: None,
+                    rgb: None,
                     handle: tbl.handle.clone(),
                     suggested_bbox: sb,
                 });
@@ -1124,6 +1148,8 @@ pub fn search_inspect_output_filtered_paged(
                 x: r2(cx),
                 y: r2(cy),
                 layer: String::new(),
+                aci: None,
+                rgb: None,
                 handle: None,
                 suggested_bbox: sb,
             });
@@ -1136,6 +1162,8 @@ pub fn search_inspect_output_filtered_paged(
                     x: r2(cx),
                     y: r2(cy),
                     layer: String::new(),
+                    aci: None,
+                    rgb: None,
                     handle: None,
                     suggested_bbox: sb,
                 });
@@ -1164,6 +1192,8 @@ pub fn search_inspect_output_filtered_paged(
             etype: h.source,
             source: h.source,
             layer: h.layer.clone(),
+            aci: h.aci,
+            rgb: h.rgb,
             handle: h.handle.clone(),
             text: h.text.clone(),
             x: h.x,

@@ -2788,6 +2788,8 @@ pub struct TextItem {
     pub etype: String,
     pub layer: String,
     pub aci: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rgb: Option<[u8; 3]>,
     pub height: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handle: Option<String>,
