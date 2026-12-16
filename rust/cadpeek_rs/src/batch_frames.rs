@@ -725,7 +725,7 @@ fn is_subview_title_text(
     }
     // Structural underline detector: horizontal line directly below the text baseline covering >=45% width
     let h = t.height.abs().max(med_h).max(1e-4);
-    let est_w = (cc as f64 * h * 0.65).max(h * 1.5);
+    let est_w = crate::estimate_cad_text_width(s, h, 0.85).max(h * 1.5);
     frame_lines.iter().any(|b| {
         let lw = b[2] - b[0];
         let lh = b[3] - b[1];

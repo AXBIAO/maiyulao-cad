@@ -1264,11 +1264,7 @@ pub fn substitute_dim_measurement_with_ctx(
     }
     let decoded = decode_ctx.decode_text(trimmed, "");
     if decoded.contains("<>") {
-        if meas_str.is_empty() {
-            decoded
-        } else {
-            decoded.replace("<>", &meas_str)
-        }
+        decoded.replace("<>", &meas_str)
     } else {
         decoded
     }
@@ -5876,7 +5872,7 @@ fn stitch_collinear_scene_text_tokens(entities: &mut Vec<SceneEntity>) {
                 }
             }).collect();
             let h = st.height.abs().max(1e-12);
-            let half_w = (st.text.len() as f64) * h * 0.35;
+            let half_w = 0.5 * crate::estimate_cad_text_width(&st.text, h, 0.85).max(h * 0.5);
             let bbox = [st.cx - half_w, st.cy - h * 0.5, st.cx + half_w, st.cy + h * 0.5];
             derived.push(SceneEntity {
                 source_document_id: src.source_document_id,
@@ -15407,6 +15403,10 @@ mod tests {
             "50 x 50"
         );
         assert_eq!(substitute_dim_measurement("", 420.0), "420");
+        // Empty measurement (non-finite) must replace `<>` with empty string `""`
+        assert_eq!(substitute_dim_measurement("<>", f64::NAN), "");
+        assert_eq!(substitute_dim_measurement("A<>B", f64::NAN), "AB");
+        assert_eq!(substitute_dim_measurement("", f64::INFINITY), "");
     }
 
     #[test]

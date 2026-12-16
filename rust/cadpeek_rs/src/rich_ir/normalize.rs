@@ -1476,7 +1476,8 @@ impl<'a> RichBuildCtx<'a> {
             let label = format!("[IMAGE: {}]", base);
             let cx = 0.25 * (p0.0 + p1.0 + p2.0 + p3.0);
             let cy = 0.25 * (p0.1 + p1.1 + p2.1 + p3.1);
-            let target_px = (sw / (label.chars().count().max(6) as f32 * 0.72))
+            let label_w = (crate::estimate_cad_text_width(&label, 1.0, 0.85) as f32).max(3.5);
+            let target_px = (sw / (label_w * 1.25))
                 .clamp(8.0, 14.0)
                 .min(sh * 0.35);
             let h_world = (target_px as f64) / (self.px_per_unit.max(1e-9) * 1.28);
@@ -1676,15 +1677,7 @@ impl<'a> RichBuildCtx<'a> {
                         continue;
                     }
                 }
-                let max_line_units = cell
-                    .split('\n')
-                    .map(|ln| {
-                        ln.trim()
-                            .chars()
-                            .map(|ch| if ch.is_ascii() { 0.60 } else { 1.05 })
-                            .sum::<f64>()
-                    })
-                    .fold(0.0f64, f64::max);
+                let max_line_units = crate::estimate_cad_text_width(cell, 1.0, 1.0);
                 col_weights[c] = col_weights[c].max(max_line_units.clamp(2.5, 24.0));
             }
         }
@@ -1791,13 +1784,9 @@ impl<'a> RichBuildCtx<'a> {
                 let cell_h = row_h * span_rows;
                 let cx = 0.5 * (col_x[c0] + col_x[c1 + 1]);
                 let cy = y1 - (r0 as f64 + 0.5 * span_rows) * row_h;
-                let vis_units: f64 = txt
-                    .chars()
-                    .map(|ch| if ch.is_ascii() { 0.58 } else { 1.00 })
-                    .sum::<f64>()
-                    .max(0.8);
+                let unit_w = crate::estimate_cad_text_width(&txt, 1.0, 0.78).max(0.8 * 0.78);
                 let h_by_row = cell_h.min(row_h * 1.8) * 0.56;
-                let h_by_col = (cell_w * 0.88) / (vis_units * 0.78);
+                let h_by_col = (cell_w * 0.88) / unit_w;
                 let eff_h = h_by_row.min(h_by_col).max(row_h * 0.22);
                 let (wx, wy) = mat.apply(cx, cy);
                 self.primitives.push(RichPrimitive::PositionedText(Box::new(crate::rich_ir::PositionedTextData {
@@ -1946,7 +1935,9 @@ impl<'a> RichBuildCtx<'a> {
                         .unwrap_or_else(|| format!("[PROXY: {}]", pf.class_name));
                     let cx = 0.25 * (p0.0 + p1.0 + p2.0 + p3.0);
                     let cy = 0.25 * (p0.1 + p1.1 + p2.1 + p3.1);
-                    let target_px = (sw / (label.chars().count().max(6) as f32 * 0.72))
+                    let label_w =
+                        (crate::estimate_cad_text_width(&label, 1.0, 0.85) as f32).max(3.5);
+                    let target_px = (sw / (label_w * 1.25))
                         .clamp(7.5, 13.0)
                         .min(sh * 0.38);
                     let h_world = (target_px as f64) / (self.px_per_unit.max(1e-9) * 1.28);
@@ -3201,13 +3192,10 @@ impl<'a> RichBuildCtx<'a> {
                             let p0 = t.insertion_point;
                             let p1 = t.alignment_point.unwrap_or(p0);
                             let span = (p1.x - p0.x).hypot(p1.y - p0.y);
-                            let vis_units: f64 = txt
-                                .chars()
-                                .map(|ch| if ch.is_ascii() { 0.58 } else { 1.00 })
-                                .sum::<f64>()
-                                .max(0.5);
                             if span > 1e-3 && eff_h > 1e-6 {
-                                let ratio = span / (vis_units * eff_h * 0.96);
+                                let unit_w = crate::estimate_cad_text_width(&txt, eff_h, 0.96)
+                                    .max(0.5 * eff_h * 0.96);
+                                let ratio = span / unit_w;
                                 if t.horizontal_alignment == TextHorizontalAlignment::Aligned {
                                     // Aligned scales both height and width proportionally to fit the baseline span
                                     let scale = ratio.clamp(0.30, 1.35);
@@ -3523,8 +3511,9 @@ impl<'a> RichBuildCtx<'a> {
                             let w = if ci == 0 {
                                 box_h * 1.05
                             } else {
-                                let n = cell.chars().count().max(1) as f64;
-                                (n * text_h * 0.72 + text_h * 0.85).max(box_h * 0.95)
+                                let cw = crate::estimate_cad_text_width(cell, text_h, 0.85)
+                                    .max(text_h * 0.5);
+                                (cw + text_h * 0.85).max(box_h * 0.95)
                             };
                             let prev = *xs.last().unwrap_or(&0.0);
                             xs.push(prev + w);
