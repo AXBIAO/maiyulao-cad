@@ -2359,11 +2359,12 @@ impl<'a> RichBuildCtx<'a> {
                         });
                     } else if self.generate_hatch_patterns && !self.mega_guard {
                         // Extract analytical continuous parallel line families for native PDF Tiling Patterns.
+                        let native = crate::presentation::pattern_lines(h);
                         let hatch_tiling: Option<Vec<HatchTilingLine>> =
-                            if !h.pattern.lines.is_empty() && h.pattern.lines.len() <= 4 {
-                                let mut families = Vec::with_capacity(h.pattern.lines.len());
+                            if !native.is_empty() && native.len() <= 4 {
+                                let mut families = Vec::with_capacity(native.len());
                                 let mut all_continuous = true;
-                                for pl in &h.pattern.lines {
+                                for pl in native {
                                     if pl.dash_lengths.iter().any(|&d| d < -1e-9) {
                                         all_continuous = false;
                                         break;

@@ -1,8 +1,92 @@
 """Admission must depend on the network that can form faces, not just row count."""
+import json
+
 import pytest
+from test_layer_contracts import _mcp
 from test_spline_conservation import cli
 
 ezdxf = pytest.importorskip("ezdxf")
+
+
+@pytest.mark.parametrize("angle,spacing", [(0, (9, 13)), (37, (-9, 13)), (90, (0, -13))])
+def test_window_matches_full_order_and_preserves_cache(tmp_path, monkeypatch, angle, spacing):
+    import cadpeek
+
+    doc = ezdxf.new("R2013", units=4)
+    block = doc.blocks.new("CELL", base_point=(7, -2))
+    block.add_line((7, -2), (14, 6))
+    block.add_point((18, -1))
+    doc.modelspace().add_blockref("CELL", (-20, 31), dxfattribs={
+        "rotation": angle, "xscale": -2, "yscale": .5}).grid((22, 25), spacing)
+    path = tmp_path / "window.dxf"
+    doc.saveas(path)
+    all_rows = cli("query", path, "--include-points", "--limit", "0")["entities"]
+    assert len(all_rows) == 1100
+    x, y = all_rows[543]["points"][0]
+    box = (x, y, x+27, y+29)
+    coords = ",".join(map(str, box))
+
+    def inside(row):
+        a, b, c, d = row["bbox"]
+        return a <= box[2] and b <= box[3] and c >= x and d >= y
+
+    expected = list(filter(inside, all_rows))
+    trace = tmp_path / "plan.ndjson"
+    with monkeypatch.context() as env:
+        env.setenv("CADPEEK_TRACE_JSONL", str(trace))
+        page = cli("query", path, "--include-points", "--bbox", coords, "--limit", "3", "--offset", "1")
+    events = [r["data"] for r in map(json.loads, trace.read_text().splitlines())
+              if r["node"] == "query.array_window"]
+    assert len(events) == 1 and 0 < events[0]["candidates"] < 550
+    opts = {"layout": "Model", "auto_rotate": False, "include_points": True, "limit": 0}
+    local = cadpeek.query_entities(path, bbox=box, **opts)
+    for result in [page, _mcp("query", path, bbox=list(box), no_rotate=True,
+                              include_points=True, limit=3, offset=1)]:
+        assert result["total"] == len(expected)
+        assert result["entities"] == expected[1:4]
+    assert local["entities"] == expected
+    assert cadpeek.query_entities(path, **opts)["entities"] == all_rows
+    instances = cli("query", path, "--instances", "--limit", "0")["instances"]
+    assert cli("query", path, "--instances", "--bbox", coords, "--limit", "0")["instances"] == [
+        row for row in instances if inside(row)]
+
+
+@pytest.mark.parametrize("instances", [False, True])
+def test_grid_page_order_and_budget(tmp_path, monkeypatch, instances):
+    import cadpeek
+
+    doc = ezdxf.new("R2013", units=4)
+    doc.blocks.new("DASH", base_point=(1, 3)).add_line((1, 3), (4, 7))
+    m = doc.modelspace()
+    # Overlapping anchors require the lexical instance-path tie breaker.
+    for angle in (0, 90, 0):
+        m.add_blockref("DASH", (10, 50), dxfattribs={"rotation": angle}).grid((30, 40), (0, -10))
+    path = tmp_path / "rank.dxf"
+    doc.saveas(path)
+    key = "instances" if instances else "entities"
+    flags = ["--instances"] if instances else ["--include-points"]
+    full = cli("query", path, *flags, "--limit", "0")[key]
+    assert len(full) == 3600
+    for offset in (0, 1198, 3598, 4000):
+        page = cli("query", path, *flags, "--offset", str(offset), "--limit", "5")
+        assert page["total"] == len(full) and page["offset"] == min(offset, len(full))
+        assert page[key] == full[offset:offset+5]
+        assert page["next_offset"] == (offset+5 if offset+5 < len(full) else None)
+
+    for ins in m:
+        ins.grid((200, 200), (10, 10))
+    doc.saveas(path)
+    monkeypatch.setenv("CADPEEK_WORKING_SET_MB", "48")
+    offset = 119998
+    result = cli("query", path, *flags, "--offset", str(offset), "--limit", "2")
+    assert result["total"] == 120000 and result["returned"] == 2
+    assert not result["truncated"] and not result["degraded"]
+    options = {"layout": "Model", "offset": offset, "limit": 2, "auto_rotate": False}
+    py = (cadpeek.block_instances(path, **options) if instances else
+          cadpeek.query_entities(path, include_points=True, **options))
+    mcp = _mcp("query", path, instances=instances, include_points=not instances,
+               no_rotate=True, offset=offset, limit=2)
+    assert py[key] == mcp[key] == result[key]
 
 
 def test_sparse_layout_retains_intersections_and_layer_jobs(tmp_path, monkeypatch):

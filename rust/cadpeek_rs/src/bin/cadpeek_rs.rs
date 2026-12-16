@@ -31,8 +31,8 @@ use _rust_core::render::{
     RenderOutcome,
 };
 use _rust_core::scene_ir::{
-    clear_scene_cache, extract_closed_loops_rs_with_all_opts, block_instance_view, load_or_build_scene_with_rotate,
-    query_layouts_paged, query_entity_view,
+    clear_scene_cache, extract_closed_loops_rs_with_all_opts,
+    query_layouts_paged, QueryPage,
 };
 use _rust_core::svg_labels::export_svg_with_font;
 use _rust_core::symbol_match::match_symbol_file_rs;
@@ -2032,15 +2032,8 @@ fn execute_instances_cmd_paged(
     limit: usize,
     json: bool,
 ) -> Result<(), String> {
-    let scene = load_or_build_scene_with_rotate(file, layout, !no_rotate)?;
-    let res = block_instance_view(
-        &scene,
-        block,
-        bb,
-        layers,
-        offset,
-        limit,
-    );
+    let page = QueryPage::load(file, layout, !no_rotate, bb, layers, &[], block, None, true, offset, limit)?;
+    let res = page.instances()?;
     if json {
         print_json_pretty(&res)?;
     } else {
@@ -3233,19 +3226,9 @@ fn run() -> Result<(), String> {
                         true,
                     )?
                     .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-                    let scene = load_or_build_scene_with_rotate(&file, &layout, !no_rotate)?;
-                    let mut res = query_entity_view(
-                        &scene,
-                        bb,
-                        &layers,
-                        &etypes,
-                        block.as_deref(),
-                        Some((pattern.as_str(), regex)),
-                        include_points,
-                        include_occluded,
-                        offset,
-                        eff_limit,
-                    )?;
+                    let page = QueryPage::load(&file, &layout, !no_rotate, bb, &layers, &etypes,
+                        block.as_deref(), Some((pattern.as_str(), regex)), false, offset, eff_limit)?;
+                    let mut res = page.entities(include_points, include_occluded)?;
                     let saved = if save_context {
                         Some(v7_bridge::persist_rule_pack_context(Path::new(&file), &pack)?)
                     } else {
@@ -3313,15 +3296,9 @@ fn run() -> Result<(), String> {
                 let layers = parse_csv_list(&layer);
                 if instances {
                     if json {
-                        let scene = load_or_build_scene_with_rotate(&file, &layout, !no_rotate)?;
-                        let mut res = block_instance_view(
-                            &scene,
-                            block.as_deref(),
-                            bb,
-                            &layers,
-                            offset,
-                            limit,
-                        );
+                        let page = QueryPage::load(&file, &layout, !no_rotate, bb, &layers, &[],
+                            block.as_deref(), None, true, offset, limit)?;
+                        let mut res = page.instances()?;
                         let saved = if save_context {
                             Some(v7_bridge::persist_rule_pack_context(Path::new(&file), &pack)?)
                         } else {
@@ -3349,19 +3326,9 @@ fn run() -> Result<(), String> {
                     }
                 } else {
                     let etypes = parse_csv_list(&entity_type);
-                    let scene = load_or_build_scene_with_rotate(&file, &layout, !no_rotate)?;
-                    let mut res = query_entity_view(
-                        &scene,
-                        bb,
-                        &layers,
-                        &etypes,
-                        block.as_deref(),
-                        None,
-                        include_points,
-                        include_occluded,
-                        offset,
-                        limit,
-                    )?;
+                    let page = QueryPage::load(&file, &layout, !no_rotate, bb, &layers, &etypes,
+                        block.as_deref(), None, false, offset, limit)?;
+                    let mut res = page.entities(include_points, include_occluded)?;
                     let saved = if save_context {
                         Some(v7_bridge::persist_rule_pack_context(Path::new(&file), &pack)?)
                     } else {
@@ -3703,15 +3670,9 @@ fn run() -> Result<(), String> {
                     }
                 } else if instances {
                     if json {
-                        let scene = load_or_build_scene_with_rotate(&file, &norm_layout, !no_rotate)?;
-                        let res = block_instance_view(
-                            &scene,
-                            block.as_deref(),
-                            bb_arr,
-                            &layers,
-                            offset,
-                            limit,
-                        );
+                        let page = QueryPage::load(&file, &norm_layout, !no_rotate, bb_arr, &layers, &[],
+                            block.as_deref(), None, true, offset, limit)?;
+                        let res = page.instances()?;
                         let mut val = serde_json::to_value(&res)
                             .map_err(|e| format!("Failed serializing instances result: {e}"))?;
                         if let (Some(reason), Some(obj)) = (layout_selection_reason, val.as_object_mut()) {

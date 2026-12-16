@@ -122,7 +122,7 @@ fn inspect_file(
 }
 
 #[pyfunction]
-#[pyo3(signature = (path, layout="auto", auto_rotate=true, layer_filter=None, region_bbox=None, unit=None, scale=None, include_nonplot_layers=false, gap_tol=None, include_occluded=false))]
+#[pyo3(signature = (path, layout="auto", auto_rotate=true, layer_filter=None, region_bbox=None, unit=None, scale=None, include_nonplot_layers=false, gap_tol=None, include_occluded=false, source=None))]
 #[allow(clippy::too_many_arguments)]
 fn stats_file(
     py: Python<'_>,
@@ -136,6 +136,7 @@ fn stats_file(
     include_nonplot_layers: bool,
     gap_tol: Option<f64>,
     include_occluded: bool,
+    source: Option<String>,
 ) -> PyResult<String> {
     if let Some(bb) = region_bbox {
         crate::error_classify::validate_region_bbox(bb).map_err(map_err)?;
@@ -143,6 +144,16 @@ fn stats_file(
     let layout_owned = layout.to_string();
     let unit_owned = unit.clone();
     let out = compute(py, || {
+        if let Some(selector) = source {
+            if layer_filter.is_some() || region_bbox.is_some() || unit.is_some() || scale.is_some()
+                || include_nonplot_layers || gap_tol.is_some() || include_occluded
+            {
+                return Err("InvalidArgs: source conflicts with measurement filters or overrides".into());
+            }
+            let value = scene_ir::source::run(&path, &layout_owned, auto_rotate, &selector,
+                scene_ir::source::Action::Measure)?;
+            return serde_json::to_string(&value).map_err(|e| e.to_string());
+        }
         let res = stats_impl_with_all_opts(
             &path,
             &layout_owned,
@@ -893,7 +904,7 @@ fn annotate_review_dxf_json(
 }
 
 #[pyfunction]
-#[pyo3(signature = (path, layout="auto", bbox=None, layers=None, types=None, block_name=None, include_points=false, limit=200, auto_rotate=true, offset=0, include_occluded=false))]
+#[pyo3(signature = (path, layout="auto", bbox=None, layers=None, types=None, block_name=None, include_points=false, limit=200, auto_rotate=true, offset=0, include_occluded=false, source=None))]
 #[allow(clippy::too_many_arguments)]
 fn query_file(
     py: Python<'_>,
@@ -908,6 +919,7 @@ fn query_file(
     auto_rotate: bool,
     offset: usize,
     include_occluded: bool,
+    source: Option<String>,
 ) -> PyResult<String> {
     if let Some(b) = bbox {
         if !(b.0.is_finite() && b.1.is_finite() && b.2.is_finite() && b.3.is_finite()) {
@@ -922,19 +934,19 @@ fn query_file(
     let type_vec = types.unwrap_or_default();
     let out = compute(py, || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
-            let scene = scene_ir::load_or_build_scene_with_rotate(&path, &layout_owned, auto_rotate)?;
-            let page = scene_ir::query_entity_view(
-                &scene,
-                bb,
-                &layer_vec,
-                &type_vec,
-                block_name.as_deref(),
-                None,
-                include_points,
-                include_occluded,
-                offset,
-                limit,
-            )?;
+            if let Some(selector) = source {
+                if bb.is_some() || !layer_vec.is_empty() || !type_vec.is_empty()
+                    || block_name.is_some() || include_points || include_occluded
+                {
+                    return Err("InvalidArgs: source conflicts with query filters".into());
+                }
+                let value = scene_ir::source::run(&path, &layout_owned, auto_rotate, &selector,
+                    scene_ir::source::Action::Query { offset, limit })?;
+                return serde_json::to_string(&value).map_err(|e| e.to_string());
+            }
+            let query = scene_ir::QueryPage::load(&path, &layout_owned, auto_rotate, bb,
+                &layer_vec, &type_vec, block_name.as_deref(), None, false, offset, limit)?;
+            let page = query.entities(include_points, include_occluded)?;
             serde_json::to_string(&page).map_err(|e| e.to_string())
         }));
         match res {

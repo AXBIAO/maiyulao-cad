@@ -431,6 +431,110 @@ def test_diff_inside_block(tmp_path, field, value):
 
 
 @pytest.mark.parametrize("in_block", [False, True])
+@pytest.mark.parametrize("kind,tag,field,value", [
+    ("TEXT", "width", "width_factor", 2),
+    ("TEXT", "text_generation_flag", "generation_flags", 2),
+    ("MTEXT", "width", "rectangle_width", 20),
+    ("DIMENSION", "text_rotation", "text_rotation_rad", 20),
+    ("HATCH", "pattern_angle", "pattern_angle_rad", .1),
+    ("HATCH", "dashes", "pattern_lines", [.5, -1.25]),
+])
+def test_presentation_source_diff_and_roundtrip(tmp_path, in_block, kind, tag, field, value):
+    doc = ezdxf.new("R2013", units=4)
+    space = doc.blocks.new("DETAIL") if in_block else doc.modelspace()
+    if in_block:
+        doc.modelspace().add_blockref("DETAIL", (70, 18), dxfattribs={"rotation": 30, "xscale": 2})
+    if kind == "TEXT":
+        entity = space.add_text("A", height=2)
+    elif kind == "MTEXT":
+        entity = space.add_mtext("A", dxfattribs={"char_height": 2, "width": 10})
+    elif kind == "DIMENSION":
+        dim = space.add_linear_dim(base=(0, 3), p1=(0, 0), p2=(10, 0))
+        dim.render()
+        entity = dim.dimension
+    else:
+        entity = space.add_hatch()
+        entity.paths.add_polyline_path([(0, 0), (5, 0), (5, 5), (0, 5)], is_closed=True)
+        entity.set_pattern_fill("ANSI31")
+    a, b, saved = (tmp_path / name for name in ("a.dxf", "b.dxf", "saved.dxf"))
+    doc.saveas(a)
+    if tag == "dashes":
+        entity.pattern.lines[0].dash_length_items = value
+    else:
+        setattr(entity.dxf, tag, value)
+    doc.saveas(b)
+    change, = cli("diff", a, b, "--no-rotate")["changes"]
+    assert change["status"] == "modified"
+    assert change["entity_type"] == ("INSERT" if in_block else kind)
+    assert not cli("diff", b, b, "--no-rotate")["changes"]
+    handle = entity.dxf.handle
+    row, = cli("query", b, "--source", handle)["entities"]
+    definition = cli("query", b, "--source", row["source_ref"])["definition"]
+    assert definition["explicit_presence"] == "insufficient_evidence"
+    assert definition["presentation"]["kind"] == kind
+    if tag == "dashes":
+        assert definition["pattern_lines"][0]["dash_lengths"] == value
+    else:
+        assert definition["presentation"][field] == pytest.approx(
+            math.radians(value) if field.endswith("_rad") else value)
+    assert not cli("annotate", b, "--note", "40,60,CHECK", "-o", saved, "--strict-lossless")["degraded"]
+    reread = ezdxf.readfile(saved).entitydb[handle]
+    actual = reread.pattern.lines[0].dash_length_items if tag == "dashes" else reread.dxf.get(tag)
+    assert actual == pytest.approx(value)
+
+
+def test_style_definition_and_inline_format_are_not_plain_text(tmp_path):
+    doc = ezdxf.new("R2013", units=4)
+    style = doc.styles.new("LAB", dxfattribs={"font": "a.ttf"})
+    doc.modelspace().add_text("Title", dxfattribs={"style": "LAB"})
+    mtext = doc.modelspace().add_mtext("Title", dxfattribs={"style": "LAB"})
+    a, b, c = (tmp_path / name for name in ("a.dxf", "b.dxf", "c.dxf"))
+    doc.saveas(a)
+    style.dxf.font = "b.ttf"
+    doc.saveas(b)
+    mtext.text = r"{\C1;Title}"
+    doc.saveas(c)
+    assert cli("diff", a, b)["modified"] == 2
+    change, = cli("diff", b, c)["changes"]
+    assert change["entity_type"] == "MTEXT" and change["status"] == "modified"
+    row, = cli("query", c, "--source", mtext.dxf.handle)["entities"]
+    detail = cli("query", c, "--source", row["source_ref"])
+    assert detail["display_text"] == "Title"
+    assert detail["definition"]["text_style"]["font_file"] == "b.ttf"
+    assert detail["definition"]["value"] == mtext.text
+
+
+def test_dimension_source_distinguishes_override_from_geometry(tmp_path):
+    from test_layer_contracts import _mcp
+
+    import cadpeek
+
+    doc = ezdxf.new("R2013", units=4)
+    dim = doc.modelspace().add_linear_dim(base=(0, 3), p1=(0, 0), p2=(10, 0), text="90")
+    dim.render()
+    path = tmp_path / "override.dxf"
+    doc.saveas(path)
+    row, = cli("query", path, "--layout", "Model", "--source", dim.dimension.dxf.handle)["entities"]
+    ref = row["source_ref"]
+    query = cli("query", path, "--layout", "Model", "--source", ref)
+    measure = _mcp("measure", path, source=ref)
+    py_row, = cadpeek.query_entities(path, layout="Model", source=dim.dimension.dxf.handle)["entities"]
+    assert py_row["source_ref"] == ref
+    assert cadpeek.query_entities(path, layout="Model", source=ref)["definition"] == query["definition"]
+    assert cadpeek.stats_drawing(path, layout="Model", source=ref)["definition"] == measure["definition"]
+    assert query["definition"] == measure["definition"]
+    assert measure["definition"]["measurement"] == 10
+    assert measure["definition"]["measurement_unit"] == "drawing_units"
+    assert measure["definition"]["geometry"]["second_point"] == [10, 0, 0]
+    assert measure["definition"]["text_override"] == measure["display_text"] == "90"
+    assert measure["length_xy"] is None
+    dim.dimension.dxf.text = "100"
+    doc.saveas(path)
+    with pytest.raises((ValueError, RuntimeError), match="StaleSource"):
+        cadpeek.stats_drawing(path, layout="Model", source=ref)
+
+
+@pytest.mark.parametrize("in_block", [False, True])
 def test_widths_follow_edge_direction_and_text_wraps_at_a_turn(tmp_path, in_block):
     doc = ezdxf.new("R2013", units=4)
     model = doc.modelspace()

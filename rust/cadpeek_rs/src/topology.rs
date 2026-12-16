@@ -1701,6 +1701,7 @@ fn diff_geom_within_tol(ea: &DiffEnt, eb: &DiffEnt, tol: f64) -> bool {
 }
 
 struct DiffEnt {
+    presentation: Option<u64>,
     handle: String,
     etype: &'static str,
     layer: String,
@@ -1718,6 +1719,9 @@ impl DiffEnt {
     fn attribute_change(&self, other: &Self, tol: f64) -> Option<&'static str> {
         if self.color != other.color {
             return Some("color");
+        }
+        if self.presentation != other.presentation {
+            return Some("presentation");
         }
         if (self.thickness - other.thickness).abs() > tol {
             return Some("thickness");
@@ -2477,6 +2481,9 @@ fn hash_entity_local_content(
     hash_i64(&mut h, code);
     hash_i64(&mut h, q(crate::geometry_core::extrusion_thickness(e)));
     hash_i64(&mut h, q(diff_elevation(e)));
+    if let Some(key) = crate::presentation::digest(doc, e, 1., q_step) {
+        hash_bytes(&mut h, &key.to_le_bytes());
+    }
     let poly_hash = |pts: &[(i64, i64, i64)], closed| {
         let widths: Vec<_> = diff_widths(e, 1.).into_iter().map(|w| w.map(q)).collect();
         hash_directed_polyline(pts, closed, &widths).1
@@ -2644,9 +2651,6 @@ fn hash_entity_local_content(
             hash_bytes(&mut h, &oh.to_le_bytes());
         }
         EntityType::Hatch(hat) => {
-            hash_str(&mut h, hat.pattern.name.trim());
-            hash_i64(&mut h, hat.is_solid as i64);
-            hash_i64(&mut h, hat.style as i64);
             hash_i64(&mut h, hat.paths.len() as i64);
             for path in &hat.paths {
                 hash_i64(&mut h, path.edges.len() as i64);
@@ -2944,6 +2948,7 @@ fn extract_diff_entities_aligned(
             _ => (0.5 * (bb.0 + bb.2), 0.5 * (bb.1 + bb.3)),
         };
         let mut cont_geom = DiffGeom::Other;
+        let presentation = crate::presentation::digest(doc, e, align_scale, q_step);
         let geom_fp = match e {
             EntityType::Line(ln) => {
                 let p0 = apply_r(ln.start.x, ln.start.y);
@@ -3155,12 +3160,6 @@ fn extract_diff_entities_aligned(
             }
             EntityType::Hatch(hat) => {
                 let mut hh = xxhash_rust::xxh3::Xxh3::new();
-                hash_str(&mut hh, &hat.pattern.name);
-                hash_i64(&mut hh, hat.is_solid as i64);
-                hash_i64(&mut hh, hat.style as i64);
-                hash_i64(&mut hh, hat.is_double as i64);
-                hash_i64(&mut hh, (hat.pattern_angle * 100.0).round() as i64);
-                hash_i64(&mut hh, (hat.pattern_scale * align_scale * 100.0).round() as i64);
                 hash_i64(&mut hh, hat.paths.len() as i64);
                 for path in &hat.paths {
                     hash_i64(&mut hh, path.edges.len() as i64);
@@ -3269,6 +3268,7 @@ fn extract_diff_entities_aligned(
         };
         let sig = format!("{}|{}|{}|{}", dt, ly, geom_fp, txt);
         out.push(DiffEnt {
+            presentation,
             handle: h_hex,
             etype: dt,
             layer: ly,

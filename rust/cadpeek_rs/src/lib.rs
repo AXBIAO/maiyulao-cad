@@ -32,6 +32,7 @@ pub mod lazy_font;
 pub mod mcp_stdio;
 pub mod pdf_export;
 pub mod protocol;
+mod presentation;
 pub mod render;
 pub mod rich_ir;
 pub mod scene_ir;

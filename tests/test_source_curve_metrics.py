@@ -1,5 +1,6 @@
 """Source integrals must not depend on the number of path vertices."""
 import math
+from itertools import pairwise
 
 import numpy as np
 import pytest
@@ -7,6 +8,61 @@ from PIL import Image
 from test_spline_conservation import cli
 
 ezdxf = pytest.importorskip("ezdxf")
+
+
+@pytest.mark.parametrize("kind", ["quadratic", "cubic", "translated_cubic", "multi", "rational"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_divider_preserves_each_face(tmp_path, kind, reverse):
+    doc = ezdxf.new("R2013", units=4)
+    m = doc.blocks.new("CUT")
+    points = [(0, 0), (2, 3), (4, 0)]
+    cuts = [1.234, 2.718]
+    if kind.endswith("cubic"):
+        points = [(0, 0), (4/3, 2), (8/3, 2), (4, 0)]
+    if kind == "multi":
+        points = [(0, 0), (1, 1.5), (3, 1.5), (4, 0)]
+    if kind == "rational":
+        points = [(0, 2), (2, 2), (2, 0)]
+        cuts = [.47, 1.334]
+    if reverse:
+        points.reverse()
+        cuts.reverse()
+    if kind == "rational":
+        m.add_rational_spline(points, [1, math.sqrt(.5), 1], degree=2)
+    else:
+        m.add_open_spline(points, degree=3 if kind.endswith("cubic") else 2)
+    m.add_line(points[-1], points[0])
+    for x in cuts:
+        m.add_line((x, -1), (x, 3))
+    origin = (1e7, -1e7) if kind == "translated_cubic" else (70, -19)
+    doc.modelspace().add_blockref("CUT", origin, dxfattribs={
+        "xscale": -2 if reverse else 2, "yscale": 2, "rotation": 28})
+    path = tmp_path / "divider.dxf"
+    doc.saveas(path)
+
+    # Antiderivatives in x, independent of Bezier parameters or tessellation.
+    def section(x):
+        if kind == "rational":
+            y = math.sqrt(4-x*x)
+            arc = 2*math.asin(x/2)
+            return x*y/2 + arc - 2*x + x*x/2, arc + math.sqrt(2)*x, y+x-2
+        u = .75*x - 1.5
+        arc = 2/3*(u*math.hypot(1, u)+math.asinh(u))
+        return .75*x*x - x**3/8, arc+x, 1.5*x-.375*x*x
+
+    xs = [0, *sorted(cuts), 2 if kind == "rational" else 4]
+    expected = []
+    for a, b in pairwise(xs):
+        s, p, h = section(a)
+        t, q, k = section(b)
+        expected.append((4*(t-s), 2*(q-p+h+k)))
+    result = cli("measure", path, "--loops")
+    assert result["area_certainty"] == "approximate"
+    tol = 2e-8 if kind == "translated_cubic" else 1e-9
+    assert result["total_net_area"] == pytest.approx(sum(s for s, _ in expected), rel=tol)
+    for loop, truth in zip(sorted(result["loops"], key=lambda r: r["area"]), sorted(expected), strict=True):
+        assert loop["measurement"]["area_method"] == "integrated_edges"
+        assert (loop["area"], loop["perimeter"]) == pytest.approx(truth, rel=tol)
 
 
 @pytest.mark.parametrize("kind", ["quadratic", "cubic", "weighted", "spans"])

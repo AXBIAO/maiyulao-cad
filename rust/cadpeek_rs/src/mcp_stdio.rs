@@ -19,8 +19,7 @@ use crate::render::{
     compute_robust_bbox_for_doc, render_file_with_labels, resolve_raster_out_path,
 };
 use crate::scene_ir::{
-    block_instance_view, load_or_build_scene_with_rotate, query_layouts_paged,
-    query_entity_view,
+    query_layouts_paged, QueryPage,
 };
 use crate::svg_labels::export_svg_with_font;
 use crate::symbol_match::match_symbol_file_rs;
@@ -1405,19 +1404,9 @@ fn tool_cad_query_inner(args: &Value) -> Result<Value, String> {
         }
         let bbox = resolve_bbox_or_norm_cached_opts(args, file, layout, !no_rotate, true)?
             .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-        let scene = load_or_build_scene_with_rotate(file, layout, !no_rotate)?;
-        let res = query_entity_view(
-            &scene,
-            bbox,
-            &layers,
-            &types,
-            block_name,
-            Some((pattern, is_regex)),
-            include_points,
-            include_occluded,
-            offset,
-            eff_limit,
-        )?;
+        let page = QueryPage::load(file, layout, !no_rotate, bbox, &layers, &types, block_name,
+            Some((pattern, is_regex)), false, offset, eff_limit)?;
+        let res = page.entities(include_points, include_occluded)?;
         let mut val = serde_json::to_value(&res)
             .map_err(|e| format!("Failed serializing query result: {e}"))?;
         if let Some(obj) = val.as_object_mut() {
@@ -1449,32 +1438,16 @@ fn tool_cad_query_inner(args: &Value) -> Result<Value, String> {
         .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
 
     if is_instances {
-        let scene = load_or_build_scene_with_rotate(file, layout, !no_rotate)?;
-        let res = block_instance_view(
-            &scene,
-            block_name,
-            bbox,
-            &layers,
-            offset,
-            limit,
-        );
+        let page = QueryPage::load(file, layout, !no_rotate, bbox, &layers, &[], block_name,
+            None, true, offset, limit)?;
+        let res = page.instances()?;
         return serde_json::to_value(&res)
             .map_err(|e| format!("Failed serializing block instances result: {e}"));
     }
 
-    let scene = load_or_build_scene_with_rotate(file, layout, !no_rotate)?;
-    let res = query_entity_view(
-        &scene,
-        bbox,
-        &layers,
-        &types,
-        block_name,
-        None,
-        include_points,
-        include_occluded,
-        offset,
-        limit,
-    )?;
+    let page = QueryPage::load(file, layout, !no_rotate, bbox, &layers, &types, block_name,
+        None, false, offset, limit)?;
+    let res = page.entities(include_points, include_occluded)?;
     serde_json::to_value(&res).map_err(|e| format!("Failed serializing query result: {e}"))
 }
 
@@ -1547,15 +1520,9 @@ fn run_stats_or_instances_tool(
 
     if instances {
         let bb = bbox.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-        let scene = load_or_build_scene_with_rotate(file, &norm_layout, !no_rotate)?;
-        let res = block_instance_view(
-            &scene,
-            block_filter,
-            bb,
-            &layers,
-            offset,
-            limit,
-        );
+        let page = QueryPage::load(file, &norm_layout, !no_rotate, bb, &layers, &[], block_filter,
+            None, true, offset, limit)?;
+        let res = page.instances()?;
         let mut val = serde_json::to_value(&res)
             .map_err(|e| format!("Failed serializing stats instances: {e}"))?;
         if let (Some(reason), Some(obj)) = (layout_selection_reason, val.as_object_mut()) {

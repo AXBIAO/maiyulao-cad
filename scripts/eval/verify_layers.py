@@ -28,6 +28,7 @@ SUITES = {
         "tests/test_build_consistency.py",
         "tests/test_layer_contracts.py::test_three_interfaces",
         "tests/test_layer_contracts.py::test_source_identity_three_interfaces",
+        "tests/test_geometry_contracts.py::test_dimension_source_distinguishes_override_from_geometry",
         "tests/test_geometry_and_pagination_phase4.py::test_text_pagination_snapshot_version_detects_mid_pagination_edits",
         "tests/test_review_hardening_regressions.py::test_p1_pagination_snapshot_covers_attached_xrefs_cli_and_mcp",
         "tests/test_writeback_fidelity.py::test_title_block_iso_xdata_1005_cli_mcp_pyo3_strict_contract",
@@ -42,6 +43,8 @@ SUITES = {
         "tests/test_architecture_governance.py::test_a4_layer_jobs_match_isolated_input_and_skip_unused_work",
     ],
     "independent": [
+        "tests/test_geometry_contracts.py::test_presentation_source_diff_and_roundtrip",
+        "tests/test_geometry_contracts.py::test_style_definition_and_inline_format_are_not_plain_text",
         "tests/test_spline_conservation.py",
         "tests/test_spline_branches.py",
         "tests/test_source_curve_metrics.py",

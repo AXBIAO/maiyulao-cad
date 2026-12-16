@@ -560,8 +560,9 @@ pub(crate) fn generate_hatch_pattern_segments(
         return None;
     }
 
-    let mut lines: Vec<HatchPatternLine> = if !h.pattern.lines.is_empty() {
-        h.pattern.lines.clone()
+    let native = crate::presentation::pattern_lines(h);
+    let mut lines: Vec<HatchPatternLine> = if !native.is_empty() {
+        native.to_vec()
     } else {
         let name = h.pattern.name.trim().to_ascii_uppercase();
         if name == "SOLID" {

@@ -28,6 +28,14 @@ fn close(a: f64, b: f64) -> bool {
         && (a - b).abs() <= 64.0 * f64::EPSILON * a.abs().max(b.abs()).max(1.0)
 }
 
+struct Readback(f64);
+
+impl PartialEq for Readback {
+    fn eq(&self, other: &Self) -> bool {
+        close(self.0, other.0)
+    }
+}
+
 pub(super) fn near(a: Vector3, b: Vector3) -> bool {
     close(a.x, b.x) && close(a.y, b.y) && close(a.z, b.z)
 }
@@ -183,6 +191,11 @@ pub(super) fn same_attributes(a: &EntityType, b: &EntityType) -> bool {
 /// The caller also checks identity and common fields for *all* entity types.
 /// Keep this comparison independent of visibility, projection and tessellation.
 pub(super) fn same_payload(a: &EntityType, b: &EntityType) -> bool {
+    if crate::presentation::read(a, |_, v| Readback(v))
+        != crate::presentation::read(b, |_, v| Readback(v))
+    {
+        return false;
+    }
     if let (Some(x), Some(y)) = (cad_kernel::as_insert(a), cad_kernel::as_insert(b)) {
         return x.block_name == y.block_name
             && near(x.insert_point, y.insert_point)
@@ -282,13 +295,8 @@ pub(super) fn same_payload(a: &EntityType, b: &EntityType) -> bool {
         (EntityType::Text(x), EntityType::Text(y)) => {
             same_review(a, b)
                 && close(x.thickness, y.thickness)
-                && x.style == y.style
                 && near(x.normal, y.normal)
                 && close(x.rotation, y.rotation)
-                && close(x.width_factor, y.width_factor)
-                && close(x.oblique_angle, y.oblique_angle)
-                && x.horizontal_alignment == y.horizontal_alignment
-                && x.vertical_alignment == y.vertical_alignment
         }
         (EntityType::MText(x), EntityType::MText(y)) => same_mtext(x, y),
         (EntityType::Body(x), EntityType::Body(y)) => same_acis(&x.acis_data, &y.acis_data),
@@ -343,16 +351,17 @@ pub(super) fn same_payload(a: &EntityType, b: &EntityType) -> bool {
             near(x.normal, y.normal) && paired(&x.vertices, &y.vertices, |u, v| near(*u, *v))
         }
         (EntityType::Hatch(x), EntityType::Hatch(y)) => {
-            x.is_solid == y.is_solid
-                && near(x.normal, y.normal)
+            near(x.normal, y.normal)
                 && close(x.elevation, y.elevation)
+                && paired(crate::presentation::pattern_lines(x), crate::presentation::pattern_lines(y), |u, v| {
+                    crate::presentation::pattern_line(u, |_, n| Readback(n))
+                        == crate::presentation::pattern_line(v, |_, n| Readback(n))
+                })
                 && paired(&x.paths, &y.paths, |u, v| {
                     u.flags == v.flags
                         && u.boundary_handles == v.boundary_handles
                         && paired(&u.edges, &v.edges, same_edge)
                 })
-                && x.style == y.style
-                && x.pattern.name == y.pattern.name
         }
         (EntityType::Spline(x), EntityType::Spline(y)) => {
             x.degree == y.degree
@@ -378,7 +387,7 @@ mod tests {
     use crate::writeback::{
         enforce_writeback_publication_gate, publish_annotation, writeback_differences,
     };
-    use acadrust::entities::{Insert, Solid3D};
+    use acadrust::entities::{Dimension, DimensionLinear, Hatch, Insert, Solid3D, Text};
     use acadrust::{CadDocument, Color, DxfWriter, Line};
     use std::fs;
 
@@ -388,6 +397,29 @@ mod tests {
             .add_entity(EntityType::Line(Line::from_coords(0., 1., 2., 3., 4., 5.)))
             .unwrap();
         (doc, h)
+    }
+
+    #[test]
+    fn unchanged_geometry_does_not_hide_presentation_loss() {
+        let mut text = Text::new();
+        let original = EntityType::Text(text.clone());
+        text.generation_flags = 2;
+        assert!(!same_payload(&original, &EntityType::Text(text)));
+
+        let mut mtext = MText::new();
+        let original = EntityType::MText(Box::new(mtext.clone()));
+        mtext.line_spacing_factor = 1.5;
+        assert!(!same_payload(&original, &EntityType::MText(Box::new(mtext))));
+
+        let mut dim = DimensionLinear::new(Vector3::ZERO, Vector3::UNIT_X);
+        let original = EntityType::Dimension(Box::new(Dimension::Linear(dim.clone())));
+        dim.base.text_rotation = 0.2;
+        assert!(!same_payload(&original, &EntityType::Dimension(Box::new(Dimension::Linear(dim)))));
+
+        let mut hatch = Hatch::new();
+        let original = EntityType::Hatch(Box::new(hatch.clone()));
+        hatch.pattern_angle = 0.001;
+        assert!(!same_payload(&original, &EntityType::Hatch(Box::new(hatch))));
     }
 
     #[test]

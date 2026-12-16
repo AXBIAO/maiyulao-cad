@@ -469,16 +469,25 @@ pub(super) fn stitch(
                 || stitched_local.iter().any(|c| c.used_approx));
         let is_pure_cluster = matches!(layer_job, LayerJob::Reuse(_));
         // A shared subdivision ID is local to this space and layer job.
-        // Only unmoved faces made entirely of integrated spline pieces
-        // qualify, never independent closed contours in the same bbox.
-        let partition = precision.as_ref().filter(|_| spline_only);
+        // A transverse LINE can divide an integrated spline into adjacent
+        // faces. Require all curved pieces to have been integrated before
+        // noding; never group independent contours by bbox alone.
+        let partition = precision.as_ref().filter(|_| spline_only || (
+            reasons.is_empty() && !step_trunc && seg_slice.iter().all(|s| {
+                s.origin.is_some_and(|o| {
+                    let e = &scene.entities[o.chord[0]];
+                    e.etype == "LINE" || (e.spline_map.is_some() && s.exact_len > 0.)
+                })
+            })
+        ));
         for cyc in &mut stitched_local {
             if !line_faces && !step_trunc && reasons.is_empty() && !gap_tol_opt.is_some_and(|g| g > 0.) {
                 super::spline_nodes::integrate_walk(scene, cyc, [cluster_ox, cluster_oy]);
             }
             if cyc.exact_area.is_some() && cyc.origins.cluster.is_none()
                 && cyc.origins.edges.len() == cyc.pts.len()
-                && partition.is_some_and(|p| cyc.origins.edges.iter().all(|(_, s)| p.keys.contains(&s.chord)))
+                && partition.is_some_and(|p| cyc.origins.edges.iter().all(|(_, s)|
+                    p.keys.contains(&s.chord) || scene.entities[s.chord[0]].etype == "LINE"))
             {
                 cyc.origins.spline_partition = Some(comp[0]);
             }

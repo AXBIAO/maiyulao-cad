@@ -532,6 +532,8 @@ pub struct SceneMat2D {
 
 use crate::transform::Mat4;
 pub mod spatial;
+mod array_page;
+pub use array_page::QueryPage;
 use spatial::Representation;
 pub mod source;
 
@@ -2776,6 +2778,23 @@ pub(crate) fn load_scene_snapshot(
     auto_rotate: bool,
     snapshot: Option<(&Arc<crate::doc_loader::CachedCadDoc>, FileVersion)>,
 ) -> Result<Arc<NormalizedScene>, String> {
+    load_snapshot(path_str, layout, auto_rotate, snapshot, None)
+}
+
+struct QueryWindow {
+    bounds: Option<[f64; 4]>,
+    page: Option<array_page::Request>,
+    total: std::cell::Cell<Option<usize>>,
+    pruned: std::cell::Cell<bool>,
+}
+
+fn load_snapshot(
+    path_str: &str,
+    layout: &str,
+    auto_rotate: bool,
+    snapshot: Option<(&Arc<crate::doc_loader::CachedCadDoc>, FileVersion)>,
+    window: Option<&QueryWindow>,
+) -> Result<Arc<NormalizedScene>, String> {
     let host = scene_host_path(Path::new(path_str));
     let path = host.as_path();
     let key = SceneKey {
@@ -2791,6 +2810,10 @@ pub(crate) fn load_scene_snapshot(
     let _guard = crate::cache_version::wait_for_key(&key_lock)?;
     for _ in 0..MAX_LOAD_ATTEMPTS {
         crate::cache_version::check_cancelled()?;
+        if let Some(w) = window {
+            w.total.set(None);
+            w.pruned.set(false);
+        }
         let allow_xref_cache = std::env::var_os("CADPEEK_XREF_CACHE").is_none_or(|v| v != "0");
         let previous = lock_scene_cache(cache).entries.iter()
             .find(|s| s.key == key).map(|s| (s.version, Arc::clone(&s.dependencies)));
@@ -2829,7 +2852,7 @@ pub(crate) fn load_scene_snapshot(
         );
         let mut scene = build_scene_with_diagnostics(
             &cached.doc, Some(path), &key.layout, auto_rotate, &default_shx_dirs(), &xrefs,
-            Some(&failures),
+            Some(&failures), window.filter(|_| known.is_none()),
         )?;
         drop(failures);
         drop(xrefs);
@@ -2852,7 +2875,8 @@ pub(crate) fn load_scene_snapshot(
         scene.snapshot_version = Some(deps.snapshot_token(version, &key.policy).into_boxed_str());
         let est_bytes = estimate_scene_bytes(&scene).saturating_add(deps.estimated_bytes());
         scene._mem_lease = crate::memory_budget::reserve_shared("cached scene", est_bytes)?;
-        let cacheable = !deps.incomplete && (allow_xref_cache || deps.is_empty());
+        let cacheable = !deps.incomplete && (allow_xref_cache || deps.is_empty())
+            && !window.is_some_and(|w| w.pruned.get());
         let dependencies = Arc::new(deps);
         let scene = Arc::new(scene);
         crate::cache_version::check_cancelled()?;
@@ -3191,6 +3215,8 @@ pub fn evaluate_entity_annotative_shift(
 }
 
 struct BuildCtx<'a> {
+    window: Option<&'a QueryWindow>,
+    page_cells: Option<array_page::Selection>,
     native_space: &'a str,
     doc: &'a CadDocument,
     placements: spatial::Placements,
@@ -4851,6 +4877,60 @@ impl<'a> BuildCtx<'a> {
         Some(bbox)
     }
 
+    fn grid_points(
+        &self, ins: &Insert, br: &acadrust::tables::BlockRecord,
+    ) -> Option<Vec<acadrust::Vector3>> {
+        let total = cad_kernel::minsert_raw_cell_count(ins);
+        if total < 64 || br.flags.is_xref || br.flags.is_xref_overlay
+            || !ins.attributes.is_empty() || self.xclip.get(ins).is_some()
+        {
+            return None;
+        }
+        // Use actual local extrema, never display samples. Do not omit
+        // a cell that could contribute a drawing-wide diagnostic.
+        let mut points = Vec::new();
+        let first = Mat4::from_insert_cell(ins, br.base_point, 0, 0, None);
+        for &id in &br.entity_handles {
+            let child = self.doc.get_entity(id)?;
+            if child.common().xdictionary_handle.is_some() {
+                return None;
+            }
+            match child {
+                EntityType::Line(l) => {
+                    let d = first.transform_vector(l.end - l.start);
+                    let len = d.x.hypot(d.y);
+                    if !len.is_finite() || len > crate::MAX_SAFE_COORD * 4. {
+                        return None;
+                    }
+                    points.extend([l.start, l.end]);
+                }
+                EntityType::Point(p) => points.push(p.location),
+                _ => return None,
+            }
+        }
+        Some(points)
+    }
+
+    fn query_cells(
+        &mut self, ins: &Insert, br: &acadrust::tables::BlockRecord,
+    ) -> Option<Vec<cad_kernel::InsertCellSe3>> {
+        if let Some(page) = &mut self.page_cells {
+            return page.remove(&ins.common.handle);
+        }
+        let window = self.window?;
+        let bounds = window.bounds?;
+        let points = self.grid_points(ins, br)?;
+        let total = cad_kernel::minsert_raw_cell_count(ins);
+        let cells = cad_kernel::expander::window_cells(
+            ins, br.base_point, &points, bounds, crate::MAX_SAFE_COORD,
+        )?;
+        if (cells.len() as u64) < total {
+            window.pruned.set(true);
+            crate::cad_trace!("query.array_window","total"=>total,"candidates"=>cells.len());
+        }
+        Some(cells)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn visit_insert(
         &mut self,
@@ -4890,8 +4970,11 @@ impl<'a> BuildCtx<'a> {
         let parent_mat = SceneMat2D::projected(parent);
         let name = ins.block_name.to_ascii_lowercase();
         let matched_xref = self.xrefs.get(&name).copied();
-        let (se3_cells, grid_truncated) =
-            cad_kernel::expand_insert_cells_se3(ins, br.base_point, None, MAX_MINSERT_DIM);
+        let selected = if depth == 0 && parent == Mat4::IDENTITY && matched_xref.is_none() {
+            self.query_cells(ins, br)
+        } else { None };
+        let (se3_cells, grid_truncated) = selected.map(|v| (v, false)).unwrap_or_else(||
+            cad_kernel::expand_insert_cells_se3(ins, br.base_point, None, MAX_MINSERT_DIM));
         self.truncated |= grid_truncated;
         if grid_truncated {
             self.skipped(ins.common.handle.value(), "INSERT", space, "array_limit");
@@ -5003,6 +5086,8 @@ impl<'a> BuildCtx<'a> {
 
             if let Some((xref, layers, xclip, sort, style_fonts, children, order)) = &prepared {
                 let mut xctx = BuildCtx {
+                    window: None,
+                    page_cells: None,
                     native_space: self.native_space,
                     doc: &xref.doc,
                     placements: Default::default(),
@@ -5483,7 +5568,7 @@ fn build_scene_with_references(
     shx_dirs: &[PathBuf],
     resolved_xrefs: &[crate::fidelity_ext::ResolvedXref],
 ) -> Result<NormalizedScene, String> {
-    build_scene_with_diagnostics(doc, parent_path, layout_arg, auto_rotate, shx_dirs, resolved_xrefs, None)
+    build_scene_with_diagnostics(doc, parent_path, layout_arg, auto_rotate, shx_dirs, resolved_xrefs, None, None)
 }
 
 fn ordered_xref_documents(
@@ -5503,6 +5588,7 @@ fn ordered_xref_documents(
     docs
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_scene_with_diagnostics(
     doc: &CadDocument,
     parent_path: Option<&Path>,
@@ -5511,6 +5597,7 @@ fn build_scene_with_diagnostics(
     shx_dirs: &[PathBuf],
     resolved_xrefs: &[crate::fidelity_ext::ResolvedXref],
     xref_failures: Option<&crate::fidelity_ext::XrefFailures>,
+    window: Option<&QueryWindow>,
 ) -> Result<NormalizedScene, String> {
     let _building = crate::memory_budget::reserve("scene", doc.entities().count().saturating_mul(1024))?;
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, parent_path);
@@ -5571,6 +5658,9 @@ fn build_scene_with_diagnostics(
     let mut model_clips = BTreeMap::new();
     let mut xref_issues = Vec::new();
     let mut ctx = BuildCtx {
+        page_cells: None,
+        window: window.filter(|_| is_model && resolved_xrefs.is_empty()
+            && !doc.entities().any(|e| matches!(e, EntityType::Wipeout(_)))),
         native_space: &raw_layout,
         doc,
         model_clips: &mut model_clips,
@@ -5609,6 +5699,15 @@ fn build_scene_with_diagnostics(
     let root_path = Arc::default();
 
     let ordered_ents = sort_index.entity_view(br_h, ents.into());
+    if base_mat.is_identity() {
+        if let Some((w, page)) = ctx.window.and_then(|w| Some((w, w.page?))) {
+            if let Some((selection, total)) = array_page::plan(&ctx, &ordered_ents, page)? {
+                ctx.page_cells = Some(selection);
+                w.total.set(Some(total));
+                w.pruned.set(true);
+            }
+        }
+    }
     for &e in ordered_ents.iter() {
         crate::cache_version::check_cancelled()?;
         if !is_model {
@@ -6447,7 +6546,12 @@ pub fn query_scene_entities_in_scene_with_text_paged_opts(
 ) -> Result<QueryResult, String> {
     entity_page(
         scene, bbox, layers, etypes, block_name, text_filter, include_occluded, offset, limit,
-        |_, src| if include_points {
+        owned_query_row(include_points),
+    )
+}
+
+fn owned_query_row(include_points: bool) -> impl Fn(usize, &SceneEntity) -> SceneEntity {
+    move |_, src| if include_points {
             src.clone()
         } else {
             SceneEntity {
@@ -6478,8 +6582,7 @@ pub fn query_scene_entities_in_scene_with_text_paged_opts(
                 curve_segments: None,
                 spatial: None,
             }
-        },
-    )
+        }
 }
 
 /// Serialize a query without copying geometry or per-instance metadata.
@@ -6704,19 +6807,8 @@ pub fn query_scene_entities_rs_with_text_paged_opts(
     offset: usize,
     limit: usize,
 ) -> Result<QueryResult, String> {
-    let scene = load_or_build_scene_with_rotate(path, layout, auto_rotate)?;
-    query_scene_entities_in_scene_with_text_paged_opts(
-        &scene,
-        bbox,
-        layers,
-        etypes,
-        block_name,
-        text_filter,
-        include_points,
-        include_occluded,
-        offset,
-        limit,
-    )
+    QueryPage::load(path, layout, auto_rotate, bbox, layers, etypes, block_name, text_filter,
+        false, offset, limit)?.entity_rows(include_occluded, owned_query_row(include_points))
 }
 
 /// Query entities from disk with compositional `bbox ∧ layer ∧ type ∧ block ∧ text` filtering.
@@ -6812,17 +6904,8 @@ pub fn query_scene_entities_rs_paged(
     offset: usize,
     limit: usize,
 ) -> Result<QueryResult, String> {
-    let scene = load_or_build_scene_with_rotate(path, layout, auto_rotate)?;
-    Ok(query_scene_entities_in_scene_paged(
-        &scene,
-        bbox,
-        layers,
-        etypes,
-        block_name,
-        include_points,
-        offset,
-        limit,
-    ))
+    query_scene_entities_rs_with_text_paged_opts(path, layout, auto_rotate, bbox, layers,
+        etypes, block_name, None, include_points, false, offset, limit)
 }
 
 /// Public API 1 (explicit `auto_rotate`): Query normalized entities with RTree spatial filter.
@@ -6913,16 +6996,16 @@ pub fn query_layouts_paged(
         let remaining = limit.saturating_sub(items.len());
         // Zero means unbounded. For count-only layouts use the clamped end cursor.
         let start = if limit != 0 && remaining == 0 { usize::MAX } else { offset.saturating_sub(total) };
-        let scene = load_or_build_scene_with_rotate(path, layout, auto_rotate)?;
+        let page = QueryPage::load(path, layout, auto_rotate, bbox, layers, types, block, text_filter,
+            instances, start, remaining)?;
+        let scene = &page.scene;
         let issues = if instances {
-            let result = block_instance_view(&scene, block, bbox, layers, start, remaining);
+            let result = page.instances()?;
             total += result.total;
             append(&mut items, &result.active_layout, &result.instances)?;
             result.degraded_reasons
         } else {
-            let result = query_entity_view(
-                &scene, bbox, layers, types, block, text_filter, include_points, include_occluded, start, remaining,
-            )?;
+            let result = page.entities(include_points, include_occluded)?;
             total += result.total;
             append(&mut items, &result.active_layout, &result.entities)?;
             result.degraded_reasons
@@ -7082,8 +7165,10 @@ pub fn list_block_instances_rs_paged(
     offset: usize,
     limit: usize,
 ) -> Result<BlockInstancesResult, String> {
-    let scene = load_or_build_scene_with_rotate(path, layout, auto_rotate)?;
-    Ok(list_block_instances_in_scene_paged(&scene, block_filter, bbox, layer_filter, offset, limit))
+    let layers = layer_filter.map(str::to_owned);
+    list_block_instances_multi_layer_paged(
+        path, layout, auto_rotate, block_filter, bbox, layers.as_slice(), offset, limit,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7097,8 +7182,8 @@ pub fn list_block_instances_multi_layer_paged(
     offset: usize,
     limit: usize,
 ) -> Result<BlockInstancesResult, String> {
-    let scene = load_or_build_scene_with_rotate(path, layout, auto_rotate)?;
-    Ok(block_instance_page(&scene, block_filter, bbox, layers, offset, limit, Clone::clone))
+    QueryPage::load(path, layout, auto_rotate, bbox, layers, &[], block_filter, None, true, offset, limit)?
+        .instance_rows(Clone::clone)
 }
 
 fn query_input_reasons(scene: &NormalizedScene) -> Vec<String> {
@@ -7521,9 +7606,14 @@ fn node_open_segments_local_with_limits(
         if sp.is_empty() { return Ok(()); }
         raw.fetch_add(sp.len(), Ordering::Relaxed);
         sp.sort_unstable_by(f64::total_cmp);
+        // A cut inside an already verified endpoint cluster would be
+        // merged back immediately, but lose the entire source correction.
+        let endpoint_eps = precision.filter(|p| p.contains(&segments[i])
+            && segments[i].exact_len > 0. && segments[i].src_arc.is_none())
+            .map_or(t_eps, |p| t_eps.max(p.tol / seg_lens[i]));
         let mut last = 0.0;
         sp.retain(|&t| {
-            if t - last > t_eps && 1.0 - t > t_eps {
+            if t > endpoint_eps && t - last > t_eps && 1.0 - t > endpoint_eps {
                 last = t;
                 true
             } else {
@@ -7588,8 +7678,15 @@ fn node_open_segments_local_with_limits(
                 (seg.a.0 + seg_dx[i] * t1, seg.a.1 + seg_dy[i] * t1)
             };
             if (pb.0 - pa.0).hypot(pb.1 - pa.1) > min_seg {
-                let (delta_area, exact_len, src_arc) =
-                    part.unwrap_or((seg.delta_area * dt, seg.exact_len * dt, None));
+                // A subsequent graph cut has a chord fraction, not a
+                // verified spline parameter. Never prorate a Green integral.
+                let (delta_area, exact_len, src_arc) = part.unwrap_or_else(|| {
+                    if seg.is_approx && seg.src_arc.is_none() {
+                        (0., 0., None)
+                    } else {
+                        (seg.delta_area * dt, seg.exact_len * dt, None)
+                    }
+                });
                 out.push(OpenSeg {
                     origin: seg.origin.map(|s| s.portion(t0, t1)),
                     a: pa,

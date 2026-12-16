@@ -63,6 +63,7 @@ struct ContactSource<'a> {
 }
 
 struct ContactRange<'a> {
+    divider: bool,
     span: usize,
     curve: &'a super::Curve,
     segment: &'a super::Curve,
@@ -73,6 +74,63 @@ struct ContactRange<'a> {
 }
 
 impl ContactSource<'_> {
+    // A single hit can divide an otherwise closed walk. Reject folds or a
+    // second span touching the same support; those need the paired solver.
+    fn divider(
+        &self,
+        range: &ContactRange<'_>,
+        plans: &mut BTreeMap<usize, Plan>,
+        budget: &mut usize,
+    ) -> Result<f64, &'static str> {
+        let map = self.map;
+        if map.metric_error.is_some() || map.ends.last() != Some(&1.)
+            || map.spans.first().is_none_or(|s| s.first_chord != 0)
+            || map.spans.len() > MAX_CONTACT_CHORDS || map.ends.len() > *budget
+        {
+            return Err("unsupported_divider");
+        }
+        let line = range.segment;
+        let a = line.point_at(0.);
+        let d = line.point_at(1.) - a;
+        let mut pieces = Vec::new();
+        let mut tail = None;
+        for (i, span) in map.spans.iter().enumerate() {
+            let c = curve(span, range.origin, [0., 1.]).ok_or("unsupported_span")?;
+            if i > 0 && (span.first_chord <= map.spans[i-1].first_chord
+                || map.ends.get(span.first_chord - 1) != Some(&1.)
+                || map.spans[i-1].domain[1] != span.domain[0]
+                || tail.is_none_or(|p: Point2<f64>| (p - c.point_at(0.)).norm() > range.eps))
+            {
+                return Err("other_contact");
+            }
+            if i != range.span {
+                let mut side = None;
+                for p in c.control_points() {
+                    let det = d.perp(&(p.xy() / p.z - a));
+                    if !det.is_finite() || det.abs() <= range.eps*d.norm()
+                        || *side.get_or_insert(det > 0.) != (det > 0.)
+                    {
+                        return Err("other_contact");
+                    }
+                }
+            }
+            tail = Some(c.point_at(1.));
+            pieces.push(c);
+        }
+        let mut residual = 0.;
+        for (i, c) in pieces.iter().enumerate() {
+            let hit = i == range.span;
+            let error = self.prepare(ContactRange {
+                span: i, curve: c, hits: if hit { range.hits } else { &[] },
+                divider: true, interval: [0., 1.], ..*range
+            }, plans.entry(i).or_default(), budget)?;
+            if hit {
+                residual = error;
+            }
+        }
+        Ok(residual)
+    }
+
     fn prepare(
         &self,
         range: ContactRange<'_>,
@@ -80,6 +138,7 @@ impl ContactSource<'_> {
         chord_budget: &mut usize,
     ) -> Result<f64, &'static str> {
         let ContactRange {
+            divider,
             span: i,
             curve: c,
             segment,
@@ -103,20 +162,30 @@ impl ContactSource<'_> {
             .get(i + 1)
             .map_or(map.ends.len(), |s| s.first_chord);
         let direction = segment.point_at(1.) - segment.point_at(0.);
-        let ends = &map.ends[start..end];
+        let ends = map.ends.get(start..end).ok_or("unverified_interval")?;
         let ordinal = |t| start + ends.partition_point(|&v| v < t);
         let first = ordinal(lo);
         let last = ordinal(hi);
-        if last >= end {
+        if last >= end || first > last {
             return Err("unverified_contact");
         }
         let controls = c.control_points();
         let weighted = controls.iter().any(|p| p.z != controls[0].z);
         // Require an uninterrupted set of original, unsplit chords.
         if paired || weighted || last - first > 1 {
-            if last - first >= MAX_CONTACT_CHORDS
+            // A transverse divider can be perpendicular to the spline's
+            // end-to-end chord. Check the whole span along its own chord,
+            // not along the divider used for two-root lenses.
+            let axis = if divider {
+                c.point_at(1.) - c.point_at(0.)
+            } else {
+                direction
+            };
+            // Complete runs are capped as a whole by the shared chord
+            // budget in divider(); the tighter per-lens cap is for pairs.
+            if (last - first >= MAX_CONTACT_CHORDS && !divider)
                 || controls.iter().any(|p| p.z < 0.125)
-                || !ordered_between(c, direction, lo, hi)
+                || !ordered_between(c, axis, lo, hi)
             {
                 return Err(if weighted {
                     "weighted_span_guard"
@@ -175,6 +244,15 @@ impl ContactSource<'_> {
         });
         if !verified {
             return Err("inconsistent_chords");
+        }
+        if divider {
+            for (t, (x, y)) in [(0., segs[base].a), (1., segs[base + last - first].b)] {
+                let p = c.point_at(t);
+                let drift = (p.x - (x - origin[0])).hypot(p.y - (y - origin[1]));
+                if !drift.is_finite() || drift > eps + 8. * f64::EPSILON * x.abs().max(y.abs()) {
+                    return Err("unverified_endpoint");
+                }
+            }
         }
         let mut accepted = Vec::new();
         for &(u, t) in hits {
@@ -433,7 +511,7 @@ pub(in crate::scene_ir) fn line_contacts(
                         })
                         .flatten();
                     let single = changes == Some(1);
-                    if changes == Some(0) || (single && map.spans.len() == 1) {
+                    if changes == Some(0) {
                         filtered += 1;
                         continue;
                     }
@@ -495,6 +573,7 @@ pub(in crate::scene_ir) fn line_contacts(
                         line_id,
                     };
                     let range = ContactRange {
+                        divider: false,
                         span: i,
                         curve: c,
                         segment: &segment,
@@ -503,6 +582,20 @@ pub(in crate::scene_ir) fn line_contacts(
                         hits: &hits,
                         interval: [hits[0].1, hits.last().unwrap().1],
                     };
+                    if single && hits.len() == 1 {
+                        match source.divider(&range, &mut plans, &mut chord_budget) {
+                            Ok(residual) => {
+                                crate::cad_trace!("topo.line_spline_divider","row"=>row,
+                                    "line"=>hit.data,"parameter"=>hits[0].1,"residual"=>residual);
+                                continue;
+                            }
+                            Err("other_contact") => {}
+                            Err(reason) => {
+                                crate::cad_trace!("topo.line_spline_fallback","reason"=>reason,"row"=>row);
+                                continue 'rows;
+                            }
+                        }
+                    }
                     if hits.len() > 1 {
                         if let Err(reason) =
                             source.prepare(range, plans.entry(i).or_default(), &mut chord_budget)
@@ -603,6 +696,7 @@ pub(in crate::scene_ir) fn line_contacts(
                         continue;
                     }
                     let previous_range = ContactRange {
+                        divider: false,
                         span: left.span,
                         curve: &prev,
                         segment: &NurbsCurve2D::polyline(&points, true),
@@ -622,6 +716,7 @@ pub(in crate::scene_ir) fn line_contacts(
                                 let k = first + j;
                                 source.prepare(
                                     ContactRange {
+                                        divider: false,
                                         span: k,
                                         curve: piece,
                                         segment: &segment,

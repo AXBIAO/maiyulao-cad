@@ -1,6 +1,7 @@
 //! On-demand inspection of native model and paper entities.
 use super::{load_or_build_scene_with_rotate, spatial::Geometry, NormalizedScene, SceneEntity};
 use crate::render::{PixelProjector, Viewport};
+use acadrust::entities::Dimension;
 use curvo::prelude::{NurbsCurve3D, Split};
 use nalgebra::{Point3, Point4};
 use serde_json::{json, Value};
@@ -559,7 +560,7 @@ fn conic_metric(u: acadrust::types::Vector3, v: acadrust::types::Vector3) -> sup
 // Large decoded records stay in the document, never on each INSERT instance.
 fn with_definition<T>(
     file: &str, version: &str, e: &SceneEntity,
-    read: impl FnOnce(&acadrust::EntityType) -> Result<T, String>,
+    read: impl FnOnce(&acadrust::CadDocument, &acadrust::EntityType) -> Result<T, String>,
 ) -> Result<T, String> {
     use crate::fidelity_ext;
     let path = super::scene_host_path(Path::new(file));
@@ -578,7 +579,7 @@ fn with_definition<T>(
         super::ordered_xref_documents(&refs).into_values().nth(e.source_document_id - 1)
             .ok_or("MissingSource: source document unavailable")?
     };
-    read(doc.get_entity(acadrust::Handle::new(e.handle))
+    read(doc, doc.get_entity(acadrust::Handle::new(e.handle))
         .ok_or("MissingSource: entity definition unavailable")?)
 }
 
@@ -627,6 +628,91 @@ fn hatch_boundary(entity: &acadrust::EntityType) -> Result<Value, String> {
         row["invalid_paths_explicit_presence"] = json!("insufficient_evidence");
     }
     Ok(row)
+}
+
+fn dimension_geometry(d: &Dimension) -> Value {
+    let p = |v: acadrust::Vector3| [v.x, v.y, v.z];
+    match d {
+        Dimension::Linear(x) => json!({"first_point":p(x.first_point),
+            "second_point":p(x.second_point),"rotation_rad":x.rotation}),
+        Dimension::Aligned(x) => json!({"first_point":p(x.first_point),"second_point":p(x.second_point)}),
+        Dimension::Radius(x) => json!({"angle_vertex":p(x.angle_vertex),"leader_length":x.leader_length}),
+        Dimension::Diameter(x) => json!({"angle_vertex":p(x.angle_vertex),"leader_length":x.leader_length}),
+        Dimension::Angular2Ln(x) => json!({"first_point":p(x.first_point),"second_point":p(x.second_point),
+            "angle_vertex":p(x.angle_vertex),"dimension_arc":p(x.dimension_arc)}),
+        Dimension::Angular3Pt(x) => json!({"first_point":p(x.first_point),"second_point":p(x.second_point),
+            "angle_vertex":p(x.angle_vertex)}),
+        Dimension::Ordinate(x) => json!({"feature_location":p(x.feature_location),
+            "leader_endpoint":p(x.leader_endpoint),"is_x":x.is_ordinate_type_x}),
+        Dimension::Arc(x) => json!({"center":p(x.center_point),"first_extension":p(x.first_extension_point),
+            "second_extension":p(x.second_extension_point),"partial":x.is_partial,
+            "parameters":[x.arc_start_parameter,x.arc_end_parameter],"has_leader":x.has_leader,
+            "leader_points":[p(x.first_leader_point),p(x.second_leader_point)]}),
+        Dimension::LargeRadial(x) => json!({"chord_point":p(x.chord_point),"jog_angle_rad":x.jog_angle,
+            "override_center":p(x.override_center),"jog_point":p(x.jog_point)}),
+    }
+}
+
+// Resolve once per exact selector, not once per placed instance. The
+// projected bbox and formatted text cannot reconstruct these fields.
+fn presentation_detail(
+    file: &str, version: &str, e: &SceneEntity, result: &mut Value,
+) -> Result<(), String> {
+    if !matches!(e.etype.as_str(), "TEXT" | "MTEXT" | "DIMENSION" | "HATCH")
+        && e.hatch_paths.is_none()
+    {
+        return Ok(());
+    }
+    with_definition(file, version, e, |doc, entity| {
+        let point = |p: acadrust::Vector3| [p.x, p.y, p.z];
+        let Some(style) = crate::presentation::read(entity, |_, v| v) else {
+            return Ok(());
+        };
+        let mut definition = match entity {
+            acadrust::EntityType::Text(t) => json!({
+                "value":t.value, "normal":point(t.normal), "height":t.height,
+                "insertion_ocs":point(t.insertion_point), "alignment_ocs":t.alignment_point.map(point),
+                "rotation_rad":t.rotation,
+            }),
+            acadrust::EntityType::MText(t) => json!({
+                "value":t.value, "normal":point(t.normal), "height":t.height,
+                "insertion_wcs":point(t.insertion_point), "rotation_rad":t.rotation,
+            }),
+            acadrust::EntityType::Dimension(d) => json!({
+                "text_override":d.base().text, "normal":point(d.base().normal),
+                "definition_point":point(d.definition_point()),
+                "geometry":dimension_geometry(d),
+                "insertion_point":point(d.base().insertion_point),
+                "insertion_scale":point(d.base().insertion_scale),
+                "text_middle_point":point(d.base().text_middle_point),
+                "measurement":d.measurement(),
+                "measurement_unit":if d.base().is_angular() { "degrees" } else { "drawing_units" },
+            }),
+            acadrust::EntityType::Hatch(h) => {
+                result["hatch_boundary"] = hatch_boundary(entity)?;
+                let lines = crate::presentation::pattern_lines(h);
+                json!({"pattern_lines":lines.iter().map(|line|
+                    crate::presentation::pattern_line(line, |_, n| n)).collect::<Vec<_>>()})
+            }
+            _ => return Ok(()),
+        };
+        definition["presentation"] = json!(style);
+        if let Some(record) = crate::presentation::text_style(doc, entity, |_, v| v) {
+            definition["text_style"] = json!(record);
+        }
+        let mut fields = serde_json::Map::new();
+        if let Some(object) = definition.as_object() {
+            decoded_fields(object, &mut fields, "");
+        }
+        definition["field_evidence"] = Value::Object(fields);
+        definition["explicit_presence"] = json!("insufficient_evidence");
+        definition["scope"] = json!("decoded_entity_before_placement");
+        result["definition"] = definition;
+        if e.text.is_some() {
+            result["display_text"] = json!(e.text);
+        }
+        Ok(())
+    })
 }
 
 fn proxy_definition(entity: &acadrust::EntityType) -> Result<Value, String> {
@@ -753,6 +839,7 @@ fn viewport_action(
     result["scope"] = json!("viewport_path_paper_units");
     match action {
         Action::Query { .. } => {
+            presentation_detail(file, scene.snapshot_version.as_deref().ok_or(stale)?, e, &mut result)?;
             let model = load_or_build_scene_with_rotate(file, "Model", false)?;
             let version = scene.snapshot_version.as_deref().ok_or(stale)?;
             if model.snapshot_version.as_deref() != Some(version) {
@@ -894,10 +981,10 @@ pub fn run(
     result["entity"] = evidence(&scene, e, selector);
     if matches!(action, Action::Query { .. }) {
         use super::spatial::Representation::*;
-        if e.hatch_paths.is_some() {
-            result["hatch_boundary"] = with_definition(file, version, e, hatch_boundary)?;
-        } else if matches!(e.representation, DecodedProxy | ProxyStroke | ProxyText | ProxyExtent) {
-            result["proxy_definition"] = with_definition(file, version, e, proxy_definition)?;
+        if matches!(e.representation, DecodedProxy | ProxyStroke | ProxyText | ProxyExtent) {
+            result["proxy_definition"] = with_definition(file, version, e, |_, entity| proxy_definition(entity))?;
+        } else {
+            presentation_detail(file, version, e, &mut result)?;
         }
     }
     let clips: Vec<_> = model_clips(&scene, e).collect();
@@ -936,6 +1023,18 @@ pub fn run(
     }
     match action {
         Action::Query { .. } => (),
+        Action::Measure if matches!(e.representation, super::spatial::Representation::Dimension) => {
+            presentation_detail(file, version, e, &mut result)?;
+            if !result["definition"]["measurement"].is_number() {
+                return Err("MissingSource: dimension measurement unavailable".into());
+            }
+            // Angles are not lengths. Even a linear definition can be
+            // non-uniformly scaled, so do not claim an exact placed length.
+            result["scope"] = json!("dimension_definition_before_placement");
+            result["length_xy"] = Value::Null;
+            result["length_3d"] = Value::Null;
+            result["length_3d_unavailable_reason"] = json!("dimension_not_a_curve");
+        }
         Action::Measure if e.hatch_paths.is_some() => {
             result["scope"] = json!(if model { "whole_model_entity_drawing_units" }
                 else { "whole_paper_entity_paper_units" });

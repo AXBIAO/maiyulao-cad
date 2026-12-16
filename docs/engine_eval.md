@@ -79,6 +79,14 @@ Linux 下使用 GNU time 和 timeout，按进程记录耗时、峰值 RSS、构�
 
 阵列单元共享不可变的插入字段和变换矩阵的非平移部分；各自保留原点、实例路径、行列号与包围盒。接口仍输出完整矩阵。可用 `scale_baseline.py --mode tiled` 验证末页身份、总量和 RSS；应使用相同输入文件和构建配置比较。
 
+`tiled` 分开核对四条路径：实体末页按 Y 降序、X 升序等规则选择；实例末页按绘制顺序和阵列行列选择；`window` 在右上角只应命中一条线；`measure` 仍按全图算量。局部场景不进入全图缓存。`query.array_window` 跟踪顶层平面 LINE/POINT 阵列的候选单元数，最终结果还要按包围盒精筛。`query.array_page` 跟踪无框、无过滤、每格单个可见 LINE 或 POINT 的纯阵列模型分页。实例可跳过整块阵列；实体仍需按全体轻量锚点选出目标页，内存随总行数增长。复杂图块、视口或无法证明范围的情形保留常规展开和截断诊断。
+
+## 切分曲线与实体来源
+
+`test_divider_preserves_each_face` 独立计算横切样条后每个小面的面积、周长及总面积。仅在交点、源区间和边界连续性通过核验时使用原曲线积分。属于同一已核验分区、共享边界但内部不重叠的面可以累加；独立相交图元仍须求并集。`integrated_edges` 描述积分方法，不代表拓扑已证明精确。
+
+CLI 和 MCP 的 `query`、Python 的 `query_entities` 先以 `source` 选择十六进制句柄，再以返回行的完整 `source_ref` 读取指定实例。保持文件、布局和旋转选项一致。`definition` 是放置前的解码记录，`display_text` 是场景显示文字；不能从解码默认值推断文件是否显式写入了字段。`HATCH` 的 `pattern_lines` 是原生图案线，不含渲染器补出的图案。`TEXT` 和 `MTEXT` 分别保留宽度比例和换行宽度。用 `measure --source` 或 `stats_drawing(source=...)` 读取原生标注时，`definition.measurement` 按 `measurement_unit` 解释，既不是覆盖文字，也不是非等比变换后的曲线长度。来源失效时须重新查询，不能沿用旧的 `source_ref`。
+
 ## 上游问题和官方用例
 
 | 库 | 核对入口 | 本地验证与选择 |
