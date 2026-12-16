@@ -1770,8 +1770,19 @@ pub(crate) fn append_render_doc_degraded_reasons(
             reasons.push(tag);
         }
     };
+    let missing_xrefs = xref_status
+        .iter()
+        .filter(|x| !x.found && !x.blocked_by_sandbox)
+        .count();
+    if missing_xrefs > 0 {
+        push_unique(DegradedReasonKind::MissingXrefs.format_with_count(missing_xrefs));
+    }
     if probe.invalid_entities > 0 {
         push_unique(format!("invalid_coordinates({})", probe.invalid_entities));
+    }
+    let degen_dropped = probe.degenerate_entities_dropped();
+    if degen_dropped > 0 {
+        push_unique(format!("degenerate_entities_dropped({degen_dropped})"));
     }
     if cycle_refs_count > 0 {
         push_unique(format!("block_cycle_refs({cycle_refs_count})"));
@@ -1826,6 +1837,13 @@ pub(crate) fn append_scene_doc_degraded_reasons(
     let unresolved_br = probe.unresolved_block_records();
     if unresolved_br > 0 {
         let tag = DegradedReasonKind::UnresolvedBlockRecords.format_with_count(unresolved_br);
+        if !reasons.iter().any(|r| r == &tag) {
+            reasons.push(tag);
+        }
+    }
+    let degen_dropped = probe.degenerate_entities_dropped();
+    if degen_dropped > 0 {
+        let tag = format!("degenerate_entities_dropped({degen_dropped})");
         if !reasons.iter().any(|r| r == &tag) {
             reasons.push(tag);
         }

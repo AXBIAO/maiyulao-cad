@@ -2660,6 +2660,21 @@ fn inspect_with_rows(
     if unresolved_br > 0 {
         warning_counts.insert("unresolved_block_records".to_string(), unresolved_br);
     }
+    let degen_dropped = probe.degenerate_entities_dropped();
+    if degen_dropped > 0 {
+        warning_counts.insert("degenerate_entities_dropped".to_string(), degen_dropped);
+        let degen_samples = probe.degenerate_entity_samples();
+        if !degen_samples.is_empty() {
+            warning_samples.insert("degenerate_entities_dropped".to_string(), degen_samples);
+        }
+    }
+    let missing_xrefs_cnt = xref_status
+        .iter()
+        .filter(|x| !x.found && !x.blocked_by_sandbox)
+        .count();
+    if missing_xrefs_cnt > 0 {
+        warning_counts.insert("missing_xrefs".to_string(), missing_xrefs_cnt);
+    }
     if probe.minsert_clamped_count > 0 {
         warning_counts.insert("minsert_grid_clamped".to_string(), probe.minsert_clamped_count);
     }
@@ -2717,6 +2732,12 @@ fn inspect_with_rows(
     }
     if probe.invalid_entities > 0 {
         degraded_reasons.push(format!("invalid_coordinates({})", probe.invalid_entities));
+    }
+    if degen_dropped > 0 {
+        degraded_reasons.push(format!("degenerate_entities_dropped({degen_dropped})"));
+    }
+    if missing_xrefs_cnt > 0 {
+        degraded_reasons.push(DegradedReasonKind::MissingXrefs.format_with_count(missing_xrefs_cnt));
     }
     if depth_truncated_count > 0 {
         degraded_reasons.push(format!("block_depth_truncated({depth_truncated_count})"));

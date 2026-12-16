@@ -464,6 +464,7 @@ pub(crate) struct DxfPreflightInfo {
     pub entities_section_owners: Vec<(u64, u64)>,
 }
 
+#[cfg(test)]
 pub(crate) fn check_dxf_preflight_limits(path: &Path) -> Result<bool, String> {
     scan_dxf_preflight(path).map(|info| info.saw_geodata)
 }
@@ -765,6 +766,35 @@ fn canonicalize_dynamic_space_name(raw: &str) -> String {
 fn is_space_block_name(name: &str) -> bool {
     let up = name.to_ascii_uppercase();
     up.starts_with("*MODEL_SPACE") || up.starts_with("*PAPER_SPACE")
+}
+
+/// Returns `true` when an entity with finite coordinates represents degenerate conic geometry
+/// (zero/negative-radius `CIRCLE`/`ARC` or zero-axis `ELLIPSE`) that downstream projection
+/// pipelines silently drop.
+pub(crate) fn entity_is_degenerate_dropped(e: &EntityType) -> bool {
+    match e {
+        EntityType::Circle(c) => c.radius <= 0.0,
+        EntityType::Arc(a) => a.radius <= 0.0,
+        EntityType::Ellipse(el) => {
+            if el.minor_axis_ratio <= 0.0 {
+                return true;
+            }
+            let maj_len = el
+                .major_axis
+                .x
+                .hypot(el.major_axis.y)
+                .hypot(el.major_axis.z);
+            let n_len = el.normal.x.hypot(el.normal.y).hypot(el.normal.z);
+            if maj_len <= 0.0 || n_len <= 0.0 {
+                return true;
+            }
+            let cx = el.normal.y * el.major_axis.z - el.normal.z * el.major_axis.y;
+            let cy = el.normal.z * el.major_axis.x - el.normal.x * el.major_axis.z;
+            let cz = el.normal.x * el.major_axis.y - el.normal.y * el.major_axis.x;
+            cx.hypot(cy).hypot(cz) <= 0.0
+        }
+        _ => false,
+    }
 }
 
 /// Resolve R14/legacy dynamic-block `BLOCK_RECORD` owner indirection (`*U` carrying
@@ -1105,6 +1135,8 @@ pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
             let mut extended_entities = 0usize;
             let mut invalid_entities = 0usize;
             let mut invalid_entity_samples: Vec<String> = Vec::new();
+            let mut degenerate_entities_dropped = 0usize;
+            let mut degenerate_entity_samples: Vec<String> = Vec::new();
             cad_trace!(
                 "dwg.recover",
                 "ext" => &ext,
@@ -1117,6 +1149,15 @@ pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
                     invalid_entities += 1;
                     if invalid_entity_samples.len() < 16 {
                         invalid_entity_samples.push(format!(
+                            "{:X}:{}",
+                            e.common().handle.value(),
+                            dxftype_name(e)
+                        ));
+                    }
+                } else if entity_is_degenerate_dropped(e) {
+                    degenerate_entities_dropped += 1;
+                    if degenerate_entity_samples.len() < 16 {
+                        degenerate_entity_samples.push(format!(
                             "{:X}:{}",
                             e.common().handle.value(),
                             dxftype_name(e)
@@ -1181,8 +1222,8 @@ pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
                 dxf_has_geodata_marker,
             };
             probe.attach_extra(ProbeExtra {
-                degenerate_entities_dropped: 0,
-                degenerate_entity_samples: Vec::new(),
+                degenerate_entities_dropped,
+                degenerate_entity_samples,
                 unresolved_block_records,
             });
             check_ole_budget(&doc)?;
@@ -1751,6 +1792,26 @@ mod tests {
         fs::write(&bad_path, r14_unresolved).unwrap();
         let (_, probe_bad) = load_cad_doc(&bad_path).unwrap();
         assert_eq!(probe_bad.unresolved_block_records(), 2);
+    }
+
+    #[test]
+    fn zero_and_negative_radius_conics_are_counted_as_degenerate_dropped() {
+        let dxf = concat!(
+            "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n0\nENDSEC\n",
+            "0\nSECTION\n2\nENTITIES\n",
+            "0\nCIRCLE\n5\nA1\n8\n0\n10\n0\n20\n0\n30\n0\n40\n0.0\n",
+            "0\nCIRCLE\n5\nA2\n8\n0\n10\n5\n20\n0\n30\n0\n40\n-2.0\n",
+            "0\nARC\n5\nA3\n8\n0\n10\n0\n20\n5\n30\n0\n40\n0.0\n50\n0\n51\n90\n",
+            "0\nCIRCLE\n5\nA4\n8\n0\n10\n10\n20\n10\n30\n0\n40\n5.0\n",
+            "0\nENDSEC\n0\nEOF\n",
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("degen_conic.dxf");
+        fs::write(&p, dxf).unwrap();
+        let (_, probe) = load_cad_doc(&p).unwrap();
+        assert_eq!(probe.invalid_entities, 0);
+        assert_eq!(probe.degenerate_entities_dropped(), 3);
+        assert_eq!(probe.degenerate_entity_samples().len(), 3);
     }
 }
 
