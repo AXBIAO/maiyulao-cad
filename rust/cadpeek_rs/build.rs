@@ -155,4 +155,10 @@ fn main() {
     println!("cargo:rustc-env=CADPEEK_GIT_HEAD={git_head}");
     println!("cargo:rustc-env=CADPEEK_SRC_HASH={src_hash}");
     println!("cargo:rustc-env=CADPEEK_BUILD_ID={build_id}");
+
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
+        && std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64")
+    {
+        println!("cargo:rustc-link-arg-bins=-Wl,--icf=all");
+    }
 }

@@ -1187,9 +1187,15 @@ fn parse_xlsx_sheets(zip_bytes: &[u8]) -> Vec<(Option<String>, Vec<Vec<String>>,
 }
 
 fn format_excel_datetime(dt: &calamine::ExcelDateTime) -> String {
-    if let Some(naive) = dt.as_datetime() {
-        let s = naive.to_string();
-        return s.strip_suffix(" 00:00:00").unwrap_or(&s).to_string();
+    if dt.as_f64().is_finite() && dt.as_f64() >= 0.0 {
+        let (y, m, d, hh, mm, ss, ms) = dt.to_ymd_hms_milli();
+        if hh == 0 && mm == 0 && ss == 0 && ms == 0 {
+            return format!("{y:04}-{m:02}-{d:02}");
+        }
+        if ms == 0 {
+            return format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}");
+        }
+        return format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}.{ms:03}");
     }
     format!("{dt}")
 }
