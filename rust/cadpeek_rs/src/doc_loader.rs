@@ -97,12 +97,21 @@ fn is_proprietary_class_name_via_hook(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-pub(crate) fn scan_file_header(path: &Path) -> (Option<String>, bool, Vec<String>, u64) {
+pub(crate) fn is_plausible_dwg_magic(buf: &[u8]) -> bool {
+    buf.len() >= 6
+        && (buf.starts_with(b"AC10")
+            || buf.starts_with(b"AC1.")
+            || buf.starts_with(b"AC2.")
+            || buf.starts_with(b"MC0."))
+}
+
+pub(crate) fn scan_file_header(path: &Path) -> (Option<String>, bool, Vec<String>, u64, bool) {
     let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let mut buf = vec![0u8; size.min(262_144) as usize];
     if let Ok(mut f) = File::open(path) {
         let _ = f.read_exact(&mut buf);
     }
+    let dwg_magic_ok = is_plausible_dwg_magic(&buf);
     let version_code = if buf.len() >= 6 && &buf[0..4] == b"AC10" {
         Some(String::from_utf8_lossy(&buf[0..6]).into_owned())
     } else {
@@ -110,7 +119,7 @@ pub(crate) fn scan_file_header(path: &Path) -> (Option<String>, bool, Vec<String
     };
     let markers = scan_header_markers_via_hook(&buf);
     let tz = !markers.is_empty();
-    (version_code, tz, markers, size)
+    (version_code, tz, markers, size, dwg_magic_ok)
 }
 
 /// Default ceiling on the number of entities that INSERT/MINSERT expansion may produce for a
@@ -130,8 +139,8 @@ pub(crate) fn max_expanded_entities() -> u64 {
 /// Upper-bound estimate of the entities produced by fully expanding every layout's INSERT /
 /// MINSERT tree (memoized per block, cycle-safe, saturating, using the unified `check_block_expand`
 /// depth & cycle guard and the same `MAX_MINSERT_DIM` clamping applied by every expansion pipeline).
-/// Returns `(estimated_entities, clamped_minsert_count)`.
-pub(crate) fn estimate_expanded_entities_with_clamped(doc: &CadDocument) -> (u64, usize) {
+/// Returns `(total_estimated_entities, non_pageable_model_expanded, clamped_minsert_count)`.
+pub(crate) fn estimate_expanded_entities_with_clamped(doc: &CadDocument) -> (u64, u64, usize) {
     fn entity_cost(
         doc: &CadDocument,
         e: &EntityType,
@@ -199,10 +208,14 @@ pub(crate) fn estimate_expanded_entities_with_clamped(doc: &CadDocument) -> (u64
     let mut memo: HashMap<String, (u64, usize)> = HashMap::new();
     let mut stack: Vec<String> = Vec::with_capacity(MAX_BLOCK_DEPTH + 1);
     let mut total: u64 = 0;
+    let mut model_total: u64 = 0;
+    let mut model_has_entities = false;
+    let mut model_all_single_child_inserts = true;
     let mut clamped_total: usize = 0;
     for br in doc.block_records.iter() {
         let up = br.name.to_ascii_uppercase();
-        if !(up.starts_with("*MODEL_SPACE") || up.starts_with("*PAPER_SPACE")) {
+        let is_model = up.starts_with("*MODEL_SPACE");
+        if !(is_model || up.starts_with("*PAPER_SPACE")) {
             continue;
         }
         for &h in &br.entity_handles {
@@ -210,10 +223,27 @@ pub(crate) fn estimate_expanded_entities_with_clamped(doc: &CadDocument) -> (u64
                 let (c, cl, _) = entity_cost(doc, e, 0, &mut memo, &mut stack);
                 total = total.saturating_add(c);
                 clamped_total = clamped_total.saturating_add(cl);
+                if is_model {
+                    model_has_entities = true;
+                    model_total = model_total.saturating_add(c);
+                    if model_all_single_child_inserts {
+                        let single_child_grid = cad_kernel::as_insert(e)
+                            .and_then(|ins| cad_kernel::resolve_insert_block(doc, ins))
+                            .is_some_and(|target| target.entity_handles.len() == 1);
+                        if !single_child_grid {
+                            model_all_single_child_inserts = false;
+                        }
+                    }
+                }
             }
         }
     }
-    (total, clamped_total)
+    let non_pageable_model = if model_has_entities && model_all_single_child_inserts {
+        0
+    } else {
+        model_total
+    };
+    (total, non_pageable_model, clamped_total)
 }
 
 /// Upper-bound estimate of the entities produced by fully expanding every layout's INSERT /
@@ -386,7 +416,7 @@ pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
     if !path.exists() {
         return Err(format!("FileNotFound: {}", path.display()));
     }
-    let (ver, tz, markers, size) = scan_file_header(path);
+    let (ver, tz, markers, size, dwg_magic_ok) = scan_file_header(path);
     if size == 0 {
         return Err(format!("EmptyFile: {}", path.display()));
     }
@@ -395,6 +425,13 @@ pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
         .and_then(|s| s.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
+
+    if ext == "dwg" && !dwg_magic_ok {
+        return Err(
+            "DwgReadError: unrecognized or encrypted DWG header (expected AC10xx signature)"
+                .to_string(),
+        );
+    }
 
     let dxf_has_geodata_marker = if ext == "dxf" {
         check_dxf_preflight_limits(path)?
@@ -537,7 +574,8 @@ pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
                     _ => {}
                 }
             }
-            let (est, minsert_clamped_count) = estimate_expanded_entities_with_clamped(&doc);
+            let (est, _non_pageable_model_expanded, minsert_clamped_count) =
+                estimate_expanded_entities_with_clamped(&doc);
             let budget = max_expanded_entities();
             if budget > 0 && est > budget {
                 return Err(format!(
@@ -563,6 +601,9 @@ pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
                 dxf_has_geodata_marker,
             };
             check_ole_budget(&doc)?;
+            if size >= TRIM_EVICT_THRESHOLD_BYTES as u64 {
+                crate::maybe_trim_heap(60_000);
+            }
             Ok((doc, probe))
         }
     }
@@ -591,25 +632,38 @@ pub(crate) fn parse_cache_budget_bytes(env_var: &str, default_mb: usize) -> usiz
 }
 
 /// Structural resident-memory estimate for a loaded `CadDocument`.
-/// Accounts for dense hatches, polyline vertices, proxy/raw payloads, objects, and compressed DWG expansion.
+/// Accounts for tables, entities, text/attribute strings, dense hatches, polyline vertices,
+/// proxy/raw payloads, objects, and handle/stream indices without inflating large low-density DWGs by 20x.
 pub(crate) fn estimate_doc_bytes_for_doc(file_size_bytes: u64, doc: &CadDocument) -> usize {
     let is_dwg = doc.dwg_source_version.is_some();
-    let by_file = usize::try_from(file_size_bytes)
+    let by_file_floor = usize::try_from(file_size_bytes)
         .unwrap_or(usize::MAX)
-        .saturating_mul(if is_dwg { 20 } else { 10 });
+        .saturating_mul(if is_dwg { 3 } else { 2 });
     let mut structural = doc
         .entities()
         .count()
-        .saturating_mul(std::mem::size_of::<EntityType>() + 192)
-        .saturating_add(doc.objects.len().saturating_mul(512))
-        .saturating_add(doc.object_xdata.len().saturating_mul(160));
+        .saturating_mul(std::mem::size_of::<EntityType>() + 448)
+        .saturating_add(doc.objects.len().saturating_mul(768))
+        .saturating_add(doc.object_xdata.len().saturating_mul(160))
+        .saturating_add(doc.block_records.len().saturating_mul(256))
+        .saturating_add(doc.layers.len().saturating_mul(256))
+        .saturating_add(doc.text_styles.len().saturating_mul(128))
+        .saturating_add(doc.dim_styles.len().saturating_mul(256))
+        .saturating_add(doc.line_types.len().saturating_mul(128));
     for e in doc.entities() {
+        structural = structural.saturating_add(e.common().layer.capacity());
         if let Some(ref gd) = e.common().graphic_data {
             structural = structural.saturating_add(gd.len());
         }
+        if let Some(ins) = cad_kernel::as_insert(e) {
+            structural = structural
+                .saturating_add(ins.block_name.capacity())
+                .saturating_add(ins.attributes.len().saturating_mul(320));
+            continue;
+        }
         match e {
             EntityType::Hatch(h) => {
-                structural = structural.saturating_add(h.paths.len().saturating_mul(160));
+                structural = structural.saturating_add(h.paths.len().saturating_mul(256));
             }
             EntityType::LwPolyline(lp) => {
                 structural = structural.saturating_add(lp.vertices.len().saturating_mul(40));
@@ -625,8 +679,15 @@ pub(crate) fn estimate_doc_bytes_for_doc(file_size_bytes: u64, doc: &CadDocument
                     sp.control_points
                         .len()
                         .saturating_add(sp.fit_points.len())
+                        .saturating_add(sp.knots.len())
                         .saturating_mul(32),
                 );
+            }
+            EntityType::Text(t) => {
+                structural = structural.saturating_add(t.value.capacity());
+            }
+            EntityType::MText(m) => {
+                structural = structural.saturating_add(m.value.capacity());
             }
             EntityType::Unknown(u) => {
                 structural = structural.saturating_add(u.raw_dwg_data.as_ref().map_or(0, Vec::len));
@@ -651,7 +712,7 @@ pub(crate) fn estimate_doc_bytes_for_doc(file_size_bytes: u64, doc: &CadDocument
             _ => {}
         }
     }
-    by_file.max(structural)
+    by_file_floor.max(structural)
 }
 
 use crate::cache_version::{FileVersion, KeyLocks, MAX_LOAD_ATTEMPTS};
@@ -821,6 +882,15 @@ fn load_versioned_doc_inner(
         let (doc, probe) = loaded?;
         let est_bytes = estimate_doc_bytes_for_doc(probe.file_size_bytes, &doc);
         let mem_lease = Arc::new(crate::memory_budget::reserve_shared("cached document", est_bytes)?);
+        let non_pageable_model_expanded = estimate_expanded_entities_with_clamped(&doc).1;
+        if non_pageable_model_expanded > 0 {
+            // Pre-flight admission for full Model materialization (`SceneEntity` + spatial R-trees)
+            // so non-pageable high-expansion drawings fail fast before allocating >1.5 GiB of rows.
+            let ws_bytes = usize::try_from(non_pageable_model_expanded)
+                .unwrap_or(usize::MAX)
+                .saturating_mul(1408);
+            let _ws_guard = crate::memory_budget::reserve("expanded scene workspace", ws_bytes)?;
+        }
         let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(&doc, Some(path));
         let cached = Arc::new(CachedCadDoc {
             doc: Arc::new(doc),
@@ -936,5 +1006,63 @@ pub(crate) fn tolerance_text_height_world(doc: &CadDocument) -> f64 {
         .map(|mm_per_unit| 2.5 / mm_per_unit)
         .unwrap_or(2.5);
     (unit_default * dim_scale).max(1e-5)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dwg_magic_accepts_ac10_and_legacy_headers_and_rejects_opaque_containers() {
+        assert!(is_plausible_dwg_magic(b"AC1015\x00\x00"));
+        assert!(is_plausible_dwg_magic(b"AC1032\x00\x00"));
+        assert!(is_plausible_dwg_magic(b"AC1.40\x00\x00"));
+        assert!(is_plausible_dwg_magic(b"MC0.0\x00\x00\x00"));
+        assert!(!is_plausible_dwg_magic(b"AC10"));
+        assert!(!is_plausible_dwg_magic(&[0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01, 0x02]));
+        assert!(!is_plausible_dwg_magic(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[test]
+    fn non_pageable_model_expansion_exempts_pure_single_child_grids_only() {
+        // 1. Pure single-child MINSERT grid: array_page can materialize a single page, so
+        //    non_pageable_model_expanded must be 0 even when total expanded count is large.
+        let grid_dxf = concat!(
+            "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n0\nENDSEC\n",
+            "0\nSECTION\n2\nBLOCKS\n",
+            "0\nBLOCK\n8\n0\n2\nCELL1\n70\n0\n10\n0\n20\n0\n30\n0\n3\nCELL1\n1\n\n",
+            "0\nLINE\n8\n0\n10\n0\n20\n0\n30\n0\n11\n1\n21\n0\n31\n0\n",
+            "0\nENDBLK\n8\n0\n",
+            "0\nENDSEC\n0\nSECTION\n2\nENTITIES\n",
+            "0\nINSERT\n8\n0\n2\nCELL1\n10\n0\n20\n0\n30\n0\n70\n50\n71\n40\n44\n2\n45\n2\n",
+            "0\nENDSEC\n0\nEOF\n",
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let grid_path = dir.path().join("pure_grid.dxf");
+        fs::write(&grid_path, grid_dxf).unwrap();
+        let (grid_doc, _) = load_cad_doc(&grid_path).unwrap();
+        let (total_g, non_pageable_g, _) = estimate_expanded_entities_with_clamped(&grid_doc);
+        assert!(total_g >= 2000, "expected >=2000 expanded cells, got {total_g}");
+        assert_eq!(non_pageable_g, 0, "pure single-child grid must remain pageable");
+
+        // 2. Adding a non-grid top-level LINE disables pure array paging -> full model count charged.
+        let mixed_dxf = concat!(
+            "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n0\nENDSEC\n",
+            "0\nSECTION\n2\nBLOCKS\n",
+            "0\nBLOCK\n8\n0\n2\nCELL1\n70\n0\n10\n0\n20\n0\n30\n0\n3\nCELL1\n1\n\n",
+            "0\nLINE\n8\n0\n10\n0\n20\n0\n30\n0\n11\n1\n21\n0\n31\n0\n",
+            "0\nENDBLK\n8\n0\n",
+            "0\nENDSEC\n0\nSECTION\n2\nENTITIES\n",
+            "0\nINSERT\n8\n0\n2\nCELL1\n10\n0\n20\n0\n30\n0\n70\n50\n71\n40\n44\n2\n45\n2\n",
+            "0\nLINE\n8\n0\n10\n0\n20\n5\n30\n0\n11\n10\n21\n5\n31\n0\n",
+            "0\nENDSEC\n0\nEOF\n",
+        );
+        let mixed_path = dir.path().join("mixed_grid.dxf");
+        fs::write(&mixed_path, mixed_dxf).unwrap();
+        let (mixed_doc, _) = load_cad_doc(&mixed_path).unwrap();
+        let (total_m, non_pageable_m, _) = estimate_expanded_entities_with_clamped(&mixed_doc);
+        assert_eq!(non_pageable_m, total_m);
+        assert!(non_pageable_m >= 2001);
+    }
 }
 
