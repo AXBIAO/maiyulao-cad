@@ -71,8 +71,9 @@ pub(super) fn attach(
             return Err("expected unique single-line XY attribute definitions".into());
         }
         let mut attr = AttributeEntity::from_definition(d, values.remove(&key));
-        attr.insertion_point = attr.insertion_point - block.base_point;
-        attr.alignment_point = attr.alignment_point - block.base_point;
+        let block_bp = cad_kernel::block_base_point(doc, &ins.block_name);
+        attr.insertion_point = attr.insertion_point - block_bp;
+        attr.alignment_point = attr.alignment_point - block_bp;
         attr.apply_insert_transform(ins.insert_point, scale, ins.rotation);
         if attr.horizontal_alignment.to_value() == 0 && attr.vertical_alignment.to_value() == 0 {
             attr.alignment_point = Vector3::ZERO;

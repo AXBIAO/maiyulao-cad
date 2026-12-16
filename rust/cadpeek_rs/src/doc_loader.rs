@@ -273,10 +273,12 @@ pub(crate) fn max_expanded_entities() -> u64 {
 pub(crate) fn estimate_expanded_entities_with_clamped(doc: &CadDocument) -> (u64, u64, usize) {
     const MAX_ESTIMATOR_STEPS: usize = 250_000;
     const SATURATED_ESTIMATE: u64 = u64::MAX / 4;
+    let layer_states = build_layer_states(doc);
 
     fn entity_cost(
         doc: &CadDocument,
         e: &EntityType,
+        layer_states: &HashMap<String, LayerState>,
         depth: usize,
         memo: &mut HashMap<(String, usize), (u64, usize)>,
         stack: &mut Vec<String>,
@@ -284,6 +286,23 @@ pub(crate) fn estimate_expanded_entities_with_clamped(doc: &CadDocument) -> (u64
     ) -> (u64, usize, Option<usize>) {
         if *steps >= MAX_ESTIMATOR_STEPS {
             return (SATURATED_ESTIMATE, 0, None);
+        }
+        if e.common().invisible {
+            return (0, 0, None);
+        }
+        let raw_ly = e.common().layer.as_str();
+        if depth == 0 {
+            if !entity_is_visible(e, layer_states) {
+                return (0, 0, None);
+            }
+        } else if !raw_ly.is_empty()
+            && raw_ly != "0"
+            && !layer_states
+                .get(&raw_ly.to_ascii_lowercase())
+                .map(|ls| ls.visible)
+                .unwrap_or(true)
+        {
+            return (0, 0, None);
         }
         *steps += 1;
         match e {
@@ -293,7 +312,7 @@ pub(crate) fn estimate_expanded_entities_with_clamped(doc: &CadDocument) -> (u64
                     cad_kernel::minsert_grid_dims(ins, cad_kernel::MAX_MINSERT_DIM);
                 let reps = (rows as u64).saturating_mul(cols as u64);
                 let (per, inner_clamped, cycle_idx) =
-                    block_cost(doc, &ins.block_name, depth, memo, stack, steps);
+                    block_cost(doc, &ins.block_name, layer_states, depth, memo, stack, steps);
                 let cost = 1u64
                     .saturating_add(reps.saturating_mul(per))
                     .saturating_add(ins.attributes.len() as u64);
@@ -306,6 +325,7 @@ pub(crate) fn estimate_expanded_entities_with_clamped(doc: &CadDocument) -> (u64
     fn block_cost(
         doc: &CadDocument,
         name: &str,
+        layer_states: &HashMap<String, LayerState>,
         depth: usize,
         memo: &mut HashMap<(String, usize), (u64, usize)>,
         stack: &mut Vec<String>,
@@ -335,10 +355,11 @@ pub(crate) fn estimate_expanded_entities_with_clamped(doc: &CadDocument) -> (u64
         let mut total: u64 = 0;
         let mut clamped_total: usize = 0;
         let mut min_cycle: Option<usize> = None;
-        if let Some(br) = doc.block_records.get(name) {
+        if let Some(br) = cad_kernel::resolve_block_record(doc, name) {
             for &h in &br.entity_handles {
                 if let Some(be) = doc.get_entity(h) {
-                    let (c, cl, cyc) = entity_cost(doc, be, depth + 1, memo, stack, steps);
+                    let (c, cl, cyc) =
+                        entity_cost(doc, be, layer_states, depth + 1, memo, stack, steps);
                     total = total.saturating_add(c);
                     clamped_total = clamped_total.saturating_add(cl);
                     if let Some(idx) = cyc {
@@ -369,7 +390,11 @@ pub(crate) fn estimate_expanded_entities_with_clamped(doc: &CadDocument) -> (u64
         }
         for &h in &br.entity_handles {
             if let Some(e) = doc.get_entity(h) {
-                let (c, cl, _) = entity_cost(doc, e, 0, &mut memo, &mut stack, &mut steps);
+                if !entity_is_visible(e, &layer_states) {
+                    continue;
+                }
+                let (c, cl, _) =
+                    entity_cost(doc, e, &layer_states, 0, &mut memo, &mut stack, &mut steps);
                 total = total.saturating_add(c);
                 clamped_total = clamped_total.saturating_add(cl);
                 if is_model {
@@ -1607,10 +1632,11 @@ pub fn rot_xy(x: f64, y: f64, cos_a: f64, sin_a: f64) -> (f64, f64) {
 pub(crate) fn compose_insert_mat_2d(
     parent: [f64; 6],
     ins: &acadrust::entities::Insert,
-    br: &acadrust::tables::BlockRecord,
+    doc: &CadDocument,
 ) -> [f64; 6] {
+    let base_pt = cad_kernel::block_base_point(doc, &ins.block_name);
     crate::transform::Mat4::from_affine2d(parent)
-        .child_insert_matrix(ins, br.base_point, 0, 0, None)
+        .child_insert_matrix(ins, base_pt, 0, 0, None)
         .to_affine2d()
 }
 

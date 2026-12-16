@@ -1078,7 +1078,13 @@ pub fn extract_protocol_title_block(
 
         // 2. Include constant ATTDEFs defined in BlockRecord (transformed via Mat4::from_insert_cell)
         if !const_attdefs.is_empty() {
-            let child_mat = Mat4::from_insert_cell(ins, br.base_point, 0, 0, None);
+            let child_mat = Mat4::from_insert_cell(
+                ins,
+                cad_kernel::block_base_point(doc, &ins.block_name),
+                0,
+                0,
+                None,
+            );
             for ad in const_attdefs {
                 let tag = ad.tag.trim().to_string();
                 if seen_tags_lower.contains(&tag.to_ascii_uppercase()) {

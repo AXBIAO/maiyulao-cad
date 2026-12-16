@@ -5,8 +5,8 @@
 
 use crate::rich_ir::raster_vpclip::{decode_raster_image_from_bytes, DecodedRasterImage};
 use crate::{
-    build_layer_states, entity_is_visible, ocs_xy, resolve_active_layout, rot_xy, GridTableItem,
-    LayerState, NativeTableItem, TextItem,
+    build_layer_states, resolve_active_layout, rot_xy, GridTableItem, LayerState, NativeTableItem,
+    TextItem,
 };
 use acadrust::entities::{OleObjectType, OlePresentation};
 use acadrust::{CadDocument, Entity, EntityType};
@@ -296,6 +296,7 @@ fn detect_diagonal_headers_with_layers(
             doc,
             e,
             layer_states,
+            "",
             id_mat,
             do_rot,
             cos_a,
@@ -379,6 +380,7 @@ fn collect_segments_in_bbox(
     doc: &CadDocument,
     e: &EntityType,
     layer_states: &HashMap<String, LayerState>,
+    parent_layer: &str,
     mat: [f64; 6],
     do_rot: bool,
     cos_a: f64,
@@ -388,7 +390,16 @@ fn collect_segments_in_bbox(
     clip: (f64, f64, f64, f64),
     out: &mut Vec<((f64, f64), (f64, f64))>,
 ) {
-    if depth > crate::MAX_BLOCK_DEPTH || out.len() >= 16_384 || !entity_is_visible(e, layer_states) {
+    if depth > crate::MAX_BLOCK_DEPTH || out.len() >= 16_384 {
+        return;
+    }
+    let eff_ly = cad_kernel::effective_child_layer(e.common().layer.as_str(), parent_layer, depth);
+    if e.common().invisible
+        || !layer_states
+            .get(&eff_ly.to_ascii_lowercase())
+            .map(|ls| ls.visible)
+            .unwrap_or(true)
+    {
         return;
     }
     let xf = |lx: f64, ly: f64| -> (f64, f64) {
@@ -425,8 +436,18 @@ fn collect_segments_in_bbox(
                     if v0.bulge.abs() > 0.05 {
                         continue;
                     }
-                    let (ox0, oy0) = ocs_xy(lp.normal.z, v0.location.x, v0.location.y);
-                    let (ox1, oy1) = ocs_xy(lp.normal.z, v1.location.x, v1.location.y);
+                    let (ox0, oy0) = cad_kernel::ocs_to_wcs_2d(
+                        lp.normal,
+                        v0.location.x,
+                        v0.location.y,
+                        lp.elevation,
+                    );
+                    let (ox1, oy1) = cad_kernel::ocs_to_wcs_2d(
+                        lp.normal,
+                        v1.location.x,
+                        v1.location.y,
+                        lp.elevation,
+                    );
                     push_if_inside(xf(ox0, oy0), xf(ox1, oy1));
                 }
             }
@@ -441,16 +462,26 @@ fn collect_segments_in_bbox(
                     if v0.bulge.abs() > 0.05 {
                         continue;
                     }
-                    let (ox0, oy0) = ocs_xy(p2.normal.z, v0.location.x, v0.location.y);
-                    let (ox1, oy1) = ocs_xy(p2.normal.z, v1.location.x, v1.location.y);
+                    let (ox0, oy0) = cad_kernel::ocs_to_wcs_2d(
+                        p2.normal,
+                        v0.location.x,
+                        v0.location.y,
+                        p2.elevation,
+                    );
+                    let (ox1, oy1) = cad_kernel::ocs_to_wcs_2d(
+                        p2.normal,
+                        v1.location.x,
+                        v1.location.y,
+                        p2.elevation,
+                    );
                     push_if_inside(xf(ox0, oy0), xf(ox1, oy1));
                 }
             }
         }
         other if cad_kernel::is_insert(other) => {
             let ins = cad_kernel::as_insert(other).unwrap();
-            if crate::check_block_expand(depth, &ins.block_name, stack)
-                != crate::BlockExpandGuard::Allow
+            if cad_kernel::check_block_expand(depth, &ins.block_name, stack)
+                != cad_kernel::BlockExpandGuard::Allow
             {
                 return;
             }
@@ -458,7 +489,7 @@ fn collect_segments_in_bbox(
                 if br.entity_handles.len() <= 4000 {
                     let (cells, _) = cad_kernel::expand_insert_cells_se3(
                         ins,
-                        br.base_point,
+                        cad_kernel::block_base_point(doc, &ins.block_name),
                         None,
                         cad_kernel::MAX_MINSERT_DIM,
                     );
@@ -471,6 +502,7 @@ fn collect_segments_in_bbox(
                                     doc,
                                     be,
                                     layer_states,
+                                    eff_ly,
                                     cur,
                                     do_rot,
                                     cos_a,
@@ -847,6 +879,7 @@ pub fn extract_ole_tables_for_layout_rs(
             &decode_ctx,
             e,
             layer_states,
+            "",
             id_mat,
             0,
             &mut stack,
@@ -885,19 +918,29 @@ fn collect_ole_tables_rec(
     decode_ctx: &crate::decode_ctx::DocDecodeCtx,
     e: &EntityType,
     layer_states: &HashMap<String, LayerState>,
+    parent_layer: &str,
     mat: [f64; 6],
     depth: usize,
     stack: &mut Vec<String>,
     out: &mut Vec<OleTableItem>,
 ) {
-    if depth > crate::MAX_BLOCK_DEPTH || !entity_is_visible(e, layer_states) {
+    if depth > crate::MAX_BLOCK_DEPTH {
+        return;
+    }
+    let eff_ly = cad_kernel::effective_child_layer(e.common().layer.as_str(), parent_layer, depth);
+    if e.common().invisible
+        || !layer_states
+            .get(&eff_ly.to_ascii_lowercase())
+            .map(|ls| ls.visible)
+            .unwrap_or(true)
+    {
         return;
     }
     match e {
         EntityType::Ole2Frame(ole) => {
             let bb = ole.bounding_box();
             let bbox = transform_bbox_mat((bb.min.x, bb.min.y), (bb.max.x, bb.max.y), mat);
-            let layer = ole.common.layer.clone();
+            let layer = eff_ly.to_string();
             let raw_payload_for_type = ole.encoded_payload();
     let app_raw = if ole.source_application.trim().is_empty() {
         acadrust::entities::ole_user_type(&raw_payload_for_type).unwrap_or_default()
@@ -978,15 +1021,15 @@ fn collect_ole_tables_rec(
         }
         other if cad_kernel::is_insert(other) => {
             let ins = cad_kernel::as_insert(other).unwrap();
-            if crate::check_block_expand(depth, &ins.block_name, stack)
-                != crate::BlockExpandGuard::Allow
+            if cad_kernel::check_block_expand(depth, &ins.block_name, stack)
+                != cad_kernel::BlockExpandGuard::Allow
             {
                 return;
             }
             if let Some(br) = cad_kernel::resolve_insert_block(doc, ins) {
                 let (cells, _) = cad_kernel::expand_insert_cells_se3(
                     ins,
-                    br.base_point,
+                    cad_kernel::block_base_point(doc, &ins.block_name),
                     None,
                     cad_kernel::MAX_MINSERT_DIM,
                 );
@@ -1000,6 +1043,7 @@ fn collect_ole_tables_rec(
                                 decode_ctx,
                                 be,
                                 layer_states,
+                                eff_ly,
                                 cur,
                                 depth + 1,
                                 stack,

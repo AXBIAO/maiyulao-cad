@@ -708,7 +708,12 @@ pub(crate) fn push_geom_anchors_for_entity(
                 .vertices
                 .iter()
                 .filter_map(|v| {
-                    let (ox, oy) = ocs_xy(lp.normal.z, v.location.x, v.location.y);
+                    let (ox, oy) = cad_kernel::ocs_to_wcs_2d(
+                        lp.normal,
+                        v.location.x,
+                        v.location.y,
+                        lp.elevation,
+                    );
                     xf(ox, oy)
                 })
                 .collect();
@@ -719,14 +724,19 @@ pub(crate) fn push_geom_anchors_for_entity(
                 .vertices
                 .iter()
                 .filter_map(|v| {
-                    let (ox, oy) = ocs_xy(p2.normal.z, v.location.x, v.location.y);
+                    let (ox, oy) = cad_kernel::ocs_to_wcs_2d(
+                        p2.normal,
+                        v.location.x,
+                        v.location.y,
+                        p2.elevation,
+                    );
                     xf(ox, oy)
                 })
                 .collect();
             push_poly_pts("POLYLINE", &pts, p2.flags.is_closed());
         }
         EntityType::Circle(c) => {
-            let (ox, oy) = ocs_xy(c.normal.z, c.center.x, c.center.y);
+            let (ox, oy) = cad_kernel::ocs_to_wcs_2d(c.normal, c.center.x, c.center.y, c.center.z);
             if let Some(cp) = xf(ox, oy) {
                 out.push(GeomAnchorEntry {
                     handle: handle.to_string(),
@@ -737,7 +747,7 @@ pub(crate) fn push_geom_anchors_for_entity(
             }
         }
         EntityType::Arc(a) => {
-            let (ox, oy) = ocs_xy(a.normal.z, a.center.x, a.center.y);
+            let (ox, oy) = cad_kernel::ocs_to_wcs_2d(a.normal, a.center.x, a.center.y, a.center.z);
             if let Some(cp) = xf(ox, oy) {
                 out.push(GeomAnchorEntry {
                     handle: handle.to_string(),
@@ -750,10 +760,11 @@ pub(crate) fn push_geom_anchors_for_entity(
                 if out.len() >= MAX_GEOM_ANCHORS {
                     break;
                 }
-                let (epx, epy) = ocs_xy(
-                    a.normal.z,
+                let (epx, epy) = cad_kernel::ocs_to_wcs_2d(
+                    a.normal,
                     a.center.x + a.radius * ang.cos(),
                     a.center.y + a.radius * ang.sin(),
+                    a.center.z,
                 );
                 if let Some(ep) = xf(epx, epy) {
                     out.push(GeomAnchorEntry {
@@ -1105,12 +1116,13 @@ pub(crate) fn text_entity_visual_center_ocs(
             (0.0, v_align_default, pt, estimate_cad_text_width(txt, h, eff_wf))
         }
     };
-    let (ox, oy) = ocs_xy(t.normal.z, anchor.x, anchor.y);
     let dx = (0.5 - align_x) * est_w;
     let dy = (0.5 - align_y) * h;
     let cr = t.rotation.cos();
     let sr = t.rotation.sin();
-    (ox + dx * cr - dy * sr, oy + dx * sr + dy * cr)
+    let ocs_cx = anchor.x + dx * cr - dy * sr;
+    let ocs_cy = anchor.y + dx * sr + dy * cr;
+    cad_kernel::ocs_to_wcs_2d(t.normal, ocs_cx, ocs_cy, anchor.z)
 }
 
 pub(crate) fn mtext_entity_visual_center_wcs(
@@ -2395,12 +2407,24 @@ pub fn detect_unit_mismatch_for_doc(
     fn collect_unit_texts_rec(
         doc: &CadDocument,
         decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+        layer_states: &HashMap<String, LayerState>,
+        parent_layer: &str,
         e: &EntityType,
         depth: usize,
         stack: &mut Vec<String>,
         out: &mut Vec<String>,
     ) {
         if depth > MAX_BLOCK_DEPTH || out.len() >= 2000 {
+            return;
+        }
+        let eff_ly =
+            cad_kernel::effective_child_layer(e.common().layer.as_str(), parent_layer, depth);
+        if e.common().invisible
+            || !layer_states
+                .get(&eff_ly.to_ascii_lowercase())
+                .map(|ls| ls.visible)
+                .unwrap_or(true)
+        {
             return;
         }
         match e {
@@ -2419,6 +2443,16 @@ pub fn detect_unit_mismatch_for_doc(
             other if cad_kernel::is_insert(other) => {
                 let ins = cad_kernel::as_insert(other).unwrap();
                 for att in &ins.attributes {
+                    let att_ly = cad_kernel::effective_child_layer(&att.common.layer, eff_ly, 1);
+                    if att.flags.invisible
+                        || att.common.invisible
+                        || !layer_states
+                            .get(&att_ly.to_ascii_lowercase())
+                            .map(|ls| ls.visible)
+                            .unwrap_or(true)
+                    {
+                        continue;
+                    }
                     let s = decode_ctx.decode_text(&att.value, "");
                     if !s.is_empty() {
                         out.push(s);
@@ -2429,7 +2463,16 @@ pub fn detect_unit_mismatch_for_doc(
                         stack.push(ins.block_name.clone());
                         for &bh in &br.entity_handles {
                             if let Some(be) = doc.get_entity(bh) {
-                                collect_unit_texts_rec(doc, decode_ctx, be, depth + 1, stack, out);
+                                collect_unit_texts_rec(
+                                    doc,
+                                    decode_ctx,
+                                    layer_states,
+                                    eff_ly,
+                                    be,
+                                    depth + 1,
+                                    stack,
+                                    out,
+                                );
                             }
                         }
                         stack.pop();
@@ -2441,10 +2484,20 @@ pub fn detect_unit_mismatch_for_doc(
     }
 
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
+    let layer_states = build_layer_states(doc);
     let mut snippets: Vec<String> = Vec::new();
     let mut stack: Vec<String> = Vec::new();
     for &e in ents {
-        collect_unit_texts_rec(doc, &decode_ctx, e, 0, &mut stack, &mut snippets);
+        collect_unit_texts_rec(
+            doc,
+            &decode_ctx,
+            &layer_states,
+            "",
+            e,
+            0,
+            &mut stack,
+            &mut snippets,
+        );
     }
     detect_unit_mismatch_from_texts(
         doc.header.insertion_units,
@@ -2795,12 +2848,7 @@ pub(crate) fn detect_dominant_text_angle_with_samples(
         if out.len() >= 4000 {
             return;
         }
-        let raw_ly = &e.common().layer;
-        let eff_ly = if depth > 0 && (raw_ly.is_empty() || raw_ly == "0") && !parent_layer.is_empty() {
-            parent_layer
-        } else {
-            raw_ly.as_str()
-        };
+        let eff_ly = cad_kernel::effective_child_layer(e.common().layer.as_str(), parent_layer, depth);
         if e.common().invisible
             || !layer_states
                 .get(&eff_ly.to_ascii_lowercase())
@@ -2880,25 +2928,38 @@ pub(crate) fn detect_dominant_text_angle_with_samples(
                 }
                 if check_block_expand(depth, &ins.block_name, stack) == BlockExpandGuard::Allow {
                     if let Some(br) = cad_kernel::resolve_insert_block(doc, ins) {
-                        let next_mat = compose_insert_mat_2d(mat, ins, br);
+                        let (cells, _) = cad_kernel::expand_insert_cells_se3(
+                            ins,
+                            cad_kernel::block_base_point(doc, &ins.block_name),
+                            None,
+                            cad_kernel::MAX_MINSERT_DIM,
+                        );
                         stack.push(ins.block_name.clone());
-                        for &bh in &br.entity_handles {
-                            if let Some(be) = doc.get_entity(bh) {
-                                walk_angles(
-                                    doc,
-                                    decode_ctx,
-                                    be,
-                                    layer_states,
-                                    next_mat,
-                                    eff_ly,
-                                    do_rot,
-                                    ucs_offset,
-                                    ucs_cos,
-                                    ucs_sin,
-                                    depth + 1,
-                                    stack,
-                                    out,
-                                );
+                        for cell in cells.into_iter().take(256) {
+                            let next_mat = compose_insert_mat_2d(mat, ins, doc);
+                            let next_mat = if cell.row == 0 && cell.col == 0 {
+                                next_mat
+                            } else {
+                                cad_kernel::compose_mat2d(mat, cell.mat2d())
+                            };
+                            for &bh in &br.entity_handles {
+                                if let Some(be) = doc.get_entity(bh) {
+                                    walk_angles(
+                                        doc,
+                                        decode_ctx,
+                                        be,
+                                        layer_states,
+                                        next_mat,
+                                        eff_ly,
+                                        do_rot,
+                                        ucs_offset,
+                                        ucs_cos,
+                                        ucs_sin,
+                                        depth + 1,
+                                        stack,
+                                        out,
+                                    );
+                                }
                             }
                         }
                         stack.pop();

@@ -120,12 +120,7 @@ pub(crate) fn extract_grid_tables_rs(
         if depth > MAX_BLOCK_DEPTH || out.len() > SEGMENT_LIMIT || out_oblique.len() > SEGMENT_LIMIT {
             return;
         }
-        let raw_ly = &e.common().layer;
-        let eff_ly = if depth > 0 && (raw_ly.is_empty() || raw_ly == "0") && !parent_layer.is_empty() {
-            parent_layer
-        } else {
-            raw_ly.as_str()
-        };
+        let eff_ly = cad_kernel::effective_child_layer(e.common().layer.as_str(), parent_layer, depth);
         if e.common().invisible
             || !layer_states
                 .get(&eff_ly.to_ascii_lowercase())
@@ -189,8 +184,18 @@ pub(crate) fn extract_grid_tables_rs(
                         if v0.bulge.abs() > 0.05 {
                             continue;
                         }
-                        let (ox0, oy0) = ocs_xy(lp.normal.z, v0.location.x, v0.location.y);
-                        let (ox1, oy1) = ocs_xy(lp.normal.z, v1.location.x, v1.location.y);
+                        let (ox0, oy0) = cad_kernel::ocs_to_wcs_2d(
+                            lp.normal,
+                            v0.location.x,
+                            v0.location.y,
+                            lp.elevation,
+                        );
+                        let (ox1, oy1) = cad_kernel::ocs_to_wcs_2d(
+                            lp.normal,
+                            v1.location.x,
+                            v1.location.y,
+                            lp.elevation,
+                        );
                         push_seg(xf(ox0, oy0), xf(ox1, oy1));
                     }
                 }
@@ -202,15 +207,27 @@ pub(crate) fn extract_grid_tables_rs(
                     for i in 0..count {
                         let v0 = &p2.vertices[i];
                         let v1 = &p2.vertices[(i + 1) % n];
-                        let (ox0, oy0) = ocs_xy(p2.normal.z, v0.location.x, v0.location.y);
-                        let (ox1, oy1) = ocs_xy(p2.normal.z, v1.location.x, v1.location.y);
+                        let (ox0, oy0) = cad_kernel::ocs_to_wcs_2d(
+                            p2.normal,
+                            v0.location.x,
+                            v0.location.y,
+                            p2.elevation,
+                        );
+                        let (ox1, oy1) = cad_kernel::ocs_to_wcs_2d(
+                            p2.normal,
+                            v1.location.x,
+                            v1.location.y,
+                            p2.elevation,
+                        );
                         push_seg(xf(ox0, oy0), xf(ox1, oy1));
                     }
                 }
             }
             other if cad_kernel::is_insert(other) => {
                 let ins = cad_kernel::as_insert(other).unwrap();
-                if check_block_expand(depth, &ins.block_name, stack) != BlockExpandGuard::Allow {
+                if cad_kernel::check_block_expand(depth, &ins.block_name, stack)
+                    != cad_kernel::BlockExpandGuard::Allow
+                {
                     return;
                 }
                 if let Some(br) = cad_kernel::resolve_insert_block(doc, ins) {
@@ -219,7 +236,7 @@ pub(crate) fn extract_grid_tables_rs(
                             * (cad_kernel::MAX_MINSERT_DIM as usize);
                         let (cells, _) = cad_kernel::expand_insert_cells_se3_capped(
                             ins,
-                            br.base_point,
+                            cad_kernel::block_base_point(doc, &ins.block_name),
                             None,
                             cad_kernel::MAX_MINSERT_DIM,
                             max_cells,
