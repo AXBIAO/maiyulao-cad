@@ -93,6 +93,23 @@ impl Operation {
             } => (handle_hex, etype, block.as_deref()),
         }
     }
+    fn similarity(&self) -> Option<super::associative::Similarity> {
+        use Operation::*;
+        match *self {
+            MoveInsert { delta, .. } | Move { delta, .. } if delta != [0., 0.] => {
+                Some(super::associative::Similarity::translate(delta))
+            }
+            Rotate {
+                angle_deg, center, ..
+            } if angle_deg % 360. != 0. => {
+                Some(super::associative::Similarity::rotate(center, angle_deg))
+            }
+            Scale { factor, center, .. } if factor > 0. && factor != 1. => {
+                Some(super::associative::Similarity::scale(center, factor))
+            }
+            _ => None,
+        }
+    }
     fn matrix(&self) -> Result<Option<Transform>, String> {
         use Operation::*;
         Ok(Some(match *self {
@@ -192,9 +209,10 @@ fn placement(
         // A GROUP stores membership, not geometry. Copies and replacements
         // must never inherit its reactor without updating the reverse link.
         if in_place
-            && doc
+            && (doc
                 .get_group_by_handle(id)
                 .is_some_and(|g| g.entities.contains(&c.handle))
+                || super::associative::allows_boundary_reactor_locally(doc, c.handle, id))
         {
             continue;
         }
@@ -239,11 +257,13 @@ fn placement(
             .chain(&v.fit_points)
             .all(|p| p.z == 0.),
         EntityType::Hatch(v) => {
-            v.normal == Vector3::UNIT_Z
+            !v.is_mpolygon
+                && v.normal == Vector3::UNIT_Z
                 && v.elevation == 0.
-                && v.is_solid
-                && !v.is_associative
-                && v.paths.iter().all(|p| p.boundary_handles.is_empty())
+                && ((!v.is_associative && v.paths.iter().all(|p| p.boundary_handles.is_empty()))
+                    || (in_place
+                        && super::associative::local_associative_hatch_boundaries(doc, c.handle)
+                            .is_some()))
         }
         _ => false,
     };
@@ -259,6 +279,10 @@ impl Change {
 
     pub(super) fn modifies_original(&self) -> Option<Handle> {
         (!matches!(self.action, Operation::Copy { .. })).then_some(self.handle)
+    }
+
+    pub(super) fn similarity(&self) -> Option<super::associative::Similarity> {
+        self.action.similarity()
     }
 
     pub(super) fn legacy(&self) -> bool {
@@ -298,7 +322,15 @@ impl Change {
         };
         let old = doc.get_entity(self.handle).ok_or("missing source")?;
         let mut next = old.clone();
-        next.apply_transform(&matrix);
+        if matches!(old, EntityType::Hatch(_)) {
+            let translation = match self.action {
+                MoveInsert { delta, .. } | Move { delta, .. } | Copy { delta, .. } => Some(delta),
+                _ => None,
+            };
+            super::associative::apply_hatch_transform(old, &mut next, translation, &matrix);
+        } else {
+            next.apply_transform(&matrix);
+        }
         if let (EntityType::Spline(a), EntityType::Spline(b)) = (old, &next) {
             if !crate::writeback::same_spline_shape(a, b, |p| matrix.apply(p)) {
                 return Err("LOSSY_WRITE_REFUSED: transformed spline control net mismatch".into());

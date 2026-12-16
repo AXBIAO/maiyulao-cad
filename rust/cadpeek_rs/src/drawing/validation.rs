@@ -185,14 +185,18 @@ pub(super) fn verify(doc: &CadDocument, read: &CadDocument) -> Result<(), String
             let b = read
                 .get_entity(h)
                 .ok_or_else(|| format!("Missing entity {h}"))?;
+            fn lt(s: &str) -> &str {
+                if s.is_empty() {
+                    "ByLayer"
+                } else {
+                    s
+                }
+            }
             if b.common().owner_handle != other.handle
                 || a.common().layer != b.common().layer
                 || a.common().line_weight != b.common().line_weight
                 || a.common().color != b.common().color
-                || !a
-                    .common()
-                    .linetype
-                    .eq_ignore_ascii_case(&b.common().linetype)
+                || !lt(&a.common().linetype).eq_ignore_ascii_case(lt(&b.common().linetype))
                 || !same_geometry(doc, read, a, b)
             {
                 return Err(format!(

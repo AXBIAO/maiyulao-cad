@@ -77,6 +77,12 @@ fn facts(e: &EntityType) -> Value {
             v["to"] = json!([l.end.x, l.end.y, l.end.z]);
         }
         EntityType::Dimension(d) => v["measurement"] = json!(d.measurement()),
+        EntityType::Hatch(h) => {
+            v["associative"] = json!(h.is_associative);
+            if let Some(area) = h.area().filter(|a| a.is_finite()) {
+                v["area"] = json!(area);
+            }
+        }
         _ => {}
     }
     v

@@ -1,4 +1,5 @@
 //! Model-space drawing commands shared by CLI, MCP and PyO3.
+mod associative;
 mod attributes;
 mod batch;
 mod curves;

@@ -54,9 +54,10 @@ pub fn suggest_links(file: &str, key: &str, layout: &str, filters: bool) -> Resu
         let _budget = crate::memory_budget::reserve("link preview", estimate)?;
         let mut preview = (**doc).clone();
         let mut batch = Batch::new();
-        let checked = batch
-            .run(&mut preview, vec![bind.clone()], true)
-            .and_then(|_| crate::writeback::check_references(doc, &batch.deleted, &batch.modified));
+        let checked = batch.run(&mut preview, vec![bind.clone()], true).and_then(|_| {
+            let empty = std::collections::HashSet::new();
+            crate::writeback::check_references(doc, &batch.deleted, &batch.modified, &empty)
+        });
         match checked {
             Ok(()) => {
                 result["status"] = json!("review_required");

@@ -139,14 +139,16 @@ pub(crate) fn check_references(
     doc: &CadDocument,
     deleted: &HashSet<Handle>,
     modified: &HashSet<Handle>,
+    propagated_hatches: &HashSet<Handle>,
 ) -> Result<(), String> {
-    if modified.is_empty() {
+    if modified.is_empty() && deleted.is_empty() {
         return Ok(());
     }
     visit(doc, deleted, modified, |owner, target, kind| {
-        if deleted.contains(&target)
-            || (modified.contains(&target) && blocks_modification(doc, owner, kind))
-        {
+        let blocked_mod = modified.contains(&target)
+            && blocks_modification(doc, owner, kind)
+            && !(kind == "HATCH boundary" && propagated_hatches.contains(&owner));
+        if deleted.contains(&target) || blocked_mod {
             return Err(format!(
                 "LOSSY_WRITE_REFUSED: {kind} reference from {owner} to {target} would be invalidated"
             ));

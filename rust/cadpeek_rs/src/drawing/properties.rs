@@ -102,7 +102,12 @@ pub(super) fn apply(
         c.color_name = None;
     }
     if let Some(name) = lt {
-        c.linetype = line_type(doc, &name)?;
+        let resolved = line_type(doc, &name)?;
+        c.linetype = if resolved == "ByLayer" {
+            String::new()
+        } else {
+            resolved
+        };
         c.linetype_handle = None;
     }
     Ok(())

@@ -21,6 +21,9 @@ pub(super) struct Batch {
     created: Vec<(usize, String, Option<String>, Handle)>,
     pub modified: HashSet<Handle>,
     pub deleted: HashSet<Handle>,
+    pub similarities: HashMap<Handle, super::associative::Similarity>,
+    touch_counts: HashMap<Handle, usize>,
+    pub propagated_hatches: HashMap<Handle, super::associative::Similarity>,
     pub changes: Vec<Value>,
     pub actions: Vec<Change>,
     pub associations_updated: bool,
@@ -103,6 +106,15 @@ impl Batch {
             return Err(format!("invalid or duplicate id {id}"));
         }
         Ok(())
+    }
+    pub(super) fn touch_count(&self, h: Handle) -> usize {
+        self.touch_counts.get(&h).copied().unwrap_or(0)
+    }
+    fn record_non_similarity_touches(&mut self, before: &HashSet<Handle>, outputs: &[Handle]) {
+        for &h in self.modified.difference(before).chain(outputs.iter()) {
+            *self.touch_counts.entry(h).or_insert(0) += 1;
+            self.similarities.remove(&h);
+        }
     }
     pub fn entities(&self, doc: &CadDocument) -> Value {
         self.created.iter().filter_map(|(i,kind,id,h)|{
@@ -288,7 +300,9 @@ impl Batch {
                 }
                 let (mut change, outputs, existing) =
                     if matches!(raw["op"].as_str(), Some("bind_parameter" | "set_parameter")) {
+                        let before_mod = self.modified.clone();
                         let (receipt, h) = super::parameters::apply(doc, self, raw)?;
+                        self.record_non_similarity_touches(&before_mod, &[h]);
                         (receipt, vec![h], 1)
                     } else if matches!(
                         raw["op"].as_str(),
@@ -305,7 +319,10 @@ impl Batch {
                                 | "array"
                         )
                     ) {
-                        derive::apply(doc, self, raw)?
+                        let before_mod = self.modified.clone();
+                        let (receipt, out, ex) = derive::apply(doc, self, raw)?;
+                        self.record_non_similarity_touches(&before_mod, &out);
+                        (receipt, out, ex)
                     } else {
                         let op: Operation =
                             serde_json::from_value(raw).map_err(|e| e.to_string())?;
@@ -315,6 +332,12 @@ impl Batch {
                         }
                         if let Some(h) = action.modifies_original() {
                             self.modified.insert(h);
+                            *self.touch_counts.entry(h).or_insert(0) += 1;
+                            if let Some(sim) = action.similarity() {
+                                self.similarities.insert(h, sim);
+                            } else {
+                                self.similarities.remove(&h);
+                            }
                         }
                         let result = action.apply(doc)?;
                         let h = result

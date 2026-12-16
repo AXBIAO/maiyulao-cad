@@ -40,6 +40,10 @@ pub(super) fn near(a: Vector3, b: Vector3) -> bool {
     close(a.x, b.x) && close(a.y, b.y) && close(a.z, b.z)
 }
 
+fn near2(a: acadrust::Vector2, b: acadrust::Vector2) -> bool {
+    close(a.x, b.x) && close(a.y, b.y)
+}
+
 fn paired<T>(a: &[T], b: &[T], same: impl Fn(&T, &T) -> bool) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same(x, y))
 }
@@ -61,24 +65,41 @@ pub(crate) fn same_spline_shape(
 }
 
 fn same_edge(a: &BoundaryEdge, b: &BoundaryEdge) -> bool {
-    // DXF stores degrees, while the in-memory arc parameters use radians.
+    // DXF stores degrees and ASCII decimal coordinates, while the in-memory
+    // parameters use binary f64 radians and coordinates.
     match (a, b) {
+        (BoundaryEdge::Line(x), BoundaryEdge::Line(y)) => {
+            near2(x.start, y.start) && near2(x.end, y.end)
+        }
         (BoundaryEdge::CircularArc(x), BoundaryEdge::CircularArc(y)) => {
-            x.center == y.center
+            near2(x.center, y.center)
                 && x.counter_clockwise == y.counter_clockwise
                 && close(x.radius, y.radius)
                 && close(x.start_angle, y.start_angle)
                 && close(x.end_angle, y.end_angle)
         }
         (BoundaryEdge::EllipticArc(x), BoundaryEdge::EllipticArc(y)) => {
-            x.center == y.center
+            near2(x.center, y.center)
                 && x.counter_clockwise == y.counter_clockwise
-                && x.major_axis_endpoint == y.major_axis_endpoint
+                && near2(x.major_axis_endpoint, y.major_axis_endpoint)
                 && close(x.minor_axis_ratio, y.minor_axis_ratio)
                 && close(x.start_angle, y.start_angle)
                 && close(x.end_angle, y.end_angle)
         }
-        _ => a == b,
+        (BoundaryEdge::Polyline(x), BoundaryEdge::Polyline(y)) => {
+            x.is_closed == y.is_closed && paired(&x.vertices, &y.vertices, |u, v| near(*u, *v))
+        }
+        (BoundaryEdge::Spline(x), BoundaryEdge::Spline(y)) => {
+            x.degree == y.degree
+                && x.rational == y.rational
+                && x.periodic == y.periodic
+                && paired(&x.knots, &y.knots, |u, v| close(*u, *v))
+                && paired(&x.control_points, &y.control_points, |u, v| near(*u, *v))
+                && paired(&x.fit_points, &y.fit_points, |u, v| near2(*u, *v))
+                && near2(x.start_tangent, y.start_tangent)
+                && near2(x.end_tangent, y.end_tangent)
+        }
+        _ => false,
     }
 }
 
@@ -114,6 +135,17 @@ pub(crate) fn same_review(a: &EntityType, b: &EntityType) -> bool {
     }
 }
 
+/// `acadrust::EntityCommon::has_linetype` treats `""` and `"ByLayer"` as the
+/// exact two representations of the default ByLayer linetype, omitting DXF
+/// group code 6 and writing DWG `linetype_flags = 0b00` for both.
+fn canonical_linetype(s: &str) -> &str {
+    if s == "ByLayer" {
+        ""
+    } else {
+        s
+    }
+}
+
 pub(crate) fn same_common(a: &EntityCommon, b: &EntityCommon) -> bool {
     a.handle == b.handle
         && a.owner_handle == b.owner_handle
@@ -123,7 +155,7 @@ pub(crate) fn same_common(a: &EntityCommon, b: &EntityCommon) -> bool {
         && a.line_weight == b.line_weight
         && a.invisible == b.invisible
         && a.transparency == b.transparency
-        && a.linetype == b.linetype
+        && canonical_linetype(&a.linetype) == canonical_linetype(&b.linetype)
         && close(a.linetype_scale, b.linetype_scale)
         && a.material_handle == b.material_handle
         && a.xdictionary_handle == b.xdictionary_handle
@@ -668,5 +700,17 @@ mod tests {
         );
         assert_eq!(fs::read(target).unwrap(), b"existing");
         assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn explicit_bylayer_linetype_matches_omitted_default_without_hiding_real_changes() {
+        let mut a = EntityCommon::new();
+        let mut b = EntityCommon::new();
+        a.linetype = "ByLayer".into();
+        assert!(same_common(&a, &b));
+        b.linetype = "ByBlock".into();
+        assert!(!same_common(&a, &b));
+        b.linetype = "Continuous".into();
+        assert!(!same_common(&a, &b));
     }
 }

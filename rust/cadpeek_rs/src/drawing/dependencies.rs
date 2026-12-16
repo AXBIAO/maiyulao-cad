@@ -47,6 +47,36 @@ pub fn dependencies(file: &str, key: &str, layout: &str, filters: bool) -> Resul
     let mut incoming = Vec::new();
     let mut outgoing = Vec::new();
     let mut blocker = super::transforms::validate_transform(doc, e).err();
+    let needs_hatch_index = matches!(e, acadrust::EntityType::Hatch(_))
+        || links.iter().any(|(from, to, kind)| {
+            kind == "HATCH boundary"
+                || (kind == "reactor"
+                    && (*from == h || *to == h)
+                    && matches!(
+                        doc.get_entity(if *from == h { *to } else { *from }),
+                        Some(acadrust::EntityType::Hatch(_))
+                    ))
+        });
+    let hatch_index = if needs_hatch_index {
+        Some(super::associative::AssociativeHatchIndex::build(doc)?)
+    } else {
+        None
+    };
+    if let (acadrust::EntityType::Hatch(hatch), Some(idx)) = (e, hatch_index.as_ref()) {
+        if hatch.is_associative || hatch.paths.iter().any(|p| !p.boundary_handles.is_empty()) {
+            if let Some(boundaries) = idx.verified_boundaries(doc, h) {
+                blocker.get_or_insert_with(|| {
+                    format!(
+                        "associative HATCH {:X} follows boundary handles [{}]",
+                        h.value(),
+                        super::associative::format_handles(&boundaries)
+                    )
+                });
+            } else {
+                blocker.get_or_insert_with(|| "unsupported XY entity or incorrect etype".into());
+            }
+        }
+    }
     for (from, to, kind) in links {
         let other = if from == h { to } else { from };
         let mut row = json!({"handle_hex":hex(other),"kind":kind});
@@ -65,7 +95,47 @@ pub fn dependencies(file: &str, key: &str, layout: &str, filters: bool) -> Resul
         if kind == "parameter" {
             super::parameters::describe_link(doc, from, to, &mut row);
         }
-        if to == h && (kind == "parameter" || references::blocks_modification(doc, from, &kind)) {
+        if to == h && kind == "HATCH boundary" {
+            if let Some(boundaries) = hatch_index
+                .as_ref()
+                .and_then(|idx| idx.verified_boundaries(doc, from))
+            {
+                row["associative"] = json!(true);
+                row["boundary_handles"] =
+                    json!(boundaries.iter().copied().map(hex).collect::<Vec<_>>());
+                if boundaries.len() > 1 {
+                    blocker.get_or_insert_with(|| {
+                        format!(
+                            "co-transform all HATCH {:X} boundary handles [{}]",
+                            from.value(),
+                            super::associative::format_handles(&boundaries)
+                        )
+                    });
+                }
+            } else {
+                blocker.get_or_insert_with(|| format!("incoming {kind} from {}", hex(from)));
+            }
+        } else if from == h
+            && kind == "reactor"
+            && matches!(doc.get_entity(to), Some(acadrust::EntityType::Hatch(_)))
+        {
+            let reciprocal = hatch_index
+                .as_ref()
+                .and_then(|idx| idx.verified_boundaries(doc, to))
+                .is_some_and(|b| b.contains(&h));
+            if !reciprocal {
+                blocker.get_or_insert_with(|| {
+                    format!(
+                        "protected reactor {:X} (HATCH) on {:X}; query --dependencies {:X}",
+                        to.value(),
+                        h.value(),
+                        h.value()
+                    )
+                });
+            }
+        } else if to == h
+            && (kind == "parameter" || references::blocks_modification(doc, from, &kind))
+        {
             blocker.get_or_insert_with(|| format!("incoming {kind} from {}", hex(from)));
         }
         if from == h {

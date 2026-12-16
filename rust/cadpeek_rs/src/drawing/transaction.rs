@@ -76,8 +76,10 @@ pub fn edit(file: &str, spec: &Value, out: &str) -> Result<Value, String> {
     check_cancelled()?;
     let mut batch = Batch::new();
     batch.run(&mut working, request.operations, true)?;
+    super::associative::reconcile_and_propagate(original, &mut working, &mut batch)?;
+    let propagated_hatches: HashSet<_> = batch.propagated_hatches.keys().copied().collect();
     // Check against the untouched source, after resolving all intra-batch aliases.
-    writeback::check_references(original, &batch.deleted, &batch.modified)?;
+    writeback::check_references(original, &batch.deleted, &batch.modified, &propagated_hatches)?;
     // The document clone shares immutable entity images. A write to an
     // unrelated entity (including a COPY source) would detach that image.
     for entity in original.entities() {
@@ -129,6 +131,7 @@ pub fn edit(file: &str, spec: &Value, out: &str) -> Result<Value, String> {
         for op in &batch.actions {
             op.verify(read)?;
         }
+        super::associative::verify_readback(original, read, &batch)?;
         impact = super::evidence::verify(original, &working, read, &batch, &request.assertions)?;
         Ok(())
     })?;
