@@ -473,6 +473,9 @@ pub(super) fn stitch(
         // qualify, never independent closed contours in the same bbox.
         let partition = precision.as_ref().filter(|_| spline_only);
         for cyc in &mut stitched_local {
+            if !line_faces && !step_trunc && reasons.is_empty() && !gap_tol_opt.is_some_and(|g| g > 0.) {
+                super::spline_nodes::integrate_walk(scene, cyc, [cluster_ox, cluster_oy]);
+            }
             if cyc.exact_area.is_some() && cyc.origins.cluster.is_none()
                 && cyc.origins.edges.len() == cyc.pts.len()
                 && partition.is_some_and(|p| cyc.origins.edges.iter().all(|(_, s)| p.keys.contains(&s.chord)))

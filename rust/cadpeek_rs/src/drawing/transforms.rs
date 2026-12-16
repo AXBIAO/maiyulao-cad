@@ -222,6 +222,11 @@ impl Change {
         let old = doc.get_entity(self.handle).ok_or("missing source")?;
         let mut next = old.clone();
         next.apply_transform(&matrix);
+        if let (EntityType::Spline(a), EntityType::Spline(b)) = (old, &next) {
+            if !crate::writeback::same_spline_shape(a, b, |p| matrix.apply(p)) {
+                return Err("LOSSY_WRITE_REFUSED: transformed spline control net mismatch".into());
+            }
+        }
         if let Scale { factor, .. } = self.action {
             // The pinned reader's transform updates the planar geometry only.
             // Derive from the source so a future upstream fix cannot double-scale.

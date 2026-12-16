@@ -31,7 +31,7 @@ pub use sections::SplineSection;
 pub use crossings::{ArcCrossing, ArcLens};
 
 use kurbo::{
-    CubicBez, Line, ParamCurve, ParamCurveArclen, ParamCurveExtrema, ParamCurveNearest, PathEl,
+    CubicBez, Line, ParamCurve, ParamCurveArclen, ParamCurveArea, ParamCurveExtrema, ParamCurveNearest, PathEl,
     PathSeg, Point, QuadBez, Shape,
 };
 use polycool::Poly;
@@ -119,6 +119,8 @@ pub enum FitBoundary {
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct SplineMap {
     pub basis: SplineBasis,
+    #[serde(skip)]
+    integral: Option<f64>,
     /// Untranslated controls for metric evaluation when placement loses precision.
     #[serde(skip)]
     pub metric_controls: Option<Box<[[f64; 4]]>>,
@@ -144,6 +146,12 @@ pub struct SplineInterval {
 }
 
 impl SplineMap {
+    /// Green integral of the continuous part closed by its end-to-start
+    /// chord. Topology must establish coverage before consuming this value.
+    pub fn signed_chord_area(&self) -> Option<f64> {
+        self.integral.filter(|a| a.is_finite() && self.metric_error.is_none())
+    }
+
     pub fn heap_bytes(&self) -> usize {
         self.spans.capacity() * std::mem::size_of::<SplineSpan>()
             + self.metric_controls.as_deref().map_or(0, std::mem::size_of_val)
@@ -205,11 +213,18 @@ pub struct SplineTrace {
     display_only: bool,
     contour_tol: f64,
     basis: SplineBasis,
+    integral_origin: Point,
+    integral_end: Point,
 }
 
 /// Projected Bézier controls in traversal order. Each entry is (x,y,z,w), with
 /// weights normalized per span. Used for revision checks and spatial provenance.
 pub type SplineControls = Vec<Vec<[f64; 4]>>;
+
+/// A pen-up knot break never creates a closing stroke between parts.
+pub fn spline_closed(sp: &Spline, parts: usize) -> bool {
+    parts == 1 && (sp.flags.closed || sp.flags.periodic)
+}
 
 type CurveResult<T> = Result<T, &'static str>;
 
@@ -239,11 +254,14 @@ impl SplineTrace {
     }
 
     fn start(&mut self, point: Vector3) -> CurveResult<()> {
+        self.integral_origin = xy(point);
+        self.integral_end = xy(point);
         self.parts.push(SplinePart {
             points: Vec::new(),
             length_xy: 0.0,
             parameters: SplineMap {
                 basis: self.basis,
+                integral: (!self.display_only).then_some(0.),
                 part_index: self.parts.len(),
                 ..Default::default()
             },
@@ -464,7 +482,14 @@ impl SplineTrace {
         if split || self.parts.is_empty() {
             self.start(first.0)?;
         }
-        let map = &mut self.parts.last_mut().unwrap().parameters;
+        let part = self.parts.last_mut().unwrap();
+        let map = &mut part.parameters;
+        let a = xy(first.0);
+        let b = xy(controls[controls.len()-1].0);
+        if self.integral_end != a {
+            map.integral = None;
+        }
+        self.integral_end = b;
         if !self.metric_only && !self.display_only {
             map.spans.push(SplineSpan {
                 index,
@@ -478,11 +503,30 @@ impl SplineTrace {
                 .iter()
                 .any(|p| p.1 != first.1 || p.0.z != first.0.z)
         {
-            if !self.metric_only && !self.display_only && controls.len() <= 4 {
+            let previous = part.length_xy;
+            let verified = if !self.display_only && controls.len() <= 4 {
                 let net = controls.iter().map(|p| [p.0.x, p.0.y, p.1]).collect();
-                map.spans.last_mut().unwrap().geometry = SpanGeometry::Weighted(net);
+                let span = SplineSpan {
+                    index, domain, first_chord: map.ends.len(), geometry: SpanGeometry::Weighted(net),
+                };
+                let metrics = span.measure_piece(0., 1.);
+                if !self.metric_only {
+                    *map.spans.last_mut().unwrap() = span;
+                }
+                metrics
+            } else { None };
+            // Keep subdivision and its limits unchanged. Only replace the
+            // chord/polygon estimate when both quadratures agreed.
+            self.rational(controls, 0, 0.0, [0., 1.])?;
+            let part = self.parts.last_mut().unwrap();
+            if let Some((_, delta, length)) = verified {
+                part.length_xy = previous + length;
+                let o = self.integral_origin;
+                part.parameters.integral = part.parameters.integral.map(|v| v + delta + (a-o).cross(b-o)*0.5);
+            } else {
+                part.parameters.integral = None;
             }
-            return self.rational(controls, 0, 0.0, [0., 1.]);
+            return Ok(());
         }
         let scale = controls
             .windows(2)
@@ -500,6 +544,10 @@ impl SplineTrace {
             [a, b, c, d] => PathSeg::Cubic(CubicBez::new(xy(a.0), xy(b.0), xy(c.0), xy(d.0))),
             _ => unreachable!(),
         };
+        if let Some(sum) = &mut map.integral {
+            // With the first point as origin, the closing chord contributes zero.
+            *sum += (kurbo::Affine::translate(-self.integral_origin.to_vec2()) * seg).signed_area();
+        }
         if self.metric_only {
             return self.polynomial(seg, first.0.z, scale);
         }
@@ -665,6 +713,7 @@ fn attach_metrics(
     }
     for ((part, local), net) in trace.parts.iter_mut().zip(metric.parts).zip(nets) {
         part.length_xy = local.length_xy;
+        part.parameters.integral = local.parameters.integral;
         part.parameters.metric_controls = Some(net.into_boxed_slice());
     }
     Ok(())

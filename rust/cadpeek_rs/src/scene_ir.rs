@@ -1646,6 +1646,23 @@ pub struct BlockInstanceRow {
     pub referenced_document_id: Option<usize>,
     /// Complete placement path, including this INSERT and its array cell.
     pub insert_handle_path: Arc<[String]>,
+    #[serde(flatten)]
+    definition: Arc<InsertFields>,
+    pub x: f64,
+    pub y: f64,
+    pub scale_x: f64,
+    pub scale_y: f64,
+    pub rotation_deg: f64,
+    pub minsert_row: u16,
+    pub minsert_col: u16,
+    pub bbox: [f64; 4],
+    pub attribs: Arc<BTreeMap<String, String>>,
+}
+
+/// Immutable within one expansion, including its inherited layer and space.
+/// Never key this by block name: the same definition can have many owners.
+#[derive(Debug, Serialize)]
+pub struct InsertFields {
     pub handle: u64,
     pub handle_hex: String,
     pub block_name: String,
@@ -1657,15 +1674,13 @@ pub struct BlockInstanceRow {
     pub is_dynamic_block: bool,
     pub layer: String,
     pub space: String,
-    pub x: f64,
-    pub y: f64,
-    pub scale_x: f64,
-    pub scale_y: f64,
-    pub rotation_deg: f64,
-    pub minsert_row: u16,
-    pub minsert_col: u16,
-    pub bbox: [f64; 4],
-    pub attribs: Arc<BTreeMap<String, String>>,
+}
+
+impl std::ops::Deref for BlockInstanceRow {
+    type Target = InsertFields;
+    fn deref(&self) -> &Self::Target {
+        &self.definition
+    }
 }
 
 /// Directed fractions within a source sample. A refined spline edge is sampled
@@ -2642,11 +2657,15 @@ fn estimate_scene_bytes(scene: &NormalizedScene) -> usize {
                     + v.capacity() * std::mem::size_of::<PolyCurveSeg>()
             });
     }
+    let mut insert_fields = rustc_hash::FxHashSet::default();
     for b in &scene.block_instances {
-        bytes += b.handle_hex.capacity() + b.block_name.capacity() + b.raw_block_name.capacity()
-            + path_bytes(&b.insert_handle_path)
-            + b.canonical_block.as_ref().map_or(0, String::capacity)
-            + b.layer.capacity() + b.space.capacity()
+        if Arc::strong_count(&b.definition) == 1 || insert_fields.insert(Arc::as_ptr(&b.definition)) {
+            bytes += std::mem::size_of::<InsertFields>() + 2 * std::mem::size_of::<usize>()
+                + b.handle_hex.capacity() + b.block_name.capacity() + b.raw_block_name.capacity()
+                + b.canonical_block.as_ref().map_or(0, String::capacity)
+                + b.layer.capacity() + b.space.capacity();
+        }
+        bytes += path_bytes(&b.insert_handle_path)
             + if attributes.insert(Arc::as_ptr(&b.attribs)) {
                 2 * std::mem::size_of::<usize>() + std::mem::size_of_val(b.attribs.as_ref())
                     + b.attribs.iter().map(|(k,v)| k.capacity() + v.capacity() + 80).sum::<usize>()
@@ -3595,7 +3614,7 @@ impl<'a> BuildCtx<'a> {
                     }
                 };
                 let split = trace.parts.len() > 1;
-                let closed = !split && (sp.flags.closed || sp.flags.periodic);
+                let closed = crate::curves::spline_closed(sp, trace.parts.len());
                 let mut bounds: Option<[f64; 4]> = None;
                 for part in trace.parts {
                     if let Some(reason) = part.parameters.metric_error {
@@ -3620,7 +3639,10 @@ impl<'a> BuildCtx<'a> {
                         };
                         length += (b[0] - a[0]).hypot(b[1] - a[1]);
                     }
-                    let area = if closed { contour_signed_area(&pts).abs() } else { 0.0 };
+                    let area = if closed {
+                        part.parameters.signed_chord_area()
+                            .unwrap_or_else(|| contour_signed_area(&pts)).abs()
+                    } else { 0.0 };
                     self.push_entity(
                         SceneEntity {
                             handle,
@@ -4934,7 +4956,17 @@ impl<'a> BuildCtx<'a> {
         let mut next_clips = clips.to_vec();
         let local_clip = self.xclip.get(ins);
         let handle = ins.common.handle.value();
-        let handle_hex = format!("{:X}", handle);
+        let (block_name, is_dynamic_block) = crate::resolve_effective_block_name_rs(self.doc, ins);
+        let definition = Arc::new(InsertFields {
+            handle,
+            handle_hex: format!("{handle:X}"),
+            canonical_block: (is_dynamic_block || block_name != ins.block_name).then(|| block_name.clone()),
+            block_name,
+            raw_block_name: ins.block_name.clone(),
+            is_dynamic_block,
+            layer: eff_layer.to_string(),
+            space: space.to_string(),
+        });
         let mut overall_bb: Option<[f64; 4]> = None;
 
         // MINSERT cells share the same child document and draw order.
@@ -5136,25 +5168,11 @@ impl<'a> BuildCtx<'a> {
             let sx = sub_mat.a.hypot(sub_mat.c);
             let sy = sub_mat.b.hypot(sub_mat.d);
             let signed_sx = if sub_mat.is_mirrored() { -sx } else { sx };
-            let (effective_block_name, is_dyn) =
-                crate::resolve_effective_block_name_rs(self.doc, ins);
-            let canon_blk = if is_dyn || effective_block_name != ins.block_name {
-                Some(effective_block_name.clone())
-            } else {
-                None
-            };
             self.block_instances.push(BlockInstanceRow {
                 source_document_id: self.source_document_id,
                 referenced_document_id,
                 insert_handle_path: self.insert_handle_stack.clone(),
-                handle,
-                handle_hex: handle_hex.clone(),
-                block_name: effective_block_name,
-                canonical_block: canon_blk,
-                raw_block_name: ins.block_name.clone(),
-                is_dynamic_block: is_dyn,
-                layer: eff_layer.to_string(),
-                space: space.to_string(),
+                definition: Arc::clone(&definition),
                 x: wx,
                 y: wy,
                 scale_x: signed_sx,
@@ -11313,10 +11331,15 @@ fn collect_scene_area_inputs<'a>(
                         ent.etype.as_str(),
                         "CIRCLE" | "ELLIPSE" | "LWPOLYLINE" | "POLYLINE"
                     );
+                    // Map controls are in placed coordinates; viewport rows
+                    // already store their areas and lengths in model units.
+                    let spline_area = ent.spline_map.as_deref().and_then(|m| m.signed_chord_area())
+                        .map(|a| if ent.closed { ent.area } else { a.abs() });
                     let exact_area = is_analytic
                         .then_some(ent.area)
+                        .or(spline_area)
                         .filter(|a| a.is_finite() && *a > 0.0);
-                    let exact_perim = is_analytic
+                    let exact_perim = (is_analytic || spline_area.is_some())
                         .then_some(ent.length)
                         .filter(|l| l.is_finite() && *l > 0.0);
                     let exact_bbox = is_analytic.then_some(ent.bbox);
@@ -14451,6 +14474,7 @@ mod tests {
         let mut cells = std::collections::HashSet::new();
         for b in &scene.block_instances {
             assert!(Shared::ptr_eq(&b.attribs, &r2c3.attribs));
+            assert!(Shared::ptr_eq(&b.definition, &r2c3.definition));
             assert!(cells.insert(b.insert_handle_path.as_ptr()));
             let (i, entity) = scene.entities.iter().enumerate().find(|(_, e)| {
                 e.etype == "LINE" && Shared::ptr_eq(&e.insert_handle_path, &b.insert_handle_path)

@@ -220,7 +220,8 @@ impl Definitions {
 
 #[derive(Default)]
 pub(super) struct SpatialBytes {
-    placement: Option<*const [f64; 16]>,
+    placement: Option<*const Placement>,
+    basis: Option<*const [f64; 16]>,
     definitions: HashSet<*const NativeSpline>,
     shared: HashSet<*const Geometry>,
     last: Option<*const Geometry>,
@@ -229,30 +230,56 @@ pub(super) struct SpatialBytes {
 #[derive(Clone, Debug, Serialize)]
 pub struct SpatialSource {
     /// Row-major, including the scene's optional XY rotation. None is identity.
-    pub placement: Option<Arc<[f64; 16]>>,
+    pub placement: Option<Arc<Placement>>,
     pub geometry: Arc<Geometry>,
 }
 
-/// Leaves of one INSERT usually arrive together. Retain only the most recent
-/// placement so a drawing full of unique transforms needs no extra index.
+/// Cells of an array differ by translation. Keep the remaining matrix bits
+/// unchanged, including reflections, shear, OCS axes and signed zero.
+#[derive(Clone, Debug)]
+pub struct Placement {
+    basis: Option<Arc<[f64; 16]>>,
+    origin: [f64; 3],
+}
+
+impl Placement {
+    pub fn matrix(&self) -> Mat4 {
+        let mut m = self.basis.as_deref().copied().unwrap_or(Mat4::IDENTITY.0);
+        [m[3], m[7], m[11]] = self.origin;
+        Mat4(m)
+    }
+}
+
+impl Serialize for Placement {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.matrix().0.serialize(serializer)
+    }
+}
+
+/// Keep only the last placement; unique transforms need no lookup table.
 #[derive(Default)]
-pub(super) struct Placements(Option<Arc<[f64; 16]>>);
+pub(super) struct Placements(Option<Arc<Placement>>);
 
 impl Placements {
-    fn share(&mut self, m: Mat4) -> Option<Arc<[f64; 16]>> {
+    fn share(&mut self, m: Mat4) -> Option<Arc<Placement>> {
         if m == Mat4::IDENTITY {
             return None;
         }
-        if let Some(last) = &self.0 {
-            if last
-                .iter()
-                .zip(&m.0)
-                .all(|(a, b)| a.to_bits() == b.to_bits())
-            {
+        let mut linear = m.0;
+        let origin = [linear[3], linear[7], linear[11]];
+        [linear[3], linear[7], linear[11]] = [0.; 3];
+        let same = |a: &[f64; 16]| a.iter().zip(linear).all(|(x,y)| x.to_bits() == y.to_bits());
+        let basis = if let Some(last) = self.0.as_ref().filter(|p| {
+            same(p.basis.as_deref().unwrap_or(&Mat4::IDENTITY.0))
+        }) {
+            if last.origin.map(f64::to_bits) == origin.map(f64::to_bits) {
                 return Some(Arc::clone(last));
             }
-        }
-        let placement = Arc::new(m.0);
+            last.basis.clone()
+        } else {
+            (!same(&Mat4::IDENTITY.0)).then(|| Arc::new(linear))
+        };
+        let placement = Arc::new(Placement { basis, origin });
         self.0 = Some(Arc::clone(&placement));
         Some(placement)
     }
@@ -420,11 +447,7 @@ impl SpatialSource {
     }
 
     pub fn matrix(&self) -> Mat4 {
-        self.placement
-            .as_deref()
-            .copied()
-            .map(Mat4)
-            .unwrap_or_default()
+        self.placement.as_deref().map(Placement::matrix).unwrap_or_default()
     }
 
     pub fn line(&self) -> Option<[Point; 2]> {
@@ -540,7 +563,10 @@ impl SpatialSource {
             if seen.placement.replace(ptr) == Some(ptr) {
                 0
             } else {
-                size_of_val(&**m) + counters
+                size_of_val(&**m) + counters + m.basis.as_ref().map_or(0, |basis| {
+                    let ptr = Arc::as_ptr(basis);
+                    if seen.basis.replace(ptr) == Some(ptr) { 0 } else { size_of_val(&**basis) + counters }
+                })
             }
         });
         let addr = Arc::as_ptr(&self.geometry);
@@ -629,7 +655,7 @@ mod tests {
         assert_eq!(other.line().unwrap()[1][0], 8.);
         assert_eq!(repeated.line().unwrap()[1][0], 4.);
         let mut bytes = SpatialBytes::default();
-        let matrix = size_of::<[f64; 16]>() + 2 * size_of::<usize>();
+        let matrix = size_of::<Placement>() + 2 * size_of::<usize>();
         let geometry = size_of::<Geometry>() + 2 * size_of::<usize>();
         assert_eq!(first.bytes(&mut bytes), geometry + matrix);
         assert_eq!(other.bytes(&mut bytes), geometry);
@@ -775,8 +801,16 @@ mod tests {
         let first = a.bytes(&mut last);
         assert_eq!(
             first - b.bytes(&mut last),
-            size_of::<[f64; 16]>() + 2 * size_of::<usize>()
+            size_of::<Placement>() + 2 * size_of::<usize>()
         );
         assert_eq!(first, c.bytes(&mut last));
+        let affine = m.mul(&Mat4::scale(-2., 0.75, 3.)).mul(&Mat4::rotation_z(0.2));
+        let shifted = Mat4::translation(50., 20., 7.).mul(&affine);
+        let d = make(placements.share(affine));
+        let e = make(placements.share(shifted));
+        assert_eq!(e.matrix().0.map(f64::to_bits), shifted.0.map(f64::to_bits));
+        assert_eq!(serde_json::to_value(&e.placement).unwrap(), serde_json::json!(shifted.0));
+        assert_eq!(d.bytes(&mut last), first + size_of::<[f64; 16]>() + 2 * size_of::<usize>());
+        assert_eq!(e.bytes(&mut last), first);
     }
 }

@@ -1440,6 +1440,30 @@ def test_hatch_source_rings_and_clipped_perimeter(source_call, tmp_path):
     assert view["length_xy"] == pytest.approx((36 + 16) * 2)
 
 
+def test_viewport_integrates_only_intact_curves(source_call, tmp_path):
+    import math
+    import ezdxf
+
+    doc = ezdxf.new("R2013", units=4)
+    space = doc.modelspace()
+    space.add_open_spline([(0, 0), (2, 3), (4, 0)], degree=2).closed = True
+    space.add_circle((2, -2), 1)
+    vp = doc.layout("Layout1").add_viewport(
+        center=(50, 50), size=(20, 20), view_center_point=(2, 0), view_height=10)
+    vp.dxf.id = vp.dxf.status = 2
+    drawing = tmp_path / "projected.dxf"
+    doc.saveas(drawing)
+    for kind, area, length in [
+        ("SPLINE", 4, 4 + math.sqrt(52)/2 + 4/3*math.asinh(1.5)),
+        ("CIRCLE", math.pi, 2*math.pi),
+    ]:
+        row, = source_call("query", None, drawing=drawing, layout="Layout1", type=kind)["entities"]
+        measured = source_call("measure", row["source_ref"], drawing=drawing, layout="Layout1")
+        assert measured["method_xy"] == "placed_curve"
+        assert measured["length_xy"] == pytest.approx(2*length, rel=1e-10)
+        assert measured["area_xy"] == pytest.approx(4*area, rel=1e-10)
+
+
 def test_viewport_clipped_circle_outline_is_not_native_length(source_call, tmp_path):
     import math
     import ezdxf

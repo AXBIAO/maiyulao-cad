@@ -2430,12 +2430,40 @@ fn hash_curve_samples_canonical(
     hash_polyline_canonical_dn(&qpts, closed).1
 }
 
+#[derive(Default)]
+struct BlockDigests {
+    hashes: HashMap<String, u64>,
+    unresolved_curves: usize,
+}
+
+// Compare every normalized Bezier control, not a fixed set of display
+// stations. Reversing the entire traversal preserves the same geometry.
+fn spline_digest(controls: &crate::curves::SplineControls, q: impl Fn(f64) -> i64) -> u64 {
+    let directed = |reverse: bool| {
+        let mut h = xxhash_rust::xxh3::Xxh3::new();
+        for i in 0..controls.len() {
+            let part = &controls[if reverse { controls.len() - 1 - i } else { i }];
+            hash_i64(&mut h, part.len() as i64);
+            for j in 0..part.len() {
+                let [x, y, z, weight] = part[if reverse { part.len() - 1 - j } else { j }];
+                for v in [x, y, z] {
+                    hash_i64(&mut h, q(v));
+                }
+                // Weights are dimensionless and normalized per span.
+                hash_i64(&mut h, (weight * 1e14).round() as i64);
+            }
+        }
+        h.digest()
+    };
+    directed(false).min(directed(true))
+}
+
 fn hash_entity_local_content(
     doc: &CadDocument,
     decode_ctx: &crate::decode_ctx::DocDecodeCtx,
     e: &EntityType,
     layer_states: &HashMap<String, crate::LayerState>,
-    cache: &mut HashMap<String, u64>,
+    cache: &mut BlockDigests,
     stack: &mut Vec<String>,
     q_step: f64,
 ) -> u64 {
@@ -2519,9 +2547,13 @@ fn hash_entity_local_content(
             hash_bytes(&mut h, &ph.to_le_bytes());
         }
         EntityType::Spline(sp) => {
-            let pts = crate::eval_spline_2d(sp);
-            let sh = hash_curve_samples_canonical(&pts, sp.flags.closed, &q);
-            hash_bytes(&mut h, &sh.to_le_bytes());
+            if let Ok(controls) = crate::curves::spline_controls(sp, std::convert::identity) {
+                hash_i64(&mut h, if sp.control_points.is_empty() { 3 } else { sp.degree.into() });
+                hash_i64(&mut h, crate::curves::spline_closed(sp, controls.len()).into());
+                hash_bytes(&mut h, &spline_digest(&controls, q).to_le_bytes());
+            } else {
+                cache.unresolved_curves += 1;
+            }
         }
         EntityType::Ellipse(el) => {
             let (pts, closed) = sample_ellipse_wcs_2d(el, 16);
@@ -2716,11 +2748,11 @@ fn compute_block_hash_rec(
     decode_ctx: &crate::decode_ctx::DocDecodeCtx,
     block_name: &str,
     layer_states: &HashMap<String, crate::LayerState>,
-    cache: &mut HashMap<String, u64>,
+    cache: &mut BlockDigests,
     stack: &mut Vec<String>,
     q_step: f64,
 ) -> u64 {
-    if let Some(&cached) = cache.get(block_name) {
+    if let Some(&cached) = cache.hashes.get(block_name) {
         return cached;
     }
     if stack.len() >= crate::MAX_BLOCK_DEPTH || stack.iter().any(|s| s == block_name) {
@@ -2757,7 +2789,7 @@ fn compute_block_hash_rec(
         hash_bytes(&mut h, &ih.to_le_bytes());
     }
     let digest = h.digest();
-    cache.insert(block_name.to_string(), digest);
+    cache.hashes.insert(block_name.to_string(), digest);
     digest
 }
 
@@ -2767,8 +2799,8 @@ fn compute_block_content_hashes_for_ents(
     ents: &[&EntityType],
     layer_states: &HashMap<String, crate::LayerState>,
     q_step: f64,
-) -> HashMap<String, u64> {
-    let mut cache = HashMap::new();
+) -> BlockDigests {
+    let mut cache = BlockDigests::default();
     let mut stack = Vec::new();
     for &e in ents {
         if let Some(ins) = cad_kernel::as_insert(e) {
@@ -2827,7 +2859,7 @@ fn extract_diff_entities_aligned(
     let rad = -ucs_deg.to_radians();
     let (cos_a, sin_a) = (rad.cos(), rad.sin());
     let mut out = Vec::with_capacity(ents.len());
-    let mut unresolved = 0;
+    let mut unresolved = blk_hashes.unresolved_curves;
     let align_scale = align.map(|s| s.scale).unwrap_or(1.0);
     let align_rot = align.map(|s| s.rot_rad).unwrap_or(0.0);
 
@@ -3013,8 +3045,8 @@ fn extract_diff_entities_aligned(
                     continue;
                 };
                 cont_geom = DiffGeom::Spline {
+                    closed: crate::curves::spline_closed(sp, controls.len()),
                     controls,
-                    closed: sp.flags.closed || sp.flags.periodic,
                     degree: if sp.control_points.is_empty() { 3 } else { sp.degree },
                 };
                 format!("SP:{},{},{},{}", q(bb.0), q(bb.1), q(bb.2), q(bb.3))
@@ -3054,7 +3086,7 @@ fn extract_diff_entities_aligned(
                 let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
                 let (ox, oy) = (mir * ins.insert_point.x, ins.insert_point.y);
                 let (rx, ry) = apply_r(ox, oy);
-                let blk_h = blk_hashes.get(&ins.block_name).copied().unwrap_or(0);
+                let blk_h = blk_hashes.hashes.get(&ins.block_name).copied().unwrap_or(0);
                 let (_att_s, att_h) = hash_insert_attributes(doc, &decode_ctx, ins, q);
                 let (eff_block, _) = crate::resolve_effective_block_name_rs(doc, ins);
                 let eff_name = decode_ctx.decode_text(&eff_block, "");

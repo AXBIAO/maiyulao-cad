@@ -48,6 +48,20 @@ fn projected(p: Point, w: Point) -> Point {
 // Both integrals use the start of the piece as their local origin.
 // Agreement between orders detects unstable subdivisions, not a global error bound.
 fn rational_piece(num: CubicBez, den: CubicBez, a: f64, b: f64) -> Option<(f64, f64)> {
+    // An eccentric projection may vary too quickly for a single panel.
+    // Bound total work, not just recursion depth, and reject unresolved spans.
+    let mut remaining = 15;
+    rational_panel(num, den, a, b, &mut remaining)
+}
+
+fn rational_panel(
+    num: CubicBez,
+    den: CubicBez,
+    a: f64,
+    b: f64,
+    remaining: &mut usize,
+) -> Option<(f64, f64)> {
+    *remaining = remaining.checked_sub(1)?;
     let start = projected(num.eval(a), den.eval(a));
     let end = projected(num.eval(b), den.eval(b));
     let dn = num.deriv();
@@ -70,13 +84,25 @@ fn rational_piece(num: CubicBez, den: CubicBez, a: f64, b: f64) -> Option<(f64, 
     let (check_area, check_length) = integrate(GAUSS_LEGENDRE_COEFFS_16);
     let tol =
         1e-10 * length + 128. * f64::EPSILON * start.to_vec2().hypot().max(end.to_vec2().hypot());
-    (length.is_finite()
-        && length > 0.
-        && area.is_finite()
-        && length + tol >= start.distance(end)
+    if !length.is_finite() || length <= 0. || !area.is_finite() || !start.is_finite() || !end.is_finite() {
+        return None;
+    }
+    if length + tol >= start.distance(end)
         && (length - check_length).abs() <= tol
-        && (area - check_area).abs() <= tol * length)
-        .then_some((area, length))
+        && (area - check_area).abs() <= tol * length
+    {
+        return Some((area, length));
+    }
+    if !(a < mid && mid < b) {
+        return None;
+    }
+    let (left, l) = rational_panel(num, den, a, mid, remaining)?;
+    let (right, r) = rational_panel(num, den, mid, b, remaining)?;
+    // Each child was closed along its own chord. Restore the oriented
+    // triangle between those chords and the parent chord exactly once.
+    let join = projected(num.eval(mid), den.eval(mid));
+    let combined = left + right + (join - start).cross(end - start) * 0.5;
+    (combined.is_finite() && (l + r).is_finite()).then_some((combined, l + r))
 }
 
 impl SplineSpan {

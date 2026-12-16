@@ -2135,14 +2135,19 @@ impl<'a> RichBuildCtx<'a> {
                 );
             }
             EntityType::Spline(sp) => {
-                if let Ok(parts) = self.curves.splines().display_parts(sp, |p| world.transform_point(p)) {
+                if let Ok(parts) = self.curves.splines().display_parts(sp, |p| {
+                    let mut placed = world.transform_point(p);
+                    placed.z = 0.;
+                    placed
+                }) {
+                    let closed = crate::curves::spline_closed(sp, parts.len());
                     for points in parts {
                         if points.len() >= 2 {
                             let wpts: Vec<[f64; 2]> =
                                 points.into_iter().map(|p| [p.x, p.y]).collect();
                             self.emit_polyline_with_linetype(
                                 wpts,
-                                false,
+                                closed,
                                 style_id,
                                 &lt_name,
                                 c.linetype_scale,

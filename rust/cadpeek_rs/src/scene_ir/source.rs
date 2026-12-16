@@ -713,6 +713,15 @@ fn proxy_definition(entity: &acadrust::EntityType) -> Result<Value, String> {
     Ok(row)
 }
 
+fn spline_walk_area(e: &SceneEntity, result: &mut Value) {
+    if let Some(map) = e.spline_map.as_deref().filter(|_| e.closed_for_area()) {
+        let area = map.signed_chord_area();
+        result["area_xy"] = json!(area.map(f64::abs));
+        result["area_method"] = json!(if area.is_some() { "absolute_signed_integral" } else { "unavailable" });
+        result["area_scope"] = json!("source_walk_before_union_and_clipping");
+    }
+}
+
 // Viewport geometry lives in paper coordinates. Resolve the native row only
 // on demand, never treating projected Z or cut edges as source measurements.
 fn viewport_action(
@@ -775,7 +784,16 @@ fn viewport_action(
             }
         }
         Action::Measure => {
-            let length = if e.hatch_paths.is_some() {
+            // append_viewport_fragments drops all source curve maps. A cut
+            // chain must not inherit the whole entity's integral.
+            let intact = e.spline_map.is_some() || e.projected_arc.is_some();
+            let length = if intact {
+                spline_walk_area(e, &mut result);
+                if e.projected_arc.is_some() && e.closed {
+                    result["area_xy"] = json!(e.area * vp.scale * vp.scale);
+                }
+                e.length * vp.scale
+            } else if e.hatch_paths.is_some() {
                 result["area_xy"] = json!(e.area * vp.scale * vp.scale);
                 result["length_scope"] = json!("projected_rings_may_include_cut_edges");
                 e.hatch_rings().map(|r| super::polyline_perimeter(r, true)).sum()
@@ -785,13 +803,15 @@ fn viewport_action(
             if !length.is_finite() {
                 return Err("CurveError: non-finite viewport path length".into());
             }
-            result["method_xy"] = json!("paper_point_sequence");
+            result["method_xy"] = json!(if intact { "placed_curve" } else { "paper_point_sequence" });
             result["length_xy"] = json!(length);
             result["length_3d"] = Value::Null;
             result["length_3d_unavailable_reason"] = json!("viewport_projection");
             result["error_bound"] = Value::Null;
             if e.hatch_paths.is_none() {
-                result["length_scope"] = json!(if e.closed {
+                result["length_scope"] = json!(if intact {
+                    "unclipped_projected_curve"
+                } else if e.closed {
                     "outer_outline_may_include_cut_edges"
                 } else {
                     "open_projected_path"
@@ -933,6 +953,7 @@ pub fn run(
                 return Err("CurveError: non-finite length".into());
             }
             result["length_xy"] = json!(e.length);
+            spline_walk_area(e, &mut result);
             result["length_3d"] = json!(length);
             result["method_3d"] = json!(method);
             result["error_bound"] = Value::Null;

@@ -64,8 +64,7 @@ def build(seed, index, placed):
             m.add_open_spline(upper[reversal], degree=2)
             if kind == "arc_spline":
                 m.add_arc((0, 0), r, 180, 360)
-                # A sampled spline is allowed 0.1% for this broad mixed face.
-                truth = Truth(r*r*(pi/2 + 4/3), parabola + pi*r, 1, area_rtol=1e-3)
+                truth = Truth(r*r*(pi/2 + 4/3), parabola + pi*r, 1, area_rtol=1e-9)
             else:
                 y = r*(1-gap)
                 m.add_line((-r, y), (r, y))

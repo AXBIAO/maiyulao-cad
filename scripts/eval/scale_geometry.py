@@ -66,11 +66,7 @@ def measure(binary, path, workers, timeout, expected):
                 and data.get("invalid_entities_skipped") == data.get("depth_truncated_count") == 0)
     failures = []
     for key, value in expected.items():
-        # Chord topology is approximate. Never give an exact label this allowance.
         tol = 1e-7 if key == "total_linear_length" else 1e-9
-        if (path.stem == "spline" and key in ("total_net_area", "total_gross_area")
-                and result["certainty"] == "approximate"):
-            tol = 1e-3
         if type(actual[key]) not in (int, float) or not math.isclose(actual[key], value, rel_tol=tol):
             failures.append(key)
     if result["certainty"] not in ("exact", "approximate") or not complete:

@@ -1,6 +1,6 @@
 //! Compare logical CAD fields across a DWG/DXF round trip. Storage caches,
 //! generated references and DWG-only flags cannot be compared byte-for-byte.
-use acadrust::entities::{hatch::BoundaryEdge, AcisData, AttributeEntity, EntityCommon, MText};
+use acadrust::entities::{hatch::BoundaryEdge, AcisData, AttributeEntity, EntityCommon, MText, Spline};
 use acadrust::{EntityType, Handle, Vector3};
 
 #[derive(Default)]
@@ -34,6 +34,22 @@ pub(super) fn near(a: Vector3, b: Vector3) -> bool {
 
 fn paired<T>(a: &[T], b: &[T], same: impl Fn(&T, &T) -> bool) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same(x, y))
+}
+
+/// A writer may materialize a fit-only curve as explicit control points.
+/// Matching fit vertices alone cannot establish the shape between them.
+pub(crate) fn same_spline_shape(
+    before: &Spline,
+    after: &Spline,
+    place: impl Fn(Vector3) -> Vector3,
+) -> bool {
+    let Ok(a) = crate::curves::spline_controls(before, place) else { return false };
+    let Ok(b) = crate::curves::spline_controls(after, std::convert::identity) else { return false };
+    !a.is_empty()
+        && crate::curves::spline_closed(before, a.len()) == crate::curves::spline_closed(after, b.len())
+        && paired(&a, &b, |x, y| {
+            paired(x, y, |p, q| p.iter().zip(q).all(|(&v, &w)| close(v, w)))
+        })
 }
 
 fn same_edge(a: &BoundaryEdge, b: &BoundaryEdge) -> bool {
@@ -344,8 +360,13 @@ pub(super) fn same_payload(a: &EntityType, b: &EntityType) -> bool {
                 && x.flags.periodic == y.flags.periodic
                 && x.fit_points == y.fit_points
                 && x.weights == y.weights
-                && (x.control_points.is_empty() && !x.fit_points.is_empty()
-                    || x.control_points == y.control_points && x.knots == y.knots)
+                && (x.fit_points.is_empty()
+                    || near(x.begin_tangent, y.begin_tangent) && near(x.end_tangent, y.end_tangent))
+                && if x.control_points.is_empty() && !x.fit_points.is_empty() {
+                    same_spline_shape(x, y, std::convert::identity)
+                } else {
+                    x.control_points == y.control_points && x.knots == y.knots
+                }
         }
         _ => std::mem::discriminant(a) == std::mem::discriminant(b),
     }
@@ -367,6 +388,21 @@ mod tests {
             .add_entity(EntityType::Line(Line::from_coords(0., 1., 2., 3., 4., 5.)))
             .unwrap();
         (doc, h)
+    }
+
+    #[test]
+    fn matching_fit_points_do_not_hide_a_changed_control_net() {
+        let fit = Spline::from_fit_points(vec![
+            Vector3::ZERO, Vector3::new(2., 3., 0.), Vector3::new(4., 0., 0.),
+        ]);
+        let mut changed = Spline::from_control_points(3, vec![
+            Vector3::ZERO, Vector3::new(1., -3., 0.), Vector3::new(3., -3., 0.),
+            Vector3::new(4., 0., 0.),
+        ]);
+        changed.fit_points.clone_from(&fit.fit_points);
+        let original = EntityType::Spline(fit);
+        assert!(same_payload(&original, &original));
+        assert!(!same_payload(&original, &EntityType::Spline(changed)));
     }
 
     fn check(doc: &CadDocument, actual: &CadDocument, name: &str) {

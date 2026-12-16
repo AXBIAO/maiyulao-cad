@@ -1,0 +1,178 @@
+"""Source integrals must not depend on the number of path vertices."""
+import math
+
+import numpy as np
+import pytest
+from PIL import Image
+from test_spline_conservation import cli
+
+ezdxf = pytest.importorskip("ezdxf")
+
+
+@pytest.mark.parametrize("kind", ["quadratic", "cubic", "weighted", "spans"])
+@pytest.mark.parametrize("reverse,closed,x", [(False, False, 0), (True, False, 1e8), (False, True, 0)])
+def test_full_source_integrals(tmp_path, kind, reverse, closed, x):
+    doc = ezdxf.new("R2013", units=4)
+    block = doc.blocks.new("CAP")
+    # x = 4t, y = 6t(1-t). Degree elevation and knot insertion preserve both.
+    points = [(0, 0), (2, 3), (4, 0)]
+    area = 4
+    length = math.sqrt(52)/2 + 4/3*math.asinh(1.5) + 4
+    if kind == "weighted":
+        points = [(2, 0), (2, 2), (0, 2)]
+        area, length = math.pi-2, math.pi+math.sqrt(8)
+    if kind == "cubic":
+        points = [(0, 0), (4/3, 2), (8/3, 2), (4, 0)]
+    if kind == "spans":
+        points = [(0, 0), (1, 1.5), (3, 1.5), (4, 0)]
+    if reverse:
+        points.reverse()
+    if kind == "weighted":
+        sp = block.add_rational_spline(points, [1, math.sqrt(.5), 1], degree=2)
+    else:
+        sp = block.add_open_spline(points, degree=3 if kind == "cubic" else 2)
+    if closed:
+        sp.closed = True
+    else:
+        block.add_line(points[-1], points[0])
+    doc.modelspace().add_blockref("CAP", (x, -x), dxfattribs={
+        "rotation": 37 if reverse else 0, "xscale": -2, "yscale": 2})
+    path = tmp_path / "cap.dxf"
+    doc.saveas(path)
+    stats = cli("measure", path)
+    loops = cli("measure", path, "--loops")
+    row, = loops["loops"]
+    tol = 2e-8 if x else 1e-10
+    for result in (stats, loops):
+        assert not result["degraded"]
+        assert result["area_certainty"] == "approximate"
+        assert result["total_net_area"] == pytest.approx(4*area, rel=tol)
+    assert row["perimeter"] == pytest.approx(2*length, rel=tol)
+    assert row["perimeter"] == pytest.approx(stats["total_linear_length"], rel=tol)
+    assert row["measurement"]["area_method"] == ("placed_entity" if closed else "integrated_edges")
+    assert abs(row["measurement"]["area_correction"]) > 1e-6
+    if closed:
+        item, = cli("query", path, "--type", "SPLINE")["entities"]
+        assert item["area"] == pytest.approx(4*area, rel=tol)
+        source, = cli("query", path, "--source", sp.dxf.handle)["entities"]
+        assert cli("measure", path, "--source", source["source_ref"])["area_xy"] == pytest.approx(4*area)
+
+
+def test_local_block_change_between_diff_stations(tmp_path):
+    paths = []
+    for name, sign, reverse in (("up", 1, False), ("down", -1, False), ("back", 1, True)):
+        doc = ezdxf.new("R2013", units=4)
+        block = doc.blocks.new("B")
+        points = [(0, 0), (1, 0), (2, 0), (3, sign), (4, 0), (5, 0), (6, 0), (1000, 0)]
+        block.add_open_spline(points[::-1] if reverse else points, degree=2)
+        block.add_line((0, -5), (1000, 5))
+        doc.modelspace().add_blockref("B", (0, 0))
+        paths.append(tmp_path / f"{name}.dxf")
+        doc.saveas(paths[-1])
+    up, down, back = paths
+    assert cli("diff", up, down)["changes"]
+    assert not cli("diff", up, back)["changes"]
+
+
+@pytest.mark.parametrize("sx,sy", [(3.48, .6), (-.6, 3.48)])
+def test_eccentric_quarter_requires_more_than_one_panel(tmp_path, sx, sy):
+    doc = ezdxf.new("R2013", units=4)
+    block = doc.blocks.new("ARC")
+    block.add_rational_spline([(2, 0), (2, 2), (0, 2)], [1, math.sqrt(.5), 1], degree=2)
+    block.add_line((0, 2), (2, 0))
+    doc.modelspace().add_blockref("ARC", (1e8, -5e7), dxfattribs={
+        "rotation": 10, "xscale": sx, "yscale": sy})
+    path = tmp_path / "eccentric.dxf"
+    doc.saveas(path)
+    result = cli("measure", path, "--loops")
+    loop, = result["loops"]
+    assert loop["measurement"]["area_method"] == "integrated_edges"
+    assert result["area_certainty"] == "approximate"
+    assert result["total_net_area"] == pytest.approx(abs(sx*sy)*(math.pi-2), rel=1e-9)
+    # Integrate in ellipse angle, independently of the rational knot parameter.
+    angles = np.linspace(0, math.tau, 4096, endpoint=False)
+    speed = np.hypot(2*sx*np.sin(angles), 2*sy*np.cos(angles))
+    quarter = math.pi/2 * speed.mean()
+    assert loop["perimeter"] == pytest.approx(quarter+2*math.hypot(sx, sy), rel=2e-9)
+
+
+def test_mixed_arc_and_spline_are_both_integrated(tmp_path):
+    doc = ezdxf.new("R2013", units=4)
+    model = doc.modelspace()
+    model.add_arc((0, 0), 2, 180, 360)
+    model.add_open_spline([(-2, 0), (0, 4), (2, 0)], degree=2)
+    path = tmp_path / "mixed.dxf"
+    doc.saveas(path)
+    result = cli("measure", path, "--loops")
+    loop, = result["loops"]
+    assert result["area_certainty"] == "approximate"
+    assert result["total_net_area"] == pytest.approx(2*math.pi + 16/3, rel=1e-10)
+    assert loop["perimeter"] == pytest.approx(2*math.pi + 2*math.sqrt(5) + math.asinh(2), rel=1e-10)
+
+
+def test_closed_spline_across_edit_render_and_measure(tmp_path):
+    import cadpeek
+
+    doc = ezdxf.new("R2013", units=4)
+    block = doc.blocks.new("CAP")
+    spline = block.add_open_spline([(0, 0), (2, 3), (4, 0)], degree=2)
+    spline.closed = True
+    doc.modelspace().add_blockref("CAP", (0, 0))
+    path = tmp_path / "before.dxf"
+    doc.saveas(path)
+    page = cadpeek.block_instances(path, layout="Model")
+    insert, = page["instances"]
+    operation = {"op": "move_insert", "block": "CAP", "handle_hex": insert["handle_hex"],
+                 "delta": [20, 10]}
+    moved = tmp_path / "after.dxf"
+    edit = {"snapshot_version": page["snapshot_version"], "operations": [operation]}
+    assert cadpeek.edit_drawing(path, edit, moved)["readback_verified"]
+    assert cli("diff", path, moved)["changes"]
+    for drawing, x, y in ((path, 0, 0), (moved, 20, 10)):
+        item, = cli("query", drawing, "--source", spline.dxf.handle)["entities"]
+        assert item["insert_handle_path"] == [insert["handle_hex"]]
+        assert item["native"]["geometry"]["data"]["controls"] == [[0, 0, 0], [2, 3, 0], [4, 0, 0]]
+        for px in (256, 768):
+            png = tmp_path / f"{drawing.stem}-{px}.png"
+            metadata = cli("render", drawing, "-o", png, "--max-px", str(px))
+            assert metadata["bbox"] == pytest.approx([x, y, x+4, y+1.5])
+            # The closing chord must cross the lower centre of the image.
+            with Image.open(png) as image:
+                w, h = image.size
+                gray = image.convert("L")
+                assert gray.crop((w//3, 4*h//5, 2*w//3, h)).getextrema()[0] < 220
+        assert cli("measure", drawing)["total_net_area"] == 4
+        assert cli("audit", drawing)["total_net_area_cad"] == 4
+
+
+@pytest.mark.parametrize("fit", [True, False])
+def test_native_spline_transform_and_readback(tmp_path, fit):
+    import cadpeek
+
+    doc = ezdxf.new("R2013", units=4)
+    points = [(0, 0), (2, 3), (4, 0)]
+    if fit:
+        sp = doc.modelspace().add_spline(points)
+        sp.dxf.start_tangent, sp.dxf.end_tangent = (1, 1, 0), (1, -1, 0)
+    else:
+        sp = doc.modelspace().add_open_spline(points, degree=2)
+        sp.closed = True
+    source, target = tmp_path / "source.dxf", tmp_path / "target.dxf"
+    doc.saveas(source)
+    handle = sp.dxf.handle
+    op = {"op": "rotate", "angle_deg": 90} if fit else {"op": "scale", "factor": 2}
+    op.update(handle_hex=handle, etype="SPLINE", center=[0, 0])
+    version = cli("query", source)["snapshot_version"]
+    result = cadpeek.edit_drawing(source, {"operations": [op], "snapshot_version": version}, target)
+    assert result["readback_verified"]
+    assert cli("diff", source, target)["changes"]
+    before = cli("measure", source)
+    after = cli("measure", target)
+    assert after["total_linear_length"] == pytest.approx((1 if fit else 2)*before["total_linear_length"], rel=1e-10)
+    saved = ezdxf.readfile(target).modelspace()[0]
+    if fit:
+        assert tuple(saved.dxf.start_tangent) == pytest.approx((-1, 1, 0))
+        assert tuple(saved.dxf.end_tangent) == pytest.approx((1, 1, 0))
+    else:
+        assert after["total_net_area"] == 16
+        assert [tuple(p) for p in saved.control_points] == [(0, 0, 0), (4, 6, 0), (8, 0, 0)]
