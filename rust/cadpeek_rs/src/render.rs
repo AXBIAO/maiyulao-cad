@@ -765,34 +765,12 @@ pub(crate) struct Mat2D {
 }
 
 impl Mat2D {
-    pub(crate) fn identity() -> Self {
-        Self {
-            a: 1.0,
-            b: 0.0,
-            c: 0.0,
-            d: 1.0,
-            tx: 0.0,
-            ty: 0.0,
-        }
-    }
-
     #[inline]
     pub(crate) fn apply(&self, x: f64, y: f64) -> (f64, f64) {
         (
             self.a * x + self.b * y + self.tx,
             self.c * x + self.d * y + self.ty,
         )
-    }
-
-    pub(crate) fn mul(&self, rhs: &Mat2D) -> Mat2D {
-        Mat2D {
-            a: self.a * rhs.a + self.b * rhs.c,
-            b: self.a * rhs.b + self.b * rhs.d,
-            c: self.c * rhs.a + self.d * rhs.c,
-            d: self.c * rhs.b + self.d * rhs.d,
-            tx: self.a * rhs.tx + self.b * rhs.ty + self.tx,
-            ty: self.c * rhs.tx + self.d * rhs.ty + self.ty,
-        }
     }
 
     pub(crate) fn scale_est(&self) -> f64 {

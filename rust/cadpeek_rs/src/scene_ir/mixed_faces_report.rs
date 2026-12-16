@@ -336,8 +336,8 @@ pub(super) fn run(
             || !matches!(e.etype.as_str(), "LINE" | "ARC" | "ELLIPSE" | "SPLINE")
             || (!opts.include_occluded && e.occluded_by_wipeout)
             || (!layers.is_empty() && !layers.iter().any(|l| l.eq_ignore_ascii_case(&e.layer)))
-            || !scene.layers.measure_layer(
-                &e.layer,
+            || !scene.layers.measure_entity(
+                e,
                 opts.include_nonplot_layers,
                 !layers.is_empty(),
             )

@@ -70,7 +70,7 @@ impl LengthPolicy {
         if ent.occluded_by_wipeout && !self.include_occluded {
             return excluded(Occluded);
         }
-        if !layers.measure_layer(&ent.layer, self.include_nonplot, self.explicit_layer) {
+        if !layers.measure_entity(ent, self.include_nonplot, self.explicit_layer) {
             return excluded(Nonplot);
         }
         let reason = match ent.etype.as_str() {

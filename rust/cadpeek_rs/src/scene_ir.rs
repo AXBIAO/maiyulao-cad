@@ -267,6 +267,21 @@ impl XClipIndex {
         ActiveClip::new(poly.to_vec(), inverted).passes(x, y)
     }
 
+    /// Resolve a single `XClipPoly` directly from `doc` without building the full index.
+    pub(crate) fn resolve_single_clip(doc: &CadDocument, ins: &Insert) -> Option<XClipPoly> {
+        let ObjectType::Dictionary(root) = doc.objects.get(&ins.common.xdictionary_handle?)? else {
+            return None;
+        };
+        spatial_clip(doc, root, |h| {
+            let mut handles = doc.objects.values().filter_map(|obj| match obj {
+                ObjectType::Dictionary(d) if !h.is_null() && d.owner == h => d.get("ACAD_XREC_ROUNDTRIP"),
+                _ => None,
+            });
+            let first = handles.next()?;
+            handles.next().is_none().then_some(first)
+        })
+    }
+
     /// Resolve a single clip without building the full index. The filter has no
     /// back-reference to its extension dictionary, so owner lookup requires a scan.
     pub fn clip_box_wcs_single(
@@ -274,17 +289,7 @@ impl XClipIndex {
         ins: &Insert,
         base_pt: (f64, f64),
     ) -> Option<[f64; 4]> {
-        let ObjectType::Dictionary(root) = doc.objects.get(&ins.common.xdictionary_handle?)? else {
-            return None;
-        };
-        let clip = spatial_clip(doc, root, |h| {
-            let mut handles = doc.objects.values().filter_map(|obj| match obj {
-                ObjectType::Dictionary(d) if !h.is_null() && d.owner == h => d.get("ACAD_XREC_ROUNDTRIP"),
-                _ => None,
-            });
-            let first = handles.next()?;
-            handles.next().is_none().then_some(first)
-        })?;
+        let clip = Self::resolve_single_clip(doc, ins)?;
         if clip.inverted {
             return None;
         }
@@ -467,9 +472,13 @@ impl LayerTable {
         self.get(layer_name).map(|s| s.plottable).unwrap_or(true)
     }
 
+    pub(crate) fn is_entity_plottable(&self, ent: &SceneEntity) -> bool {
+        !ent.nonplot_in_source && self.is_plottable(&ent.layer)
+    }
+
     /// Call after applying the layer filter, so an explicit selection overrides plot flags.
-    pub(crate) fn measure_layer(&self, layer: &str, include_nonplot: bool, selected: bool) -> bool {
-        include_nonplot || selected || self.is_plottable(layer)
+    pub(crate) fn measure_entity(&self, ent: &SceneEntity, include_nonplot: bool, selected: bool) -> bool {
+        include_nonplot || selected || self.is_entity_plottable(ent)
     }
 }
 
@@ -1489,6 +1498,9 @@ pub struct SceneEntity {
     pub rotation_deg: f64,
     /// True when this entity lies strictly behind a higher-draw-order `WIPEOUT` mask (`V6-16`).
     pub occluded_by_wipeout: bool,
+    /// True when this entity originates from a non-plottable layer in its owning document / host
+    /// `XREF|LAYER` override (preserving nonplot exclusions across attached XREFs).
+    pub(crate) nonplot_in_source: bool,
     /// Optional per-segment `(signed_delta_area, exact_arc_length)` metadata for open curved entities
     /// (`ARC`, open bulge `LWPOLYLINE`) so stitched planar cycles preserve exact Green's Theorem
     /// area and analytic arc perimeter (`V6-09b`).
@@ -2338,7 +2350,7 @@ impl NormalizedScene {
                 })
             });
             let mut flags: u16 = 0;
-            if !self.layers.is_plottable(&ent.layer) {
+            if !self.layers.is_entity_plottable(ent) {
                 flags |= cad_kernel::canonical_scene::FLAG_NONPLOT;
             }
             if ent.closed {
@@ -3117,13 +3129,107 @@ impl ActiveClip {
         self.ring.lines().any(|line| rect.intersects(&line))
     }
 
-    fn passes_box(&self, bbox: [f64; 4]) -> bool {
+    pub(crate) fn passes_box(&self, bbox: [f64; 4]) -> bool {
         self.boundary_meets_box(bbox) || self.passes(bbox[0], bbox[1])
     }
 
     fn contains_box(&self, bbox: [f64; 4]) -> bool {
         // A box disjoint from the ring has a constant inside/outside classification.
         !self.boundary_meets_box(bbox) && self.passes(bbox[0], bbox[1])
+    }
+
+    /// Filter `bbox` against this clip (returning `None` if disjoint / completely excluded by an
+    /// inverted clip) and clamp to the clip's finite AABB when non-inverted.
+    pub(crate) fn clamp_box(&self, bbox: (f64, f64, f64, f64)) -> Option<(f64, f64, f64, f64)> {
+        let arr = [bbox.0, bbox.1, bbox.2, bbox.3];
+        if !arr.iter().all(|v| v.is_finite()) || bbox.0 > bbox.2 || bbox.1 > bbox.3 || !self.passes_box(arr) {
+            return None;
+        }
+        if self.inverted {
+            return Some(bbox);
+        }
+        let mut cx0 = f64::INFINITY;
+        let mut cy0 = f64::INFINITY;
+        let mut cx1 = f64::NEG_INFINITY;
+        let mut cy1 = f64::NEG_INFINITY;
+        for c in &self.ring.0 {
+            if c.x.is_finite() && c.y.is_finite() {
+                cx0 = cx0.min(c.x);
+                cy0 = cy0.min(c.y);
+                cx1 = cx1.max(c.x);
+                cy1 = cy1.max(c.y);
+            }
+        }
+        let ix0 = bbox.0.max(cx0);
+        let iy0 = bbox.1.max(cy0);
+        let ix1 = bbox.2.min(cx1);
+        let iy1 = bbox.3.min(cy1);
+        (ix0 <= ix1 && iy0 <= iy1 && ix0.is_finite() && iy0.is_finite() && ix1.is_finite() && iy1.is_finite())
+            .then_some((ix0, iy0, ix1, iy1))
+    }
+
+    /// Exact 2D segment clipping across a chain of `ActiveClip`s (handling polygonal, rotated,
+    /// and inverted `XCLIP`s) returning the tight AABB of surviving sub-segments.
+    pub(crate) fn clip_segments_bbox(
+        clips: &[Self],
+        p0: (f64, f64),
+        p1: (f64, f64),
+    ) -> Option<(f64, f64, f64, f64)> {
+        if !p0.0.is_finite() || !p0.1.is_finite() || !p1.0.is_finite() || !p1.1.is_finite() {
+            return None;
+        }
+        if (p1.0 - p0.0).hypot(p1.1 - p0.1) <= 1e-12 {
+            return clips.iter().all(|c| c.passes(p0.0, p0.1)).then_some((p0.0, p0.1, p0.0, p0.1));
+        }
+        let mut segs: Vec<Vec<[f64; 2]>> = vec![vec![[p0.0, p0.1], [p1.0, p1.1]]];
+        for clip in clips {
+            if clip.ring.0.len() < 4 {
+                if !clip.inverted {
+                    return None;
+                }
+                continue;
+            }
+            let raw_ring: Vec<[f64; 2]> = clip.ring.0[..clip.ring.0.len() - 1]
+                .iter()
+                .map(|c| [c.x, c.y])
+                .collect();
+            let ccw = ccw_ring(&raw_ring);
+            let masks = [ccw.as_ref()];
+            let rule = ClipRule {
+                invert: clip.inverted,
+                boundary_included: true,
+            };
+            let mut next_segs = Vec::new();
+            for chain in segs {
+                let clipped = chain.clip_by_as::<i64>(&masks, FillRule::NonZero, rule);
+                for sub in clipped {
+                    if sub.len() >= 2 {
+                        next_segs.push(sub);
+                    }
+                }
+            }
+            if next_segs.is_empty() {
+                return None;
+            }
+            segs = next_segs;
+        }
+        let mut xmin = f64::INFINITY;
+        let mut ymin = f64::INFINITY;
+        let mut xmax = f64::NEG_INFINITY;
+        let mut ymax = f64::NEG_INFINITY;
+        let mut any = false;
+        for chain in segs {
+            for [x, y] in chain {
+                if x.is_finite() && y.is_finite() {
+                    xmin = xmin.min(x);
+                    ymin = ymin.min(y);
+                    xmax = xmax.max(x);
+                    ymax = ymax.max(y);
+                    any = true;
+                }
+            }
+        }
+        (any && xmin <= xmax && ymin <= ymax).then_some((xmin, ymin, xmax, ymax))
     }
 }
 
@@ -3218,6 +3324,73 @@ pub fn evaluate_entity_annotative_shift(
     evaluate_entity_annotative_mat2d(doc, e, active_scale_name).map(|m| (m.tx, m.ty))
 }
 
+struct PreparedSceneXref<'a> {
+    xref: &'a crate::fidelity_ext::ResolvedXref,
+    layers: LayerTable,
+    xclip: XClipIndex,
+    sort_index: crate::rich_ir::SortOrderIndex<'a>,
+    order: Option<std::borrow::Cow<'a, [Handle]>>,
+    style_fonts: HashMap<String, String>,
+    proxy_banners: crate::cad_protocol::ProxyBannerRegistry,
+    anno_active_scale_name: String,
+    children: HashMap<String, PreparedSceneXref<'a>>,
+}
+
+impl<'a> std::ops::Deref for PreparedSceneXref<'a> {
+    type Target = crate::fidelity_ext::ResolvedXref;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.xref
+    }
+}
+
+impl<'a> PreparedSceneXref<'a> {
+    fn build_map(
+        parent_layer_states: &HashMap<String, crate::LayerState>,
+        resolved: &'a [crate::fidelity_ext::ResolvedXref],
+    ) -> HashMap<String, Self> {
+        let mut out = HashMap::with_capacity(resolved.len());
+        for xr in resolved {
+            let eff_states = crate::effective_xref_layer_states(parent_layer_states, xr);
+            let sort_index = crate::rich_ir::SortOrderIndex::build(&xr.doc);
+            let order = xr
+                .doc
+                .block_records
+                .get("*Model_Space")
+                .map(|ms| sort_index.handle_view(ms.handle, &ms.entity_handles));
+            let children = Self::build_map(&eff_states, &xr.children);
+            out.insert(
+                xr.block_name.to_ascii_lowercase(),
+                Self {
+                    xref: xr,
+                    layers: LayerTable::from_layer_states(&eff_states),
+                    xclip: build_xclip_index(&xr.doc),
+                    sort_index,
+                    order,
+                    style_fonts: build_style_font_map(&xr.doc),
+                    proxy_banners: crate::cad_protocol::ProxyBannerRegistry::from_doc(&xr.doc),
+                    anno_active_scale_name: cad_enablers::document_annotation_scale(&xr.doc).name,
+                    children,
+                },
+            );
+        }
+        out
+    }
+
+    fn merge_canonical_layer_names(
+        map: &HashMap<String, Self>,
+        dst_canonical: &mut HashMap<String, String>,
+    ) {
+        for prep in map.values() {
+            for (k, cname) in &prep.layers.canonical_names {
+                dst_canonical.entry(k.clone()).or_insert_with(|| cname.clone());
+            }
+            Self::merge_canonical_layer_names(&prep.children, dst_canonical);
+        }
+    }
+}
+
 struct BuildCtx<'a> {
     window: Option<&'a QueryWindow>,
     page_cells: Option<array_page::Selection>,
@@ -3230,11 +3403,12 @@ struct BuildCtx<'a> {
     surfaces: &'a mut crate::rich_ir::explode_bridge::SurfaceCache,
     decode_ctx: Arc<crate::decode_ctx::DocDecodeCtx>,
     layers: &'a LayerTable,
+    parent_nonplot: bool,
     xclip: &'a XClipIndex,
     model_clips: &'a mut BTreeMap<Arc<[String]>, ActiveClip>,
     sort_index: &'a crate::rich_ir::SortOrderIndex<'a>,
     style_fonts: &'a HashMap<String, String>,
-    xrefs: &'a HashMap<String, &'a crate::fidelity_ext::ResolvedXref>,
+    xrefs: &'a HashMap<String, PreparedSceneXref<'a>>,
     xref_failures: Option<&'a crate::fidelity_ext::XrefFailures>,
     xref_issues: &'a mut Vec<XrefIssue>,
     proxy_banners: crate::cad_protocol::ProxyBannerRegistry,
@@ -3313,6 +3487,7 @@ impl<'a> BuildCtx<'a> {
             }
         }
         ent.source_document_id = self.source_document_id;
+        ent.nonplot_in_source = self.parent_nonplot;
         if ent.insert_handle_path.is_empty() && !self.insert_handle_stack.is_empty() {
             ent.insert_handle_path = self.insert_handle_stack.clone();
         }
@@ -3343,9 +3518,13 @@ impl<'a> BuildCtx<'a> {
         if c.invisible {
             return skip("entity_hidden");
         }
+        let inherited_parent =
+            (c.layer.is_empty() || c.layer == "0") && parent_layer.is_some_and(|p| !p.is_empty());
         let eff_layer = resolve_effective_layer(&c.layer, parent_layer);
-        if let Some(reason) = self.layers.hidden_reason(&eff_layer, vp_frozen) {
-            return skip(reason);
+        if !inherited_parent {
+            if let Some(reason) = self.layers.hidden_reason(&eff_layer, vp_frozen) {
+                return skip(reason);
+            }
         }
 
         // Annotative scale visibility & full 2D affine override via shared single helper.
@@ -3359,8 +3538,15 @@ impl<'a> BuildCtx<'a> {
             eff_mat = eff_mat.mul(&anno_mat.embedded());
         }
 
+        let prev_nonplot = self.parent_nonplot;
+        self.parent_nonplot = if inherited_parent {
+            prev_nonplot
+        } else {
+            !self.layers.is_plottable(&eff_layer)
+        };
+
         if let Some(ins) = cad_kernel::as_insert(e) {
-            return self.visit_insert(
+            let res = self.visit_insert(
                 ins,
                 eff_mat,
                 &eff_layer,
@@ -3371,6 +3557,8 @@ impl<'a> BuildCtx<'a> {
                 depth,
                 stack,
             );
+            self.parent_nonplot = prev_nonplot;
+            return res;
         }
         let handle = c.handle.value();
         let handle_hex = format!("{handle:X}");
@@ -3378,6 +3566,7 @@ impl<'a> BuildCtx<'a> {
         let first = self.entities.len();
         let mut placed_parts = None;
         let bounds = self.visit_leaf_entity(e, eff_mat, eff_layer, space, block_path, clips, handle, handle_hex, etype, &mut placed_parts);
+        self.parent_nonplot = prev_nonplot;
         if bounds.is_none() && self.entities.len() == first && crate::cad_trace::is_enabled() {
             let reason = match e {
                 EntityType::AttributeDefinition(a) =>
@@ -4870,8 +5059,10 @@ impl<'a> BuildCtx<'a> {
             })
             .collect();
         let bbox = bbox_from_points(&pts)?;
-        if let Some(sample) = crate::extract_dim_scale_sample(self.doc, d, bbox, mat.scale_est()) {
-            self.dim_samples.push(sample);
+        if clips.is_empty() || self.passes_clips(clips, bbox) {
+            if let Some(sample) = crate::extract_dim_scale_sample(self.doc, d, bbox, mat.scale_est()) {
+                self.dim_samples.push(sample);
+            }
         }
         let rot_rad = effective_text_rotation_rad(mat, cad_kernel::normalized_ocs_z(base.normal), base.text_rotation);
         self.push_entity(
@@ -5007,7 +5198,7 @@ impl<'a> BuildCtx<'a> {
         let base_pt = cad_kernel::block_base_point(self.doc, &ins.block_name);
         let parent_mat = SceneMat2D::projected(parent);
         let name = ins.block_name.to_ascii_lowercase();
-        let matched_xref = self.xrefs.get(&name).copied();
+        let matched_xref = self.xrefs.get(&name);
         let selected = if clips.is_empty() && vp_frozen.is_none() {
             self.query_cells(ins, br, parent, depth)
         } else { None };
@@ -5090,15 +5281,15 @@ impl<'a> BuildCtx<'a> {
         });
         let mut overall_bb: Option<[f64; 4]> = None;
 
-        // MINSERT cells share the same child document and draw order.
-        let prepared = matched_xref.map(|xref| {
-            let sort = crate::rich_ir::SortOrderIndex::build(&xref.doc);
-            let order = xref.doc.block_records.get("*Model_Space")
-                .map(|ms| sort.handle_view(ms.handle, &ms.entity_handles));
-            let children: HashMap<_, _> = xref.children.iter()
-                .map(|ch| (ch.block_name.to_ascii_lowercase(), ch)).collect();
-            (xref, LayerTable::from_layer_states(&xref.layer_states), build_xclip_index(&xref.doc),
-                sort, build_style_font_map(&xref.doc), children, order)
+        // Prebuilt `PreparedSceneXref` caches SortOrderIndex, LayerTable, XClipIndex,
+        // style_fonts, ProxyBannerRegistry, and nested children once per unique XREF (#39).
+        let child_vp_frozen_owned: Option<HashSet<String>> = matched_xref.and_then(|prep| {
+            vp_frozen.map(|vf| {
+                let prefix = format!("{}|", prep.xref.block_name.to_ascii_lowercase());
+                vf.iter()
+                    .filter_map(|s| s.strip_prefix(&prefix).map(str::to_owned))
+                    .collect()
+            })
         });
         for cell in se3_cells {
             let r = cell.row;
@@ -5122,7 +5313,8 @@ impl<'a> BuildCtx<'a> {
             let (wx, wy) = (origin.x, origin.y);
             let mut inst_bb: Option<[f64; 4]> = None;
 
-            if let Some((xref, layers, xclip, sort, style_fonts, children, order)) = &prepared {
+            if let Some(prep) = matched_xref {
+                let xref = prep.xref;
                 let mut xctx = BuildCtx {
                     window: self.window.filter(|w| !w.instances && w.bounds.is_some()),
                     page_cells: None,
@@ -5134,16 +5326,17 @@ impl<'a> BuildCtx<'a> {
                     document_ids: self.document_ids,
                     surfaces: self.surfaces,
                     decode_ctx: Arc::clone(&xref.decode_ctx),
-                    layers,
-                    xclip,
+                    layers: &prep.layers,
+                    parent_nonplot: self.parent_nonplot,
+                    xclip: &prep.xclip,
                     model_clips: self.model_clips,
-                    sort_index: sort,
-                    style_fonts,
-                    xrefs: children,
+                    sort_index: &prep.sort_index,
+                    style_fonts: &prep.style_fonts,
+                    xrefs: &prep.children,
                     xref_failures: self.xref_failures.and_then(|f| f.child(&name)),
                     xref_issues: self.xref_issues,
-                    proxy_banners: crate::cad_protocol::ProxyBannerRegistry::from_doc(&xref.doc),
-                    anno_active_scale_name: cad_enablers::document_annotation_scale(&xref.doc).name,
+                    proxy_banners: prep.proxy_banners.clone(),
+                    anno_active_scale_name: prep.anno_active_scale_name.clone(),
                     entities: Vec::new(),
                     block_instances: Vec::new(),
                     insert_handle_stack: self.insert_handle_stack.clone(),
@@ -5157,7 +5350,7 @@ impl<'a> BuildCtx<'a> {
                     projection_errors: Default::default(),
                     dim_samples: Vec::new(),
                 };
-                if let Some(order) = order {
+                if let Some(ref order) = prep.order {
                     let ib = xref.doc.header.model_space_insertion_base;
                     let x_mat = child_world.mul(&Mat4::translation(-ib.x, -ib.y, -ib.z));
                     // The child owns its block namespace. Keep the full insert
@@ -5174,8 +5367,8 @@ impl<'a> BuildCtx<'a> {
                                 Some(eff_layer),
                                 space,
                                 &next_path,
-                                vp_frozen,
-                                &[],
+                                child_vp_frozen_owned.as_ref(),
+                                &next_clips,
                                 depth + 1,
                                 &mut xstack,
                             );
@@ -5205,22 +5398,11 @@ impl<'a> BuildCtx<'a> {
                 self.block_instances.extend(xctx.block_instances);
                 for ent in xctx.entities {
                     let ebb = ent.bbox;
-                    if next_clips.is_empty()
-                        || (ent.points.len() == 1
-                            && self.point_passes_clips(
-                                &next_clips,
-                                ent.points[0][0],
-                                ent.points[0][1],
-                            ))
-                        || (ent.points.len() != 1
-                            && self.passes_clips(&next_clips, ebb))
-                    {
-                        inst_bb = Some(match inst_bb {
-                            Some(cur) => union_box(cur, ebb),
-                            None => ebb,
-                        });
-                        self.entities.push(ent);
-                    }
+                    inst_bb = Some(match inst_bb {
+                        Some(cur) => union_box(cur, ebb),
+                        None => ebb,
+                    });
+                    self.entities.push(ent);
                 }
             } else {
                 for &eh in self.sort_index.handle_view(br.handle, &br.entity_handles).iter() {
@@ -5250,15 +5432,22 @@ impl<'a> BuildCtx<'a> {
             // Expand attached ATTRIB entities as text entities too (for top-level / non-grid row 0, col 0)
             if r == 0 && c == 0 {
                 for att in &ins.attributes {
+                    let att_inherited = att.common.layer.is_empty() || att.common.layer == "0";
                     let a_layer = resolve_effective_layer(&att.common.layer, Some(eff_layer));
                     let reason = if att.flags.invisible || att.common.invisible {
                         Some("attribute_hidden")
+                    } else if att_inherited {
+                        None
                     } else {
                         self.layers.hidden_reason(&a_layer, vp_frozen)
                     };
                     if let Some(reason) = reason {
                         self.skipped(att.common.handle.value(), "ATTRIB", space, reason);
                     } else {
+                        let prev_np = self.parent_nonplot;
+                        if !att_inherited {
+                            self.parent_nonplot = !self.layers.is_plottable(&a_layer);
+                        }
                         let ah = att.common.handle.value();
                         if let Some(abb) = self.visit_attrib(
                             att,
@@ -5278,8 +5467,14 @@ impl<'a> BuildCtx<'a> {
                         } else {
                             self.skipped(ah, "ATTRIB", space, "empty_text_or_invalid_anchor");
                         }
+                        self.parent_nonplot = prev_np;
                     }
                 }
+            }
+
+            if !clips.is_empty() && inst_bb.is_none() && !self.point_passes_clips(clips, wx, wy) {
+                self.insert_handle_stack = parent_path;
+                continue;
             }
 
             let final_bb = inst_bb.unwrap_or([wx, wy, wx, wy]);
@@ -5640,7 +5835,7 @@ fn build_scene_with_diagnostics(
     let _building = crate::memory_budget::reserve("scene", doc.entities().count().saturating_mul(1024))?;
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, parent_path);
     let canonical_layer_states = crate::build_layer_states(doc);
-    let layers = LayerTable::from_layer_states(&canonical_layer_states);
+    let mut layers = LayerTable::from_layer_states(&canonical_layer_states);
     let xclip = build_xclip_index(doc);
     let missing_shx_fonts = if shx_dirs.is_empty() {
         crate::shx_font::find_missing_shx_fonts_with_registry(doc, &decode_ctx.shx_registry)
@@ -5681,10 +5876,8 @@ fn build_scene_with_diagnostics(
         SceneMat2D::identity()
     };
 
-    let xref_map: HashMap<String, &crate::fidelity_ext::ResolvedXref> = resolved_xrefs
-        .iter()
-        .map(|xr| (xr.block_name.to_ascii_lowercase(), xr))
-        .collect();
+    let prepared_xrefs = PreparedSceneXref::build_map(&canonical_layer_states, resolved_xrefs);
+    PreparedSceneXref::merge_canonical_layer_names(&prepared_xrefs, &mut layers.canonical_names);
 
     // Assign IDs before walking the layout. Sorting canonical paths makes the
     // numbering independent of hash order, pagination and INSERT traversal.
@@ -5711,10 +5904,11 @@ fn build_scene_with_diagnostics(
         surfaces: &mut surfaces,
         decode_ctx: Arc::clone(&decode_ctx),
         layers: &layers,
+        parent_nonplot: false,
         xclip: &xclip,
         sort_index: &sort_index,
         style_fonts: &style_fonts,
-        xrefs: &xref_map,
+        xrefs: &prepared_xrefs,
         xref_failures,
         xref_issues: &mut xref_issues,
         proxy_banners: crate::cad_protocol::ProxyBannerRegistry::from_doc(doc),
@@ -6616,6 +6810,7 @@ fn owned_query_row(include_points: bool) -> impl Fn(usize, &SceneEntity) -> Scen
                 height: src.height,
                 rotation_deg: src.rotation_deg,
                 occluded_by_wipeout: src.occluded_by_wipeout,
+                nonplot_in_source: src.nonplot_in_source,
                 seg_curvatures: Vec::new(),
                 projected_arc: None,
                 spline_map: None,
@@ -11542,7 +11737,7 @@ fn collect_scene_area_inputs<'a, 's, 'b: 's>(
             "HATCH" | "LWPOLYLINE" | "POLYLINE" | "CIRCLE" | "ELLIPSE" | "SPLINE" | "LINE" | "ARC"
         );
         if is_geom_for_area
-            && !scene.layers.measure_layer(&ent.layer, scope.include_nonplot_layers, !layer_set.is_empty())
+            && !scene.layers.measure_entity(ent, scope.include_nonplot_layers, !layer_set.is_empty())
         {
             let canon = scene.layers.canonical_name(&ent.layer).to_string();
             let entry = excluded_nonplot_map

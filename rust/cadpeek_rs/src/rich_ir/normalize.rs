@@ -32,10 +32,10 @@ use crate::render::{
     Mat2D,
 };
 use crate::{
-    build_layer_states, build_text_style_map, cad_text_has_underline, compute_block_bboxes,
+    build_layer_states, build_text_style_map, cad_text_has_underline,
     compute_block_bboxes_with_xclip,
     detect_ucs_deg, entity_bbox_rotated_indexed, entity_is_visible,
-    expand_insert_boxes_for_smart_bbox, insert_xclip_box_wcs, is_finite_box,
+    expand_insert_boxes_for_smart_bbox, is_finite_box,
     resolve_active_layout, resolve_style_wf_h, resolve_table_cell_text,
     rot_xy, text_anchor_ocs, LayerState, SmartBBoxResult,
 };
@@ -131,9 +131,14 @@ impl<'a> PreparedLayout<'a> {
         let xclip_index = crate::scene_ir::build_xclip_index(doc);
         let blk_bboxes = compute_block_bboxes_with_xclip(doc, &layer_states, Some(&xclip_index));
         let resolved_xrefs = resolve_xrefs_rs(doc, path, 4);
-        let xref_map: HashMap<String, &ResolvedXref> = resolved_xrefs
+        let prepared_xref_boxes = if need_bbox && !resolved_xrefs.is_empty() {
+            PreparedXrefBboxNode::build_map(&layer_states, &resolved_xrefs)
+        } else {
+            HashMap::new()
+        };
+        let xref_names_lower: HashSet<String> = resolved_xrefs
             .iter()
-            .map(|x| (x.block_name.to_ascii_lowercase(), x))
+            .map(|x| x.block_name.to_ascii_lowercase())
             .collect();
 
         let mut visible_entities = 0usize;
@@ -167,21 +172,29 @@ impl<'a> PreparedLayout<'a> {
                 _ => {}
             }
             if need_bbox {
-                let eb_opt = crate::geometry_core::annotated_entity_bbox(
-                    doc, e, &blk_bboxes, &xclip_index, &anno, cos_a, sin_a, do_rot,
-                );
-                let mut pushed_xref = false;
                 if let Some(ins) = cad_kernel::as_insert(e) {
-                    let tiny_or_none = eb_opt
-                        .map(|b| (b.2 - b.0).abs() < 1e-6 && (b.3 - b.1).abs() < 1e-6)
-                        .unwrap_or(true);
-                    if tiny_or_none && xref_map.contains_key(&ins.block_name.to_ascii_lowercase()) {
-                        let mut xboxes = Vec::new();
-                        collect_xref_insert_boxes(
+                    if prepared_xref_boxes.contains_key(&ins.block_name.to_ascii_lowercase()) {
+                        if let Some(att_bb) = xref_insert_attrib_only_bbox(
                             doc,
                             ins,
-                            &xref_map,
-                            Mat2D::identity(),
+                            &layer_states,
+                            &xclip_index,
+                            &anno,
+                            cos_a,
+                            sin_a,
+                            do_rot,
+                        ) {
+                            boxes.push(att_bb);
+                            box_is_text.push(false);
+                        }
+                        let mut xboxes = Vec::new();
+                        collect_prepared_xref_insert_boxes(
+                            doc,
+                            Some(&xclip_index),
+                            ins,
+                            &prepared_xref_boxes,
+                            anno.embedded(),
+                            &[],
                             cos_a,
                             sin_a,
                             do_rot,
@@ -191,15 +204,15 @@ impl<'a> PreparedLayout<'a> {
                         if !xboxes.is_empty() {
                             box_is_text.resize(box_is_text.len() + xboxes.len(), false);
                             boxes.extend(xboxes);
-                            pushed_xref = true;
                         }
+                        continue;
                     }
                 }
-                if !pushed_xref {
-                    if let Some(eb) = eb_opt {
-                        boxes.push(eb);
-                        box_is_text.push(is_text_like_entity(e));
-                    }
+                if let Some(eb) = crate::geometry_core::annotated_entity_bbox(
+                    doc, e, &blk_bboxes, &xclip_index, &anno, cos_a, sin_a, do_rot,
+                ) {
+                    boxes.push(eb);
+                    box_is_text.push(is_text_like_entity(e));
                 }
             }
         }
@@ -213,6 +226,7 @@ impl<'a> PreparedLayout<'a> {
                     &ordered_ents,
                     &layer_states,
                     &xclip_index,
+                    &xref_names_lower,
                     cos_a,
                     sin_a,
                     do_rot,
@@ -313,6 +327,7 @@ fn expand_sparse_inserts_into_boxes(
     ents: &[&EntityType],
     layer_states: &HashMap<String, LayerState>,
     xclip_index: &crate::scene_ir::XClipIndex,
+    xref_names_lower: &HashSet<String>,
     cos_a: f64,
     sin_a: f64,
     do_rot: bool,
@@ -328,11 +343,14 @@ fn expand_sparse_inserts_into_boxes(
             continue;
         }
         if let Some(ins) = cad_kernel::as_insert(e) {
+            if xref_names_lower.contains(&ins.block_name.to_ascii_lowercase()) {
+                continue;
+            }
             if !crate::scene_ir::evaluate_entity_annotative_mat2d(doc, e, &scale)
                 .is_some_and(|mat| mat.is_identity()) {
                 continue;
             }
-            if insert_xclip_box_wcs(doc, Some(xclip_index), ins).is_none() {
+            if xclip_index.get(ins).is_none() {
                 let before = expanded.len();
                 expand_insert_boxes_for_smart_bbox(
                     doc,
@@ -407,14 +425,20 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
     box_is_text: &mut Vec<bool>,
 ) -> Option<SmartBBoxResult> {
     let resolved_xrefs = resolve_xrefs_rs(doc, path, 4);
-    let xref_map: HashMap<String, &ResolvedXref> = resolved_xrefs
+    let prepared_xref_boxes = if !resolved_xrefs.is_empty() {
+        PreparedXrefBboxNode::build_map(layer_states, &resolved_xrefs)
+    } else {
+        HashMap::new()
+    };
+    let xref_names_lower: HashSet<String> = resolved_xrefs
         .iter()
-        .map(|x| (x.block_name.to_ascii_lowercase(), x))
+        .map(|x| x.block_name.to_ascii_lowercase())
         .collect();
     let is_ps = !raw_layout.eq_ignore_ascii_case("Model");
     let mut ps_viewports: Vec<&'a acadrust::entities::Viewport> = Vec::new();
+    let anno_scale = cad_enablers::document_annotation_scale(doc).name;
 
-    if !xref_map.is_empty() || is_ps {
+    if !prepared_xref_boxes.is_empty() || is_ps {
         for &e in ents {
             if is_ps {
                 if let EntityType::Viewport(vpe) = e {
@@ -426,50 +450,63 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
             if !entity_is_visible(e, layer_states) {
                 continue;
             }
+            let Some(anno) = crate::scene_ir::evaluate_entity_annotative_mat2d(doc, e, &anno_scale) else {
+                continue;
+            };
             if let Some(ins) = cad_kernel::as_insert(e) {
-                if xref_map.contains_key(&ins.block_name.to_ascii_lowercase()) {
-                    let eb_opt = entity_bbox_rotated_indexed(
+                if prepared_xref_boxes.contains_key(&ins.block_name.to_ascii_lowercase()) {
+                    if let Some(eb) = crate::geometry_core::annotated_entity_bbox(
                         doc,
                         e,
                         blk_bboxes,
-                        Some(xclip_index),
+                        xclip_index,
+                        &anno,
                         cos_a,
                         sin_a,
                         do_rot,
-                    );
-                    let tiny_or_none = eb_opt
-                        .map(|b| (b.2 - b.0).abs() < 1e-6 && (b.3 - b.1).abs() < 1e-6)
-                        .unwrap_or(true);
-                    if tiny_or_none {
-                        let mut xboxes = Vec::new();
-                        collect_xref_insert_boxes(
-                            doc,
-                            ins,
-                            &xref_map,
-                            Mat2D::identity(),
-                            cos_a,
-                            sin_a,
-                            do_rot,
-                            0,
-                            &mut xboxes,
-                        );
-                        if !xboxes.is_empty() {
-                            if let Some(eb) = eb_opt {
-                                if let Some(pos) = boxes.iter().position(|&b| {
-                                    (b.0 - eb.0).abs() < 1e-9
-                                        && (b.1 - eb.1).abs() < 1e-9
-                                        && (b.2 - eb.2).abs() < 1e-9
-                                        && (b.3 - eb.3).abs() < 1e-9
-                                }) {
-                                    boxes.swap_remove(pos);
-                                    if pos < box_is_text.len() {
-                                        box_is_text.swap_remove(pos);
-                                    }
-                                }
+                    ) {
+                        if let Some(pos) = boxes.iter().position(|&b| {
+                            (b.0 - eb.0).abs() < 1e-9
+                                && (b.1 - eb.1).abs() < 1e-9
+                                && (b.2 - eb.2).abs() < 1e-9
+                                && (b.3 - eb.3).abs() < 1e-9
+                        }) {
+                            boxes.swap_remove(pos);
+                            if pos < box_is_text.len() {
+                                box_is_text.swap_remove(pos);
                             }
-                            box_is_text.resize(box_is_text.len() + xboxes.len(), false);
-                            boxes.extend(xboxes);
                         }
+                    }
+                    if let Some(att_bb) = xref_insert_attrib_only_bbox(
+                        doc,
+                        ins,
+                        layer_states,
+                        xclip_index,
+                        &anno,
+                        cos_a,
+                        sin_a,
+                        do_rot,
+                    ) {
+                        boxes.push(att_bb);
+                        box_is_text.push(false);
+                    }
+                    let mut xboxes = Vec::new();
+                    collect_prepared_xref_insert_boxes(
+                        doc,
+                        Some(xclip_index),
+                        ins,
+                        &prepared_xref_boxes,
+                        anno.embedded(),
+                        &[],
+                        cos_a,
+                        sin_a,
+                        do_rot,
+                        0,
+                        &mut xboxes,
+                    );
+                    if !xboxes.is_empty() {
+                        box_is_text.resize(box_is_text.len() + xboxes.len(), false);
+                        boxes.extend(xboxes);
                     }
                 }
             }
@@ -482,6 +519,7 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
             ents,
             layer_states,
             xclip_index,
+            &xref_names_lower,
             cos_a,
             sin_a,
             do_rot,
@@ -513,11 +551,188 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn collect_xref_insert_boxes(
-    parent_doc: &CadDocument,
+fn xref_insert_attrib_only_bbox(
+    doc: &CadDocument,
     ins: &acadrust::entities::Insert,
-    xref_map: &HashMap<String, &ResolvedXref>,
-    parent_mat: Mat2D,
+    layer_states: &HashMap<String, LayerState>,
+    xclip_index: &crate::scene_ir::XClipIndex,
+    anno: &crate::scene_ir::SceneMat2D,
+    cos_a: f64,
+    sin_a: f64,
+    do_rot: bool,
+) -> Option<(f64, f64, f64, f64)> {
+    if ins.attributes.is_empty() {
+        return None;
+    }
+    if anno.is_identity() {
+        return crate::geometry_core::transform_insert_local_box_rotated_with_layers(
+            doc,
+            ins,
+            None,
+            Some(layer_states),
+            Some(xclip_index),
+            cos_a,
+            sin_a,
+            do_rot,
+        );
+    }
+    let (l, b, r, t) = crate::geometry_core::transform_insert_local_box_rotated_with_layers(
+        doc,
+        ins,
+        None,
+        Some(layer_states),
+        Some(xclip_index),
+        1.0,
+        0.0,
+        false,
+    )?;
+    let mat = [anno.a, anno.b, anno.c, anno.d, anno.tx, anno.ty];
+    crate::geometry_core::visual_corners_aabb_xf(
+        Some([(l, b), (r, b), (r, t), (l, t)]),
+        Some(mat),
+        do_rot,
+        cos_a,
+        sin_a,
+    )
+    .map(|[x0, y0, x1, y1]| (x0, y0, x1, y1))
+}
+
+enum XrefModelBboxEntry<'a> {
+    ChildXref(&'a acadrust::entities::Insert),
+    LocalInsert {
+        ins: &'a acadrust::entities::Insert,
+        unclipped_box: Option<(f64, f64, f64, f64)>,
+    },
+    Segment(acadrust::types::Vector3, acadrust::types::Vector3),
+    Point(acadrust::types::Vector3),
+    Box((f64, f64, f64, f64)),
+}
+
+struct PreparedXrefBboxNode<'a> {
+    xref: &'a ResolvedXref,
+    eff_layer_states: HashMap<String, LayerState>,
+    xclip_index: crate::scene_ir::XClipIndex,
+    local_entries: Vec<XrefModelBboxEntry<'a>>,
+    children: HashMap<String, PreparedXrefBboxNode<'a>>,
+}
+
+impl<'a> PreparedXrefBboxNode<'a> {
+    fn build_map(
+        parent_layer_states: &HashMap<String, LayerState>,
+        resolved: &'a [ResolvedXref],
+    ) -> HashMap<String, Self> {
+        let mut out = HashMap::with_capacity(resolved.len());
+        for xr in resolved {
+            let eff_layer_states = crate::effective_xref_layer_states(parent_layer_states, xr);
+            let xclip_index = crate::scene_ir::build_xclip_index(&xr.doc);
+            let blk_bboxes = crate::geometry_core::compute_block_bboxes_with_xclip(
+                &xr.doc,
+                &eff_layer_states,
+                Some(&xclip_index),
+            );
+            let children = Self::build_map(&eff_layer_states, &xr.children);
+            let anno_scale = cad_enablers::document_annotation_scale(&xr.doc).name;
+            let mut local_entries = Vec::new();
+            if let Some(model) = xr.doc.block_records.get("*Model_Space") {
+                for xe in model.entity_handles.iter().filter_map(|h| xr.doc.get_entity(*h)) {
+                    if !entity_is_visible(xe, &eff_layer_states) {
+                        continue;
+                    }
+                    let Some(anno) = crate::scene_ir::evaluate_entity_annotative_mat2d(
+                        &xr.doc,
+                        xe,
+                        &anno_scale,
+                    ) else {
+                        continue;
+                    };
+                    if let Some(sub_ins) = cad_kernel::as_insert(xe) {
+                        if children.contains_key(&sub_ins.block_name.to_ascii_lowercase()) {
+                            local_entries.push(XrefModelBboxEntry::ChildXref(sub_ins));
+                            continue;
+                        }
+                        if anno.is_identity() {
+                            let unclipped_box =
+                                crate::geometry_core::entity_bbox_rotated_indexed_with_layers(
+                                    &xr.doc,
+                                    xe,
+                                    &blk_bboxes,
+                                    Some(&eff_layer_states),
+                                    Some(&xclip_index),
+                                    1.0,
+                                    0.0,
+                                    false,
+                                );
+                            local_entries.push(XrefModelBboxEntry::LocalInsert {
+                                ins: sub_ins,
+                                unclipped_box,
+                            });
+                            continue;
+                        }
+                    }
+                    if anno.is_identity() {
+                        match xe {
+                            EntityType::Line(ln) => {
+                                local_entries.push(XrefModelBboxEntry::Segment(ln.start, ln.end));
+                                continue;
+                            }
+                            EntityType::Point(pt) => {
+                                local_entries.push(XrefModelBboxEntry::Point(pt.location));
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                    let bb_opt = if anno.is_identity() {
+                        crate::geometry_core::entity_bbox_rotated_indexed_with_layers(
+                            &xr.doc,
+                            xe,
+                            &blk_bboxes,
+                            Some(&eff_layer_states),
+                            Some(&xclip_index),
+                            1.0,
+                            0.0,
+                            false,
+                        )
+                    } else {
+                        crate::geometry_core::annotated_entity_bbox(
+                            &xr.doc,
+                            xe,
+                            &blk_bboxes,
+                            &xclip_index,
+                            &anno,
+                            1.0,
+                            0.0,
+                            false,
+                        )
+                    };
+                    if let Some(bb) = bb_opt {
+                        local_entries.push(XrefModelBboxEntry::Box(bb));
+                    }
+                }
+            }
+            out.insert(
+                xr.block_name.to_ascii_lowercase(),
+                Self {
+                    xref: xr,
+                    eff_layer_states,
+                    xclip_index,
+                    local_entries,
+                    children,
+                },
+            );
+        }
+        out
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_prepared_xref_insert_boxes(
+    parent_doc: &CadDocument,
+    parent_xclip_index: Option<&crate::scene_ir::XClipIndex>,
+    ins: &acadrust::entities::Insert,
+    xref_map: &HashMap<String, PreparedXrefBboxNode<'_>>,
+    parent_mat: Mat4,
+    clips: &[crate::scene_ir::ActiveClip],
     cos_a: f64,
     sin_a: f64,
     do_rot: bool,
@@ -529,123 +744,186 @@ fn collect_xref_insert_boxes(
     if crate::check_block_expand(depth, &ins.block_name, &[]) != crate::BlockExpandGuard::Allow {
         return;
     }
-    let Some(xref) = xref_map.get(&ins.block_name.to_ascii_lowercase()).copied() else {
+    let Some(node) = xref_map.get(&ins.block_name.to_ascii_lowercase()) else {
         return;
     };
     let base_pt = cad_kernel::block_base_point(parent_doc, &ins.block_name);
-
-    let child_xref_map: HashMap<String, &ResolvedXref> = xref
-        .children
-        .iter()
-        .map(|c| (c.block_name.to_ascii_lowercase(), c))
-        .collect();
-    let xref_blk_bboxes = compute_block_bboxes(&xref.doc, &xref.layer_states);
-    let xref_xclip = crate::scene_ir::build_xclip_index(&xref.doc);
-    let xclip_box = if depth == 0 {
-        insert_xclip_box_wcs(parent_doc, None, ins)
+    let owned_single_clip = if parent_xclip_index.is_none() && ins.common.xdictionary_handle.is_some() {
+        crate::scene_ir::XClipIndex::resolve_single_clip(parent_doc, ins)
     } else {
         None
     };
-    let Some(model) = xref.doc.block_records.get("*Model_Space") else {
-        return;
+    let local_clip = parent_xclip_index
+        .and_then(|idx| idx.get(ins))
+        .or(owned_single_clip.as_ref());
+
+    let rot_mat = if do_rot {
+        Mat4::rotation_z(sin_a.atan2(cos_a))
+    } else {
+        Mat4::IDENTITY
+    };
+    let apply_rot = |x: f64, y: f64| -> (f64, f64) {
+        if do_rot { rot_xy(x, y, cos_a, sin_a) } else { (x, y) }
+    };
+    let clamp_to_clips =
+        |mut wb: (f64, f64, f64, f64), active: &[crate::scene_ir::ActiveClip]| -> Option<(f64, f64, f64, f64)> {
+            if !is_finite_box(wb) {
+                return None;
+            }
+            for c in active {
+                wb = c.clamp_box(wb)?;
+            }
+            Some(wb)
+        };
+
+    let insbase = node.xref.doc.header.model_space_insertion_base;
+    let total_cells = cad_kernel::minsert_raw_cell_count(ins);
+    let (cells, _) = if clips.is_empty() && local_clip.is_none() && total_cells > 64 {
+        cad_kernel::expand_insert_corner_cells_se3(ins, base_pt, None, cad_kernel::MAX_MINSERT_DIM)
+    } else {
+        cad_kernel::expand_insert_cells_se3(ins, base_pt, None, cad_kernel::MAX_MINSERT_DIM)
     };
 
-    let insbase = xref.doc.header.model_space_insertion_base;
-    let (corner_cells, _) = cad_kernel::expand_insert_corner_cells_se3(
-        ins,
-        base_pt,
-        Some(insbase),
-        cad_kernel::MAX_MINSERT_DIM,
-    );
-    for cell in corner_cells {
-        let ca = cell.mat2d();
-        let eff_mat = parent_mat.mul(&Mat2D {
-            a: ca[0],
-            b: ca[1],
-            c: ca[2],
-            d: ca[3],
-            tx: ca[4],
-            ty: ca[5],
-        });
+    let mut next_clips = clips.to_vec();
+    for cell in cells {
+        let child_world = parent_mat.mul(&cell.mat4);
+        next_clips.truncate(clips.len());
+        if let Some(clip) = local_clip {
+            next_clips.push(crate::scene_ir::ActiveClip::new(
+                clip.placed(|x, y| {
+                    let (wx, wy) = child_world.apply_xy(x, y);
+                    apply_rot(wx, wy)
+                }),
+                clip.inverted,
+            ));
+        }
+        let x_mat = child_world.mul(&Mat4::translation(-insbase.x, -insbase.y, -insbase.z));
+        let rx_mat = rot_mat.mul(&x_mat);
 
-        for xe in model.entity_handles.iter().filter_map(|h| xref.doc.get_entity(*h)) {
-            if !entity_is_visible(xe, &xref.layer_states) {
-                continue;
-            }
-            if let Some(sub_ins) = cad_kernel::as_insert(xe) {
-                if child_xref_map.contains_key(&sub_ins.block_name.to_ascii_lowercase()) {
-                    let before = out.len();
-                    collect_xref_insert_boxes(
-                        &xref.doc,
+        for entry in &node.local_entries {
+            match *entry {
+                XrefModelBboxEntry::ChildXref(sub_ins) => {
+                    if let Some(att_bb) = xref_insert_attrib_only_bbox(
+                        &node.xref.doc,
                         sub_ins,
-                        &child_xref_map,
-                        eff_mat,
+                        &node.eff_layer_states,
+                        &node.xclip_index,
+                        &crate::scene_ir::SceneMat2D::identity(),
+                        1.0,
+                        0.0,
+                        false,
+                    ) {
+                        let corners = [
+                            (att_bb.0, att_bb.1),
+                            (att_bb.2, att_bb.1),
+                            (att_bb.2, att_bb.3),
+                            (att_bb.0, att_bb.3),
+                        ];
+                        let (mut x0, mut y0, mut x1, mut y1) =
+                            (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+                        for (cx, cy) in corners {
+                            let (rx, ry) = rx_mat.apply_xy(cx, cy);
+                            x0 = x0.min(rx);
+                            y0 = y0.min(ry);
+                            x1 = x1.max(rx);
+                            y1 = y1.max(ry);
+                        }
+                        if let Some(wb) = clamp_to_clips((x0, y0, x1, y1), &next_clips) {
+                            out.push(wb);
+                        }
+                    }
+                    collect_prepared_xref_insert_boxes(
+                        &node.xref.doc,
+                        Some(&node.xclip_index),
+                        sub_ins,
+                        &node.children,
+                        x_mat,
+                        &next_clips,
                         cos_a,
                         sin_a,
                         do_rot,
                         depth + 1,
                         out,
                     );
-                    if out.len() > before {
-                        continue;
+                }
+                XrefModelBboxEntry::LocalInsert {
+                    ins: sub_ins,
+                    unclipped_box,
+                } => {
+                    if !next_clips.is_empty() || node.xclip_index.get(sub_ins).is_some() {
+                        let mut budget = 2048usize;
+                        let mut visiting = HashSet::new();
+                        match crate::geometry_core::exact_insert_bbox_mat4_with_clips(
+                            &node.xref.doc,
+                            sub_ins,
+                            &rx_mat,
+                            Some(&node.eff_layer_states),
+                            Some(&node.xclip_index),
+                            &next_clips,
+                            &mut visiting,
+                            &mut budget,
+                            depth + 1,
+                        ) {
+                            crate::geometry_core::ExactInsertBbox::Computed(Some(wb)) => {
+                                out.push(wb);
+                                continue;
+                            }
+                            crate::geometry_core::ExactInsertBbox::Computed(None) => continue,
+                            crate::geometry_core::ExactInsertBbox::Fallback => {}
+                        }
+                    }
+                    if let Some((bx0, by0, bx1, by1)) = unclipped_box {
+                        let corners = [(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)];
+                        let (mut x0, mut y0, mut x1, mut y1) =
+                            (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+                        for (cx, cy) in corners {
+                            let (rx, ry) = rx_mat.apply_xy(cx, cy);
+                            x0 = x0.min(rx);
+                            y0 = y0.min(ry);
+                            x1 = x1.max(rx);
+                            y1 = y1.max(ry);
+                        }
+                        if let Some(wb) = clamp_to_clips((x0, y0, x1, y1), &next_clips) {
+                            out.push(wb);
+                        }
                     }
                 }
-            }
-            if let Some((bx0, by0, bx1, by1)) = entity_bbox_rotated_indexed(
-                &xref.doc,
-                xe,
-                &xref_blk_bboxes,
-                Some(&xref_xclip),
-                1.0,
-                0.0,
-                false,
-            ) {
-                let corners = [(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)];
-                let mut xmin = f64::INFINITY;
-                let mut ymin = f64::INFINITY;
-                let mut xmax = f64::NEG_INFINITY;
-                let mut ymax = f64::NEG_INFINITY;
-                for (cx, cy) in corners {
-                    let (wx, wy) = eff_mat.apply(cx, cy);
-                    let (rx, ry) = if do_rot {
-                        rot_xy(wx, wy, cos_a, sin_a)
-                    } else {
-                        (wx, wy)
-                    };
-                    xmin = xmin.min(rx);
-                    ymin = ymin.min(ry);
-                    xmax = xmax.max(rx);
-                    ymax = ymax.max(ry);
-                }
-                if is_finite_box((xmin, ymin, xmax, ymax)) {
-                    let mut wb = (xmin, ymin, xmax, ymax);
-                    if let Some((cx0, cy0, cx1, cy1)) = xclip_box {
-                        let cpts = [(cx0, cy0), (cx1, cy0), (cx1, cy1), (cx0, cy1)];
-                        let mut cxmin = f64::INFINITY;
-                        let mut cymin = f64::INFINITY;
-                        let mut cxmax = f64::NEG_INFINITY;
-                        let mut cymax = f64::NEG_INFINITY;
-                        for (px, py) in cpts {
-                            let (rx, ry) = if do_rot {
-                                rot_xy(px, py, cos_a, sin_a)
-                            } else {
-                                (px, py)
-                            };
-                            cxmin = cxmin.min(rx);
-                            cymin = cymin.min(ry);
-                            cxmax = cxmax.max(rx);
-                            cymax = cymax.max(ry);
+                XrefModelBboxEntry::Segment(s0, s1) => {
+                    let p0 = rx_mat.apply_xyz_xy(s0.x, s0.y, s0.z);
+                    let p1 = rx_mat.apply_xyz_xy(s1.x, s1.y, s1.z);
+                    if next_clips.is_empty() {
+                        let wb = (p0.0.min(p1.0), p0.1.min(p1.1), p0.0.max(p1.0), p0.1.max(p1.1));
+                        if is_finite_box(wb) {
+                            out.push(wb);
                         }
-                        let ix0 = wb.0.max(cxmin);
-                        let iy0 = wb.1.max(cymin);
-                        let ix1 = wb.2.min(cxmax);
-                        let iy1 = wb.3.min(cymax);
-                        if ix1 < ix0 || iy1 < iy0 {
-                            continue;
+                    } else if let Some(wb) =
+                        crate::scene_ir::ActiveClip::clip_segments_bbox(&next_clips, p0, p1)
+                    {
+                        if is_finite_box(wb) {
+                            out.push(wb);
                         }
-                        wb = (ix0, iy0, ix1, iy1);
                     }
-                    out.push(wb);
+                }
+                XrefModelBboxEntry::Point(pt) => {
+                    let (rx, ry) = rx_mat.apply_xyz_xy(pt.x, pt.y, pt.z);
+                    if rx.is_finite() && ry.is_finite() && next_clips.iter().all(|c| c.passes(rx, ry)) {
+                        out.push((rx, ry, rx, ry));
+                    }
+                }
+                XrefModelBboxEntry::Box((bx0, by0, bx1, by1)) => {
+                    let corners = [(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)];
+                    let (mut xmin, mut ymin, mut xmax, mut ymax) =
+                        (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+                    for (cx, cy) in corners {
+                        let (rx, ry) = rx_mat.apply_xy(cx, cy);
+                        xmin = xmin.min(rx);
+                        ymin = ymin.min(ry);
+                        xmax = xmax.max(rx);
+                        ymax = ymax.max(ry);
+                    }
+                    if let Some(wb) = clamp_to_clips((xmin, ymin, xmax, ymax), &next_clips) {
+                        out.push(wb);
+                    }
                 }
             }
         }
@@ -742,21 +1020,78 @@ fn resolve_lineweight_mm_x100(
 // Core Normalizer Context
 // ============================================================================
 
+struct PreparedRichXref<'a> {
+    xref: &'a ResolvedXref,
+    eff_layer_states: Arc<HashMap<String, LayerState>>,
+    sort_index: Arc<SortOrderIndex<'a>>,
+    text_styles: Arc<HashMap<String, (f64, f64)>>,
+    text_style_fonts: Arc<HashMap<String, (String, String)>>,
+    xclip_index: Arc<crate::scene_ir::XClipIndex>,
+    anno_active_scale_name: String,
+    lt_by_handle: Arc<HashMap<Handle, String>>,
+    complex_linetypes: Arc<HashMap<String, &'a LineType>>,
+    proxy_banners: crate::cad_protocol::ProxyBannerRegistry,
+    children: Arc<HashMap<String, Arc<PreparedRichXref<'a>>>>,
+}
+
+impl<'a> PreparedRichXref<'a> {
+    fn build_map(
+        parent_layer_states: &HashMap<String, LayerState>,
+        resolved: &'a [ResolvedXref],
+        merged_linetypes: &mut HashMap<String, Vec<f64>>,
+    ) -> Arc<HashMap<String, Arc<Self>>> {
+        let mut out = HashMap::with_capacity(resolved.len());
+        for xr in resolved {
+            let eff_layer_states = Arc::new(crate::effective_xref_layer_states(parent_layer_states, xr));
+            let (child_lt, child_lt_h) = build_linetype_tables(&xr.doc);
+            for (k, v) in child_lt {
+                merged_linetypes.entry(k).or_insert(v);
+            }
+            let child_complex_lt: HashMap<String, &'a LineType> = xr
+                .doc
+                .line_types
+                .iter()
+                .filter(|lt| linetype::is_complex_linetype(lt))
+                .map(|lt| (lt.name.to_ascii_lowercase(), lt))
+                .collect();
+            let children = Self::build_map(&eff_layer_states, &xr.children, merged_linetypes);
+            out.insert(
+                xr.block_name.to_ascii_lowercase(),
+                Arc::new(Self {
+                    xref: xr,
+                    eff_layer_states,
+                    sort_index: Arc::new(SortOrderIndex::build(&xr.doc)),
+                    text_styles: Arc::new(xr.text_styles.clone()),
+                    text_style_fonts: Arc::new(build_text_style_font_map(&xr.doc)),
+                    xclip_index: Arc::new(crate::scene_ir::build_xclip_index(&xr.doc)),
+                    anno_active_scale_name: cad_enablers::document_annotation_scale(&xr.doc).name,
+                    lt_by_handle: Arc::new(child_lt_h),
+                    complex_linetypes: Arc::new(child_complex_lt),
+                    proxy_banners: crate::cad_protocol::ProxyBannerRegistry::from_doc(&xr.doc),
+                    children,
+                }),
+            );
+        }
+        Arc::new(out)
+    }
+}
+
 struct RichBuildCtx<'a> {
     curves: crate::curve_cache::CurveCache,
     doc: &'a CadDocument,
     decode_ctx: Arc<crate::decode_ctx::DocDecodeCtx>,
     parent_path: &'a Path,
-    layer_states: &'a HashMap<String, LayerState>,
-    sort_index: SortOrderIndex<'a>,
-    text_styles: HashMap<String, (f64, f64)>,
-    text_style_fonts: HashMap<String, (String, String)>,
-    xref_map: HashMap<String, &'a ResolvedXref>,
-    xclip_index: crate::scene_ir::XClipIndex,
+    layer_states: Arc<HashMap<String, LayerState>>,
+    sort_index: Arc<SortOrderIndex<'a>>,
+    text_styles: Arc<HashMap<String, (f64, f64)>>,
+    text_style_fonts: Arc<HashMap<String, (String, String)>>,
+    xref_map: Arc<HashMap<String, Arc<PreparedRichXref<'a>>>>,
+    xclip_index: Arc<crate::scene_ir::XClipIndex>,
     anno_active_scale_name: String,
-    lt_by_handle: HashMap<Handle, String>,
-    complex_linetypes: HashMap<String, &'a LineType>,
+    lt_by_handle: Arc<HashMap<Handle, String>>,
+    complex_linetypes: Arc<HashMap<String, &'a LineType>>,
     merged_linetypes: HashMap<String, Vec<f64>>,
+    in_xref: bool,
     shx_reg: Option<Arc<crate::shx_font::ShxFontRegistry>>,
     layout_font: Option<&'a crate::lazy_font::LazyFont>,
     global_lt_scale: f64,
@@ -1649,37 +1984,22 @@ impl<'a> RichBuildCtx<'a> {
             .map(|br| br.flags.is_xref || br.flags.is_xref_overlay || br.entity_handles.is_empty())
             .unwrap_or(true);
         if is_xref_or_empty {
-            if let Some(xref) = self.xref_map.get(&bname.to_ascii_lowercase()).copied() {
+            if let Some(prep) = self.xref_map.get(&bname.to_ascii_lowercase()).cloned() {
+                let xref = prep.xref;
                 let ib = xref.doc.header.model_space_insertion_base;
                 let eff_mat = eff_mat.mul(&Mat4::translation(-ib.x, -ib.y, -ib.z));
-                let child_xref_map: HashMap<String, &'a ResolvedXref> = xref
-                    .children
-                    .iter()
-                    .map(|c| (c.block_name.to_ascii_lowercase(), c))
-                    .collect();
-                let (child_lt, child_lt_h) = build_linetype_tables(&xref.doc);
-                for (k, v) in child_lt {
-                    self.merged_linetypes.entry(k).or_insert(v);
-                }
-                let child_complex_lt: HashMap<String, &'a LineType> = xref
-                    .doc
-                    .line_types
-                    .iter()
-                    .filter(|lt| linetype::is_complex_linetype(lt))
-                    .map(|lt| (lt.name.to_ascii_lowercase(), lt))
-                    .collect();
-                let child_ts_fonts = build_text_style_font_map(&xref.doc);
-                let child_sort = SortOrderIndex::build(&xref.doc);
 
                 let old_doc = self.doc;
                 let old_path = std::mem::replace(&mut self.parent_path, &xref.resolved_path);
                 let prefix = format!("{}|", xref.block_name.to_ascii_lowercase());
                 let old_frozen = std::mem::take(&mut self.vp_frozen_layers);
-                self.vp_frozen_layers = old_frozen.iter().filter_map(|s|
-                    s.strip_prefix(&prefix).map(str::to_owned)).collect();
+                self.vp_frozen_layers = old_frozen
+                    .iter()
+                    .filter_map(|s| s.strip_prefix(&prefix).map(str::to_owned))
+                    .collect();
                 let old_overrides = std::mem::take(&mut self.vp_layer_overrides);
                 if !old_overrides.is_empty() {
-                    self.vp_layer_overrides = xref.layer_states.clone();
+                    self.vp_layer_overrides = (*prep.eff_layer_states).clone();
                     for (key, value) in &old_overrides {
                         if let Some(child) = key.strip_prefix(&prefix) {
                             self.vp_layer_overrides.insert(child.to_owned(), value.clone());
@@ -1688,29 +2008,27 @@ impl<'a> RichBuildCtx<'a> {
                 }
                 let old_decode_ctx =
                     std::mem::replace(&mut self.decode_ctx, Arc::clone(&xref.decode_ctx));
-                let old_ls = self.layer_states;
-                let old_sort = std::mem::replace(&mut self.sort_index, child_sort);
-                let old_ts = std::mem::replace(&mut self.text_styles, xref.text_styles.clone());
-                let old_ts_fonts = std::mem::replace(&mut self.text_style_fonts, child_ts_fonts);
-                let old_lt_h = std::mem::replace(&mut self.lt_by_handle, child_lt_h);
-                let old_complex_lt = std::mem::replace(&mut self.complex_linetypes, child_complex_lt);
-                let old_xref_map = std::mem::replace(&mut self.xref_map, child_xref_map);
-                let old_xclip_index = std::mem::replace(
-                    &mut self.xclip_index,
-                    crate::scene_ir::build_xclip_index(&xref.doc),
-                );
+                let old_ls = std::mem::replace(&mut self.layer_states, Arc::clone(&prep.eff_layer_states));
+                let old_sort = std::mem::replace(&mut self.sort_index, Arc::clone(&prep.sort_index));
+                let old_ts = std::mem::replace(&mut self.text_styles, Arc::clone(&prep.text_styles));
+                let old_ts_fonts =
+                    std::mem::replace(&mut self.text_style_fonts, Arc::clone(&prep.text_style_fonts));
+                let old_lt_h = std::mem::replace(&mut self.lt_by_handle, Arc::clone(&prep.lt_by_handle));
+                let old_complex_lt =
+                    std::mem::replace(&mut self.complex_linetypes, Arc::clone(&prep.complex_linetypes));
+                let old_xref_map = std::mem::replace(&mut self.xref_map, Arc::clone(&prep.children));
+                let old_xclip_index =
+                    std::mem::replace(&mut self.xclip_index, Arc::clone(&prep.xclip_index));
                 let old_anno_scale = std::mem::replace(
                     &mut self.anno_active_scale_name,
-                    cad_enablers::document_annotation_scale(&xref.doc).name,
+                    prep.anno_active_scale_name.clone(),
                 );
-                let old_proxy_banners = std::mem::replace(
-                    &mut self.proxy_banners,
-                    crate::cad_protocol::ProxyBannerRegistry::from_doc(&xref.doc),
-                );
+                let old_proxy_banners =
+                    std::mem::replace(&mut self.proxy_banners, prep.proxy_banners.clone());
                 let old_lt_scale = self.global_lt_scale;
+                let old_in_xref = std::mem::replace(&mut self.in_xref, true);
 
                 self.doc = &xref.doc;
-                self.layer_states = &xref.layer_states;
                 self.global_lt_scale = xref.doc.header.linetype_scale.abs().max(1e-4);
 
                 if let Some(mbr) = xref.doc.block_records.get("*Model_Space") {
@@ -1752,6 +2070,7 @@ impl<'a> RichBuildCtx<'a> {
                 self.anno_active_scale_name = old_anno_scale;
                 self.proxy_banners = old_proxy_banners;
                 self.global_lt_scale = old_lt_scale;
+                self.in_xref = old_in_xref;
                 return;
             }
         }
@@ -1833,18 +2152,22 @@ impl<'a> RichBuildCtx<'a> {
         if c.invisible {
             return self.skip_entity(e, "entity_hidden");
         }
+        let inherited_parent =
+            (c.layer.is_empty() || c.layer == "0") && depth > 0 && !parent_layer.is_empty();
         let eff_layer = cad_kernel::effective_child_layer(&c.layer, parent_layer, depth);
         let eff_layer_lower = eff_layer.to_ascii_lowercase();
-        if !self
-            .layer_states
-            .get(&eff_layer_lower)
-            .map(|ls| ls.visible)
-            .unwrap_or(true)
-        {
-            return self.skip_entity(e, "layer_hidden");
-        }
-        if !self.vp_frozen_layers.is_empty() && self.vp_frozen_layers.contains(&eff_layer_lower) {
-            return self.skip_entity(e, "viewport_frozen");
+        if !(self.in_xref && inherited_parent) {
+            if !self
+                .layer_states
+                .get(&eff_layer_lower)
+                .map(|ls| ls.visible)
+                .unwrap_or(true)
+            {
+                return self.skip_entity(e, "layer_hidden");
+            }
+            if !self.vp_frozen_layers.is_empty() && self.vp_frozen_layers.contains(&eff_layer_lower) {
+                return self.skip_entity(e, "viewport_frozen");
+            }
         }
         if let Some(ref lf) = self.layer_filter {
             if !cad_kernel::is_insert(e) && !lf.contains(&eff_layer_lower) {
@@ -1882,8 +2205,8 @@ impl<'a> RichBuildCtx<'a> {
             return self.skip_entity(e, "text_only");
         }
 
-        let eff_layer_states = if self.vp_layer_overrides.is_empty() {
-            self.layer_states
+        let eff_layer_states: &HashMap<String, LayerState> = if self.vp_layer_overrides.is_empty() {
+            &self.layer_states
         } else {
             &self.vp_layer_overrides
         };
@@ -2334,7 +2657,7 @@ impl<'a> RichBuildCtx<'a> {
                                 let gc0 = resolve_entity_color(
                                     h.gradient_color.colors[0].color,
                                     &eff_layer_lower,
-                                    self.layer_states,
+                                    &self.layer_states,
                                     parent_color,
                                 );
                                 if h.gradient_color.colors.len() >= 2 {
@@ -2342,7 +2665,7 @@ impl<'a> RichBuildCtx<'a> {
                                         h.gradient_color.colors[h.gradient_color.colors.len() - 1]
                                             .color,
                                         &eff_layer_lower,
-                                        self.layer_states,
+                                        &self.layer_states,
                                         parent_color,
                                     );
                                     let w0 = plane.apply_xy(0., 0.);
@@ -2366,7 +2689,7 @@ impl<'a> RichBuildCtx<'a> {
                                 let mp_col = resolve_entity_color(
                                     h.mpolygon_hatch_color,
                                     &eff_layer_lower,
-                                    self.layer_states,
+                                    &self.layer_states,
                                     parent_color,
                                 );
                                 self.styles.intern(StyleEntry {
@@ -3579,22 +3902,25 @@ impl<'a> RichBuildCtx<'a> {
                         self.style_font_name(&att.text_style),
                     );
                     if !txt.is_empty() {
+                        let att_inherited = att.common.layer.is_empty() || att.common.layer == "0";
                         let a_layer = cad_kernel::effective_child_layer(&att.common.layer, eff_layer, depth + 1);
                         let a_layer_lower = a_layer.to_ascii_lowercase();
-                        if !self
-                            .layer_states
-                            .get(&a_layer_lower)
-                            .map(|ls| ls.visible)
-                            .unwrap_or(true)
-                        {
-                            skip("layer_hidden");
-                            continue;
-                        }
-                        if !self.vp_frozen_layers.is_empty()
-                            && self.vp_frozen_layers.contains(&a_layer_lower)
-                        {
-                            skip("viewport_frozen");
-                            continue;
+                        if !(self.in_xref && att_inherited && !eff_layer.is_empty()) {
+                            if !self
+                                .layer_states
+                                .get(&a_layer_lower)
+                                .map(|ls| ls.visible)
+                                .unwrap_or(true)
+                            {
+                                skip("layer_hidden");
+                                continue;
+                            }
+                            if !self.vp_frozen_layers.is_empty()
+                                && self.vp_frozen_layers.contains(&a_layer_lower)
+                            {
+                                skip("viewport_frozen");
+                                continue;
+                            }
                         }
                         if let Some(ref lf) = self.layer_filter {
                             if !lf.contains(&a_layer_lower) {
@@ -3636,7 +3962,7 @@ impl<'a> RichBuildCtx<'a> {
                         let a_color = resolve_entity_color(
                             att.common.color,
                             &a_layer_lower,
-                            self.layer_states,
+                            &self.layer_states,
                             eff_color,
                         );
                         let a_style = self.styles.intern(StyleEntry {
@@ -3645,7 +3971,7 @@ impl<'a> RichBuildCtx<'a> {
                             alpha: resolve_entity_alpha(
                                 att.common.transparency,
                                 &a_layer_lower,
-                                self.layer_states,
+                                &self.layer_states,
                                 alpha_u8,
                             ),
                             lineweight_mm_x100: None,
@@ -3977,7 +4303,7 @@ fn normalize_layout<'a>(
 ) -> RichSceneIR {
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, Some(parent_path));
     let used_draworder = prepared.sort_index.get(prepared.block_record_handle).is_some();
-    let (linetypes, lt_by_handle) = build_linetype_tables(doc);
+    let (mut linetypes, lt_by_handle) = build_linetype_tables(doc);
     let complex_linetypes: HashMap<String, &LineType> = doc
         .line_types
         .iter()
@@ -3985,11 +4311,11 @@ fn normalize_layout<'a>(
         .map(|lt| (lt.name.to_ascii_lowercase(), lt))
         .collect();
     let global_lt_scale = doc.header.linetype_scale.abs().max(1e-4);
-    let xref_map: HashMap<String, &'a ResolvedXref> = prepared
-        .resolved_xrefs
-        .iter()
-        .map(|x| (x.block_name.to_ascii_lowercase(), x))
-        .collect();
+    let xref_map = PreparedRichXref::build_map(
+        &prepared.layer_states,
+        &prepared.resolved_xrefs,
+        &mut linetypes,
+    );
     let shx_reg = if opts.expand_complex_linetypes {
         Some(cached_shx_registry(
             opts.shx_dir
@@ -4006,16 +4332,17 @@ fn normalize_layout<'a>(
         doc,
         decode_ctx,
         parent_path,
-        layer_states: &prepared.layer_states,
-        sort_index: SortOrderIndex::build(doc),
-        text_styles: build_text_style_map(doc),
-        text_style_fonts: build_text_style_font_map(doc),
+        layer_states: Arc::new(prepared.layer_states.clone()),
+        sort_index: Arc::new(SortOrderIndex::build(doc)),
+        text_styles: Arc::new(build_text_style_map(doc)),
+        text_style_fonts: Arc::new(build_text_style_font_map(doc)),
         xref_map,
-        xclip_index: crate::scene_ir::build_xclip_index(doc),
+        xclip_index: Arc::new(prepared.xclip_index.clone()),
         anno_active_scale_name: cad_enablers::document_annotation_scale(doc).name,
-        lt_by_handle,
-        complex_linetypes,
+        lt_by_handle: Arc::new(lt_by_handle),
+        complex_linetypes: Arc::new(complex_linetypes),
         merged_linetypes: linetypes,
+        in_xref: false,
         shx_reg,
         layout_font,
         global_lt_scale,
@@ -4176,7 +4503,7 @@ fn normalize_layout<'a>(
                         .and_then(|lth| ctx.lt_by_handle.get(&lth).cloned());
                     if color_ovr.is_some() || alpha_ovr.is_some() || lw_ovr.is_some() || lt_ovr.is_some() {
                         any_ovr = true;
-                        let map = cloned_layers.get_or_insert_with(|| ctx.layer_states.clone());
+                        let map = cloned_layers.get_or_insert_with(|| (*ctx.layer_states).clone());
                         if let Some(entry) = map.get_mut(lname_lower) {
                             if let Some(cv) = color_ovr {
                                 match Color::from_true_color_value(cv) {
@@ -4271,7 +4598,9 @@ fn normalize_layout<'a>(
             ctx.skip_entity(e, if e.common().invisible { "entity_hidden" } else { "layer_hidden" });
             continue;
         }
-        if opts.cull_bbox.is_some() || ctx.subpixel_cull {
+        let is_top_xref_insert = cad_kernel::as_insert(e)
+            .is_some_and(|ins| ctx.xref_map.contains_key(&ins.block_name.to_ascii_lowercase()));
+        if !is_top_xref_insert && (opts.cull_bbox.is_some() || ctx.subpixel_cull) {
             if let Some(eb) = entity_bbox_rotated_indexed(
                 doc,
                 e,

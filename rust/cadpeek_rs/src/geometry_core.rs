@@ -1323,16 +1323,72 @@ pub(crate) fn dimension_bbox_points_2d(
     pts
 }
 
-// Layer zero inherits the already-visible INSERT layer inside a block definition.
-fn child_visible(doc: &CadDocument, common: &acadrust::entities::EntityCommon) -> bool {
-    !common.invisible && (common.layer.is_empty() || common.layer == "0" ||
-        doc.layers.get(&common.layer).is_none_or(|ly| ly.is_visible() && !ly.is_frozen() && !ly.is_off()))
+/// Propagate `"{child_block_lower}|..."` host/parent layer overrides into `child.layer_states`,
+/// restoring clean stripped canonical names so nested XREFs (`XR1|XR2|LAYER`) and non-plottable
+/// layer exclusions share identical effective `LayerState` tables across `scene_ir` and `rich_ir`.
+pub(crate) fn effective_xref_layer_states(
+    parent_layer_states: &HashMap<String, LayerState>,
+    child: &crate::fidelity_ext::ResolvedXref,
+) -> HashMap<String, LayerState> {
+    let prefix = format!("{}|", child.block_name.to_ascii_lowercase());
+    let mut merged = child.layer_states.clone();
+    for (k, ls) in merged.iter_mut() {
+        if let Some(orig) = child.doc.layers.get(k) {
+            ls.canonical_name = orig.name.clone();
+        } else if let Some((_, tail)) = ls.canonical_name.rsplit_once('|') {
+            if tail.eq_ignore_ascii_case(k) {
+                ls.canonical_name = tail.to_string();
+            }
+        }
+    }
+    for (name, state) in parent_layer_states {
+        if let Some(sub_key) = name.strip_prefix(&prefix) {
+            let mut ovr = state.clone();
+            if let Some(existing) = merged.get(sub_key) {
+                ovr.canonical_name = existing.canonical_name.clone();
+            } else if let Some(orig) = child.doc.layers.get(sub_key) {
+                ovr.canonical_name = orig.name.clone();
+            } else if let Some((_, tail)) = state.canonical_name.rsplit_once('|') {
+                if tail.eq_ignore_ascii_case(sub_key) {
+                    ovr.canonical_name = tail.to_string();
+                } else {
+                    ovr.canonical_name = sub_key.to_string();
+                }
+            }
+            merged.insert(sub_key.to_string(), ovr);
+        }
+    }
+    merged
 }
 
-pub(crate) fn transform_insert_local_box_rotated(
+// Layer zero inherits the already-visible INSERT layer inside a block definition.
+pub(crate) fn child_visible_with_layers(
+    doc: &CadDocument,
+    common: &acadrust::entities::EntityCommon,
+    layer_states: Option<&HashMap<String, LayerState>>,
+) -> bool {
+    if common.invisible {
+        return false;
+    }
+    if common.layer.is_empty() || common.layer == "0" {
+        return true;
+    }
+    if let Some(ls_map) = layer_states {
+        return crate::doc_loader::get_ascii_ci(ls_map, &common.layer)
+            .map(|ls| ls.visible)
+            .unwrap_or(true);
+    }
+    doc.layers
+        .get(&common.layer)
+        .is_none_or(|ly| ly.is_visible() && !ly.is_frozen() && !ly.is_off())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn transform_insert_local_box_rotated_with_layers(
     doc: &CadDocument,
     ins: &acadrust::entities::Insert,
     blk_box: Option<(f64, f64, f64, f64)>,
+    layer_states: Option<&HashMap<String, LayerState>>,
     xclip_index: Option<&crate::scene_ir::XClipIndex>,
     cos_a: f64,
     sin_a: f64,
@@ -1406,7 +1462,7 @@ pub(crate) fn transform_insert_local_box_rotated(
     if !ins.attributes.is_empty() {
         let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
         for att in &ins.attributes {
-            if att.flags.invisible || !child_visible(doc, &att.common) {
+            if att.flags.invisible || !child_visible_with_layers(doc, &att.common, layer_states) {
                 continue;
             }
             if let Some(pts) = attrib_visual_corners_2d(att, &decode_ctx) {
@@ -1429,15 +1485,6 @@ pub(crate) fn transform_insert_local_box_rotated(
     } else {
         None
     }
-}
-
-pub(crate) fn transform_insert_local_box(
-    doc: &CadDocument,
-    ins: &acadrust::entities::Insert,
-    blk_box: Option<(f64, f64, f64, f64)>,
-    xclip_index: Option<&crate::scene_ir::XClipIndex>,
-) -> Option<(f64, f64, f64, f64)> {
-    transform_insert_local_box_rotated(doc, ins, blk_box, xclip_index, 1.0, 0.0, false)
 }
 
 pub(crate) fn compute_block_bbox_rec(
@@ -1468,7 +1515,7 @@ pub(crate) fn compute_block_bbox_rec(
             let Some(e) = doc.get_entity(*h) else {
                 continue;
             };
-            if !child_visible(doc, e.common()) {
+            if !child_visible_with_layers(doc, e.common(), Some(layer_states)) {
                 continue;
             }
             let bb_opt = match e {
@@ -1484,7 +1531,16 @@ pub(crate) fn compute_block_bbox_rec(
                         visiting,
                         memo,
                     );
-                    transform_insert_local_box(doc, sub, sub_blk_box, xclip_index)
+                    transform_insert_local_box_rotated_with_layers(
+                        doc,
+                        sub,
+                        sub_blk_box,
+                        Some(layer_states),
+                        xclip_index,
+                        1.0,
+                        0.0,
+                        false,
+                    )
                 }
                 EntityType::AttributeDefinition(_) => None,
                 EntityType::Dimension(d) => {
@@ -1625,7 +1681,7 @@ pub(crate) fn expand_insert_boxes_rec(
         let Some(be) = doc.get_entity(*h) else {
             continue;
         };
-        if !child_visible(doc, be.common()) {
+        if !child_visible_with_layers(doc, be.common(), Some(layer_states)) {
             continue;
         }
         match be {
@@ -1832,6 +1888,29 @@ pub(crate) fn entity_bbox_rotated_indexed(
     sin_a: f64,
     do_rot: bool,
 ) -> Option<(f64, f64, f64, f64)> {
+    entity_bbox_rotated_indexed_with_layers(
+        doc,
+        e,
+        blk_bboxes,
+        None,
+        xclip_index,
+        cos_a,
+        sin_a,
+        do_rot,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn entity_bbox_rotated_indexed_with_layers(
+    doc: &CadDocument,
+    e: &EntityType,
+    blk_bboxes: &HashMap<String, (f64, f64, f64, f64)>,
+    layer_states: Option<&HashMap<String, LayerState>>,
+    xclip_index: Option<&crate::scene_ir::XClipIndex>,
+    cos_a: f64,
+    sin_a: f64,
+    do_rot: bool,
+) -> Option<(f64, f64, f64, f64)> {
     let apply_r = |x: f64, y: f64| -> (f64, f64) {
         if do_rot {
             rot_xy(x, y, cos_a, sin_a)
@@ -1885,22 +1964,26 @@ pub(crate) fn entity_bbox_rotated_indexed(
             };
             let mut visited_leaf_budget = 2048usize;
             let mut visiting_exact: HashSet<String> = HashSet::new();
-            if let Some(exact_bb) = exact_insert_bbox_mat4(
+            match exact_insert_bbox_mat4_with_clips(
                 doc,
                 ins,
                 &base_rot,
+                layer_states,
                 xclip_index,
+                &[],
                 &mut visiting_exact,
                 &mut visited_leaf_budget,
                 0,
             ) {
-                return Some(exact_bb);
+                ExactInsertBbox::Computed(opt) => return opt,
+                ExactInsertBbox::Fallback => {}
             }
             let blk_box_opt = blk_bboxes.get(&ins.block_name).copied();
-            return transform_insert_local_box_rotated(
+            return transform_insert_local_box_rotated_with_layers(
                 doc,
                 ins,
                 blk_box_opt,
+                layer_states,
                 xclip_index,
                 cos_a,
                 sin_a,
@@ -2356,34 +2439,47 @@ pub fn eval_spline_2d(sp: &acadrust::entities::Spline) -> Vec<(f64, f64)> {
     crate::curves::eval_spline_2d(sp)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum ExactInsertBbox {
+    /// Traversal completed within budget: `Some(bb)` when at least one entity/ATTRIB survived
+    /// visibility & active `XCLIP`s, `None` when genuinely empty / all frozen / all clipped out.
+    Computed(Option<(f64, f64, f64, f64)>),
+    /// Exceeded leaf/grid/depth budget, hit a cycle/XREF, or encountered complex leaf types
+    /// (`TEXT`, `TABLE`, etc.) requiring cached `blk_bboxes` fallback.
+    Fallback,
+}
+
 /// Exact leaf-level 3D `Mat4` bounding-box evaluator for `INSERT` hierarchies within a leaf budget.
-/// Returns `None` if the hierarchy exceeds `leaf_budget` (signaling caller to use cached block AABBs)
-/// or contains unsupported/empty geometry.
-pub(crate) fn exact_insert_bbox_mat4(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn exact_insert_bbox_mat4_with_clips(
     doc: &CadDocument,
     ins: &acadrust::entities::Insert,
     parent_mat: &crate::transform::Mat4,
+    layer_states: Option<&HashMap<String, LayerState>>,
     xclip_index: Option<&crate::scene_ir::XClipIndex>,
+    clips: &[crate::scene_ir::ActiveClip],
     visiting: &mut HashSet<String>,
     leaf_budget: &mut usize,
     depth: usize,
-) -> Option<(f64, f64, f64, f64)> {
+) -> ExactInsertBbox {
     if depth >= MAX_BLOCK_DEPTH || *leaf_budget == 0 {
-        return None;
+        return ExactInsertBbox::Fallback;
     }
-    let br = cad_kernel::resolve_insert_block(doc, ins)?;
+    let Some(br) = cad_kernel::resolve_insert_block(doc, ins) else {
+        return ExactInsertBbox::Computed(None);
+    };
     if crate::fidelity_ext::is_xref_block(br) {
-        return None;
+        return ExactInsertBbox::Fallback;
     }
     let key = ins.block_name.to_ascii_lowercase();
     if !visiting.insert(key.clone()) {
-        return None;
+        return ExactInsertBbox::Fallback;
     }
 
     let (rows, cols, _) = cad_kernel::minsert_grid_dims(ins, cad_kernel::MAX_MINSERT_DIM);
     if (cols as usize).saturating_mul(rows as usize) > 16 || br.entity_handles.len() > *leaf_budget {
         visiting.remove(&key);
-        return None;
+        return ExactInsertBbox::Fallback;
     }
 
     let mut xmin = f64::INFINITY;
@@ -2393,7 +2489,7 @@ pub(crate) fn exact_insert_bbox_mat4(
     let mut any = false;
     let mut overflowed = false;
 
-    macro_rules! push_box {
+    macro_rules! push_raw_box {
         ($b:expr) => {{
             let b = $b;
             if is_finite_box(b) {
@@ -2405,10 +2501,30 @@ pub(crate) fn exact_insert_bbox_mat4(
             }
         }};
     }
-    macro_rules! push_xy {
-        ($x:expr, $y:expr) => {{
+    macro_rules! push_clipped_box {
+        ($b:expr, $clips:expr) => {{
+            let mut cur = $b;
+            if is_finite_box(cur) {
+                let mut ok = true;
+                for c in $clips {
+                    match c.clamp_box(cur) {
+                        Some(nb) => cur = nb,
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    push_raw_box!(cur);
+                }
+            }
+        }};
+    }
+    macro_rules! push_clipped_xy {
+        ($x:expr, $y:expr, $clips:expr) => {{
             let (x, y) = ($x, $y);
-            if x.is_finite() && y.is_finite() {
+            if x.is_finite() && y.is_finite() && $clips.iter().all(|c: &crate::scene_ir::ActiveClip| c.passes(x, y)) {
                 xmin = xmin.min(x);
                 ymin = ymin.min(y);
                 xmax = xmax.max(x);
@@ -2418,178 +2534,197 @@ pub(crate) fn exact_insert_bbox_mat4(
         }};
     }
 
+    let owned_single_clip = if xclip_index.is_none() && ins.common.xdictionary_handle.is_some() {
+        crate::scene_ir::XClipIndex::resolve_single_clip(doc, ins)
+    } else {
+        None
+    };
+    let local_clip = xclip_index
+        .and_then(|idx| idx.get(ins))
+        .or(owned_single_clip.as_ref());
+
     let base_pt = cad_kernel::block_base_point(doc, &ins.block_name);
     let (cells, _) =
         cad_kernel::expand_insert_cells_se3(ins, base_pt, None, cad_kernel::MAX_MINSERT_DIM);
+    let mut cell_clips = clips.to_vec();
     for cell in cells {
         let cell_m = parent_mat.mul(&cell.mat4);
+        cell_clips.truncate(clips.len());
+        if let Some(clip) = local_clip {
+            cell_clips.push(crate::scene_ir::ActiveClip::new(
+                clip.placed(|x, y| cell_m.apply_xy(x, y)),
+                clip.inverted,
+            ));
+        }
         for h in &br.entity_handles {
-                if *leaf_budget == 0 {
-                    overflowed = true;
-                    break;
-                }
-                let Some(e) = doc.get_entity(*h) else {
-                    continue;
-                };
-                if !child_visible(doc, e.common()) {
-                    continue;
-                }
-                match e {
-                    EntityType::AttributeDefinition(_) => {}
-                    other if cad_kernel::is_insert(other) => {
-                        let sub = cad_kernel::as_insert(other).unwrap();
-                        if let Some(sub_bb) = exact_insert_bbox_mat4(
-                            doc,
-                            sub,
-                            &cell_m,
-                            xclip_index,
-                            visiting,
-                            leaf_budget,
-                            depth + 1,
-                        ) {
-                            push_box!(sub_bb);
-                        } else if *leaf_budget == 0 {
-                            overflowed = true;
-                            break;
-                        }
-                    }
-                    EntityType::Circle(ci) => {
-                        *leaf_budget = leaf_budget.saturating_sub(1);
-                        if let Some(b) = cell_m.transform_circle_bbox_xy(ci.center, ci.radius, ci.normal) {
-                            push_box!(b);
-                        }
-                    }
-                    EntityType::Arc(ar) => {
-                        *leaf_budget = leaf_budget.saturating_sub(1);
-                        if let Some(b) = cell_m.transform_arc_bbox_xy(
-                            ar.center,
-                            ar.radius,
-                            ar.start_angle,
-                            ar.end_angle,
-                            ar.normal,
-                        ) {
-                            push_box!(b);
-                        }
-                    }
-                    EntityType::Ellipse(el) => {
-                        *leaf_budget = leaf_budget.saturating_sub(1);
-                        if let Some(b) = cell_m.transform_ellipse_bbox_xy(
-                            el.center,
-                            el.major_axis,
-                            el.minor_axis_ratio,
-                            el.normal,
-                            el.start_parameter,
-                            el.end_parameter,
-                        ) {
-                            push_box!(b);
-                        }
-                    }
-                    EntityType::Hatch(hatch) if !hatch.is_mpolygon => {
-                        *leaf_budget = leaf_budget.saturating_sub(1);
-                        let plane = hatch_plane(hatch, &cell_m);
-                        for [x, y] in hatch_boundary_loops(&hatch.paths, &plane, usize::MAX).into_iter().flatten() {
-                            push_xy!(x, y);
-                        }
-                    }
-                    EntityType::Line(l) => {
-                        *leaf_budget = leaf_budget.saturating_sub(1);
-                        let (x0, y0) = cell_m.apply_xyz_xy(l.start.x, l.start.y, l.start.z);
-                        let (x1, y1) = cell_m.apply_xyz_xy(l.end.x, l.end.y, l.end.z);
-                        push_xy!(x0, y0);
-                        push_xy!(x1, y1);
-                    }
-                    EntityType::LwPolyline(pl) => {
-                        *leaf_budget = leaf_budget.saturating_sub(1);
-                        if let Some(b) = bulge_poly_bounds(
-                            pl.vertices.iter().map(|v| ([v.location.x, v.location.y], v.bulge)),
-                            pl.is_closed, pl.normal, pl.elevation, &cell_m,
-                        ) {
-                            push_box!(b);
-                        }
-                    }
-                    EntityType::Polyline2D(pl) => {
-                        *leaf_budget = leaf_budget.saturating_sub(1);
-                        if let Some(b) = bulge_poly_bounds(
-                            pl.vertices.iter().map(|v| ([v.location.x, v.location.y], v.bulge)),
-                            pl.flags.is_closed(), pl.normal, pl.elevation, &cell_m,
-                        ) {
-                            push_box!(b);
-                        }
-                    }
-                    EntityType::Spline(sp) => {
-                        *leaf_budget = leaf_budget.saturating_sub(1);
-                        if let Some(bounds) = spline_bbox(sp, cell_m) {
-                            push_box!(bounds);
-                        }
-                    }
-                    EntityType::Point(p) => {
-                        *leaf_budget = leaf_budget.saturating_sub(1);
-                        let (wx, wy) = cell_m.apply_xyz_xy(p.location.x, p.location.y, p.location.z);
-                        push_xy!(wx, wy);
-                    }
-                    _ => {
-                        // Fall back cleanly on complex entities (TEXT, TABLE, etc.)
-                        // so block_bboxes path handles full visual corners & layer visibility.
-                        visiting.remove(&key);
-                        return None;
-                    }
-                }
-            }
-            if overflowed {
+            if *leaf_budget == 0 {
+                overflowed = true;
                 break;
             }
+            let Some(e) = doc.get_entity(*h) else {
+                continue;
+            };
+            if !child_visible_with_layers(doc, e.common(), layer_states) {
+                continue;
+            }
+            match e {
+                EntityType::AttributeDefinition(_) => {}
+                other if cad_kernel::is_insert(other) => {
+                    let sub = cad_kernel::as_insert(other).unwrap();
+                    match exact_insert_bbox_mat4_with_clips(
+                        doc,
+                        sub,
+                        &cell_m,
+                        layer_states,
+                        xclip_index,
+                        &cell_clips,
+                        visiting,
+                        leaf_budget,
+                        depth + 1,
+                    ) {
+                        ExactInsertBbox::Computed(Some(sub_bb)) => push_raw_box!(sub_bb),
+                        ExactInsertBbox::Computed(None) => {}
+                        ExactInsertBbox::Fallback => {
+                            visiting.remove(&key);
+                            return ExactInsertBbox::Fallback;
+                        }
+                    }
+                }
+                EntityType::Circle(ci) => {
+                    *leaf_budget = leaf_budget.saturating_sub(1);
+                    if let Some(b) = cell_m.transform_circle_bbox_xy(ci.center, ci.radius, ci.normal) {
+                        push_clipped_box!(b, &cell_clips);
+                    }
+                }
+                EntityType::Arc(ar) => {
+                    *leaf_budget = leaf_budget.saturating_sub(1);
+                    if let Some(b) = cell_m.transform_arc_bbox_xy(
+                        ar.center,
+                        ar.radius,
+                        ar.start_angle,
+                        ar.end_angle,
+                        ar.normal,
+                    ) {
+                        push_clipped_box!(b, &cell_clips);
+                    }
+                }
+                EntityType::Ellipse(el) => {
+                    *leaf_budget = leaf_budget.saturating_sub(1);
+                    if let Some(b) = cell_m.transform_ellipse_bbox_xy(
+                        el.center,
+                        el.major_axis,
+                        el.minor_axis_ratio,
+                        el.normal,
+                        el.start_parameter,
+                        el.end_parameter,
+                    ) {
+                        push_clipped_box!(b, &cell_clips);
+                    }
+                }
+                EntityType::Hatch(hatch) if !hatch.is_mpolygon => {
+                    *leaf_budget = leaf_budget.saturating_sub(1);
+                    let plane = hatch_plane(hatch, &cell_m);
+                    let mut hx0 = f64::INFINITY;
+                    let mut hy0 = f64::INFINITY;
+                    let mut hx1 = f64::NEG_INFINITY;
+                    let mut hy1 = f64::NEG_INFINITY;
+                    for [x, y] in hatch_boundary_loops(&hatch.paths, &plane, usize::MAX).into_iter().flatten() {
+                        if x.is_finite() && y.is_finite() {
+                            hx0 = hx0.min(x);
+                            hy0 = hy0.min(y);
+                            hx1 = hx1.max(x);
+                            hy1 = hy1.max(y);
+                        }
+                    }
+                    push_clipped_box!((hx0, hy0, hx1, hy1), &cell_clips);
+                }
+                EntityType::Line(l) => {
+                    *leaf_budget = leaf_budget.saturating_sub(1);
+                    let (x0, y0) = cell_m.apply_xyz_xy(l.start.x, l.start.y, l.start.z);
+                    let (x1, y1) = cell_m.apply_xyz_xy(l.end.x, l.end.y, l.end.z);
+                    if cell_clips.is_empty() {
+                        push_raw_box!((x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)));
+                    } else if let Some(sb) =
+                        crate::scene_ir::ActiveClip::clip_segments_bbox(&cell_clips, (x0, y0), (x1, y1))
+                    {
+                        push_raw_box!(sb);
+                    }
+                }
+                EntityType::LwPolyline(pl) => {
+                    *leaf_budget = leaf_budget.saturating_sub(1);
+                    if let Some(b) = bulge_poly_bounds(
+                        pl.vertices.iter().map(|v| ([v.location.x, v.location.y], v.bulge)),
+                        pl.is_closed, pl.normal, pl.elevation, &cell_m,
+                    ) {
+                        push_clipped_box!(b, &cell_clips);
+                    }
+                }
+                EntityType::Polyline2D(pl) => {
+                    *leaf_budget = leaf_budget.saturating_sub(1);
+                    if let Some(b) = bulge_poly_bounds(
+                        pl.vertices.iter().map(|v| ([v.location.x, v.location.y], v.bulge)),
+                        pl.flags.is_closed(), pl.normal, pl.elevation, &cell_m,
+                    ) {
+                        push_clipped_box!(b, &cell_clips);
+                    }
+                }
+                EntityType::Spline(sp) => {
+                    *leaf_budget = leaf_budget.saturating_sub(1);
+                    if let Some(bounds) = spline_bbox(sp, cell_m) {
+                        push_clipped_box!(bounds, &cell_clips);
+                    }
+                }
+                EntityType::Point(p) => {
+                    *leaf_budget = leaf_budget.saturating_sub(1);
+                    let (wx, wy) = cell_m.apply_xyz_xy(p.location.x, p.location.y, p.location.z);
+                    push_clipped_xy!(wx, wy, &cell_clips);
+                }
+                _ => {
+                    // Fall back cleanly on complex entities (TEXT, TABLE, etc.)
+                    // so block_bboxes path handles full visual corners & layer visibility.
+                    visiting.remove(&key);
+                    return ExactInsertBbox::Fallback;
+                }
+            }
         }
+        if overflowed {
+            break;
+        }
+    }
     visiting.remove(&key);
-    if overflowed || !any {
-        return None;
+    if overflowed {
+        return ExactInsertBbox::Fallback;
     }
 
-    // Apply XCLIP if present
-    let xclip = insert_xclip_box_wcs(doc, xclip_index, ins);
-    if let Some((cx0, cy0, cx1, cy1)) = xclip {
-        // Transform xclip corners by parent_mat
-        let mut tcx0 = f64::INFINITY;
-        let mut tcy0 = f64::INFINITY;
-        let mut tcx1 = f64::NEG_INFINITY;
-        let mut tcy1 = f64::NEG_INFINITY;
-        for (px, py) in [(cx0, cy0), (cx1, cy0), (cx1, cy1), (cx0, cy1)] {
-            let (wx, wy) = parent_mat.apply_xy(px, py);
-            tcx0 = tcx0.min(wx);
-            tcy0 = tcy0.min(wy);
-            tcx1 = tcx1.max(wx);
-            tcy1 = tcy1.max(wy);
-        }
-        xmin = xmin.max(tcx0);
-        ymin = ymin.max(tcy0);
-        xmax = xmax.min(tcx1);
-        ymax = ymax.min(tcy1);
-        if xmin > xmax || ymin > ymax {
-            return None;
-        }
-    }
-
-    // Include attached attributes (in parent space OCS)
+    // Include attached attributes (in parent space OCS; NOT clipped by local_clip, only ancestor `clips`)
     if !ins.attributes.is_empty() {
         let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
         for att in &ins.attributes {
-            if att.flags.invisible || !child_visible(doc, &att.common) {
+            if att.flags.invisible || !child_visible_with_layers(doc, &att.common, layer_states) {
                 continue;
             }
             if let Some(pts) = attrib_visual_corners_2d(att, &decode_ctx) {
+                let mut ax0 = f64::INFINITY;
+                let mut ay0 = f64::INFINITY;
+                let mut ax1 = f64::NEG_INFINITY;
+                let mut ay1 = f64::NEG_INFINITY;
                 for (ax, ay) in pts {
                     let (wx, wy) = parent_mat.apply_xy(ax, ay);
                     if wx.is_finite() && wy.is_finite() {
-                        xmin = xmin.min(wx);
-                        ymin = ymin.min(wy);
-                        xmax = xmax.max(wx);
-                        ymax = ymax.max(wy);
+                        ax0 = ax0.min(wx);
+                        ay0 = ay0.min(wy);
+                        ax1 = ax1.max(wx);
+                        ay1 = ay1.max(wy);
                     }
                 }
+                push_clipped_box!((ax0, ay0, ax1, ay1), clips);
             }
         }
     }
 
-    is_finite_box((xmin, ymin, xmax, ymax)).then_some((xmin, ymin, xmax, ymax))
+    ExactInsertBbox::Computed(
+        (any && is_finite_box((xmin, ymin, xmax, ymax))).then_some((xmin, ymin, xmax, ymax)),
+    )
 }
 
 // ---------------------------------------------------------------------------
