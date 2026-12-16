@@ -384,8 +384,9 @@ pub(crate) fn fit_table_cell_lines(
     let floor_ch = (rh_safe * 0.04).max(1e-6);
     let mut eff_ch = base_safe.min(rh_safe * 0.44).max(floor_ch);
     let min_ch = (base_safe * 0.28).min(eff_ch).max(floor_ch);
+    let wf_eff = crate::clamp_cad_width_factor(wf);
     let wrap_at = |ch_h: f64| -> Vec<String> {
-        let char_unit = ch_h * wf * 1.10;
+        let char_unit = ch_h * wf_eff * 1.10;
         let mut lines: Vec<String> = Vec::new();
         for para in txt.split('\n') {
             let p = para.trim();
@@ -395,7 +396,7 @@ pub(crate) fn fit_table_cell_lines(
             let mut cur = String::new();
             let mut u_acc = 0.0f64;
             for ch in p.chars() {
-                let cu = if ch.is_ascii() { 0.62 } else { 1.05 };
+                let cu = crate::cad_char_em_advance(ch);
                 if !cur.is_empty() && (u_acc + cu) * char_unit > cw * 0.90 {
                     lines.push(cur);
                     cur = String::new();
@@ -425,12 +426,11 @@ pub(crate) fn fit_table_cell_lines(
     let max_lines = ((rh * 0.92) / (eff_ch * 1.22)).floor().max(1.0) as usize;
     wrapped.truncate(max_lines.min(12));
 
-    let char_unit = eff_ch * wf * 1.10;
-    let max_line_units = wrapped
+    let max_line_w = wrapped
         .iter()
-        .map(|l| l.chars().map(|c| if c.is_ascii() { 0.62 } else { 1.05 }).sum::<f64>())
-        .fold(1.0f64, f64::max);
-    let fit_w = ((cw * 0.90) / (max_line_units * char_unit).max(1e-6)).min(1.0);
+        .map(|l| crate::estimate_cad_text_width(l, eff_ch, wf_eff) * 1.10)
+        .fold(eff_ch * wf_eff * 1.10, f64::max);
+    let fit_w = ((cw * 0.90) / max_line_w.max(1e-6)).min(1.0);
     eff_ch = (eff_ch * fit_w).max(min_ch * 0.8);
     (eff_ch, wrapped)
 }

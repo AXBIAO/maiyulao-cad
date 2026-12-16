@@ -676,28 +676,9 @@ pub fn decode_cad_text_rs(raw: &str) -> String {
     decode_cad_text_with_font_rs(raw, "")
 }
 
+#[allow(dead_code)]
 pub(crate) fn format_dim_override_text(ov: &str, meas: f64) -> String {
-    let val_str = if meas.is_finite() {
-        let r = (meas * 1000.0).round() / 1000.0;
-        if (r - r.round()).abs() < 1e-6 && r.abs() < 1e15 {
-            format!("{}", r.round() as i64)
-        } else {
-            format_cad_num(r)
-        }
-    } else {
-        String::new()
-    };
-    if ov.is_empty() {
-        val_str
-    } else if ov.contains("<>") {
-        if val_str.is_empty() && ov == "<>" {
-            String::new()
-        } else {
-            ov.replace("<>", &val_str)
-        }
-    } else {
-        ov.to_string()
-    }
+    crate::resolve_dimension_override_text(ov, meas, "")
 }
 
 pub(crate) fn text_anchor_ocs(t: &acadrust::entities::Text) -> (f64, f64) {

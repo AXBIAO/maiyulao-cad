@@ -2226,9 +2226,10 @@ fn finish_ole_vector_cmds(
             ymax = ymax.max(p[1]);
         }
     }
-    for (_, p, h, _) in &texts {
+    for (txt, p, h, _) in &texts {
+        let est_w = crate::estimate_cad_text_width(txt, h.abs(), 0.85).max(h.abs() * 0.6);
         xmin = xmin.min(p[0]);
-        xmax = xmax.max(p[0] + h * 0.6);
+        xmax = xmax.max(p[0] + est_w);
         ymin = ymin.min(p[1] - h.abs());
         ymax = ymax.max(p[1] + h.abs());
     }

@@ -1389,21 +1389,7 @@ pub(crate) fn join_cell_texts_rs(items: &mut [&TextItem]) -> String {
                 let prev_h = prev.height.abs().max(med_h);
                 let cur_h = it.height.abs();
                 let prev_end_x = prev.visual_bbox.map(|vb| vb[2]).unwrap_or_else(|| {
-                    let est_w: f64 = prev
-                        .text
-                        .trim()
-                        .chars()
-                        .map(|c| {
-                            if c.is_ascii_whitespace() {
-                                prev_h * 0.35
-                            } else if c.is_ascii() {
-                                prev_h * 0.62
-                            } else {
-                                prev_h * 0.95
-                            }
-                        })
-                        .sum();
-                    prev.x + est_w
+                    prev.x + estimate_cad_text_width(prev.text.trim(), prev_h, 1.0)
                 });
                 let is_sup_digit = matches!(t, "2" | "3")
                     && (cur_h <= prev_h * 0.82 || it.y > prev.y + prev_h * 0.12)

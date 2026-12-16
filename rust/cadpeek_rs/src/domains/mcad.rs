@@ -1460,20 +1460,9 @@ pub fn extract_pmi_from_doc(
                     return;
                 }
                 let eff = crate::effective_dim(doc, d, scale_mag);
-                let mut txt = eff.shown_text.trim().to_string();
-                if txt.is_empty() {
-                    let ov = decode_ctx.strip_mtext(&d.base().text, "").trim().to_string();
-                    if ov.contains("<>") {
-                        txt = ov.replace(
-                            "<>",
-                            &format!("{:.3}", d.measurement())
-                                .trim_end_matches('0')
-                                .trim_end_matches('.'),
-                        );
-                    } else if !ov.is_empty() {
-                        txt = ov;
-                    }
-                }
+                let mut txt = crate::resolve_dimension_text(doc, d, scale_mag)
+                    .trim()
+                    .to_string();
                 // Preserve diameter sign if it's a Diameter dimension whose shown text omitted it
                 if matches!(d.as_ref(), Dimension::Diameter(_))
                     && !txt.is_empty()
@@ -1550,10 +1539,7 @@ pub fn extract_pmi_from_doc(
                     eff.measured_cad
                 };
                 if is_ezdxf_bogus_lfac && (txt.is_empty() || txt.trim().parse::<f64>().is_ok()) {
-                    txt = format!("{:.3}", nominal_val)
-                        .trim_end_matches('0')
-                        .trim_end_matches('.')
-                        .to_string();
+                    txt = crate::format_dimension_number(nominal_val);
                 }
                 if nominal_val.is_finite() && nominal_val > 0.0 {
                     let nominal_mm = if dim_kind == "angular" {
@@ -1570,10 +1556,7 @@ pub fn extract_pmi_from_doc(
                     extracted_dims.push(ExtractedDimInfo {
                         handle: h_hex,
                         raw_text: if txt.is_empty() {
-                            format!("{:.3}", nominal_val)
-                                .trim_end_matches('0')
-                                .trim_end_matches('.')
-                                .to_string()
+                            crate::format_dimension_number(nominal_val)
                         } else {
                             txt
                         },

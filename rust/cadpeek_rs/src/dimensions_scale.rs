@@ -187,6 +187,98 @@ pub(crate) fn resolve_dimlfac_rs(doc: &CadDocument, d: &acadrust::entities::Dime
     f_opt.filter(|&f| f.is_finite() && f > 0.0)
 }
 
+/// Extract raw finite CAD measurement from a [`acadrust::entities::Dimension`], returning
+/// `f64::NAN` ("empty measurement") when defpoints are non-finite or when DXF group 42 carries
+/// AutoCAD's negative unmeasured sentinel (`actual_measurement < 0.0`) with zero defpoint span.
+fn raw_dimension_measurement(d: &acadrust::entities::Dimension) -> f64 {
+    use acadrust::entities::Dimension;
+    let base = d.base();
+    if !base.actual_measurement.is_finite() {
+        return f64::NAN;
+    }
+    if let Dimension::Linear(dl) = d {
+        if !(dl.first_point.x.is_finite()
+            && dl.first_point.y.is_finite()
+            && dl.first_point.z.is_finite()
+            && dl.second_point.x.is_finite()
+            && dl.second_point.y.is_finite()
+            && dl.second_point.z.is_finite()
+            && dl.rotation.is_finite())
+        {
+            return f64::NAN;
+        }
+    }
+    let m = d.measurement();
+    if !m.is_finite() || (base.actual_measurement < 0.0 && m == 0.0) {
+        f64::NAN
+    } else {
+        m
+    }
+}
+
+/// Canonical numeric formatter for dimension measurements (`#48`):
+/// rounds to 4 decimal places with trailing-zero / decimal-point stripping, snaps near-integers,
+/// normalizes `-0`, and returns `""` for non-finite (empty) measurements.
+pub(crate) fn format_dimension_number(value: f64) -> String {
+    if !value.is_finite() {
+        return String::new();
+    }
+    let r = (value * 10_000.0).round() / 10_000.0;
+    let r = if r.abs() < 1e-12 { 0.0 } else { r };
+    if (r - r.round()).abs() < 1e-9 && r.abs() < 1e15 {
+        format!("{}", r.round() as i64)
+    } else {
+        let s = format!("{:.4}", r);
+        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+        if trimmed == "-0" || trimmed.is_empty() {
+            "0".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+}
+
+/// Canonical `<>` placeholder and `DIMPOST` interpolation (`#48`).
+///
+/// Empty/non-finite measurements produce `""` for `base_num` and replace every `<>` token with
+/// `""` (never leaving literal `"<>"` or `"NaN"` in output).
+pub(crate) fn resolve_dimension_override_text(
+    override_clean: &str,
+    shown_numeric: f64,
+    dimpost_eff: &str,
+) -> String {
+    let base_num = format_dimension_number(shown_numeric);
+    let post_clean = dimpost_eff.trim();
+    let with_post = if !post_clean.is_empty() && post_clean != "." && !base_num.is_empty() {
+        if post_clean.contains("<>") {
+            post_clean.replace("<>", &base_num)
+        } else {
+            format!("{base_num}{post_clean}")
+        }
+    } else {
+        base_num
+    };
+    if override_clean.is_empty() {
+        with_post
+    } else if override_clean.contains("<>") {
+        override_clean.replace("<>", &with_post)
+    } else {
+        override_clean.to_string()
+    }
+}
+
+/// Single canonical dimension display-text resolver (`#48`):
+/// owns measurement computation × `insert_scale` × linear `DIMLFAC` (angular dimensions never
+/// multiply linear `DIMLFAC`), precision/rounding, `DIMPOST`, and `<>` substitution including
+/// empty-measurement `""` semantics.
+pub(crate) fn resolve_dimension_text(
+    doc: &CadDocument,
+    d: &acadrust::entities::Dimension,
+    insert_scale: f64,
+) -> String {
+    effective_dim(doc, d, insert_scale).shown_text
+}
+
 pub(crate) fn effective_dim(
     doc: &CadDocument,
     d: &acadrust::entities::Dimension,
@@ -196,7 +288,7 @@ pub(crate) fn effective_dim(
     let angular = base.is_angular();
     let sc = insert_scale.abs().max(1e-12);
     // Note: acadrust `Dimension::measurement()` ALREADY returns degrees for angular dimensions.
-    let raw_meas = d.measurement();
+    let raw_meas = raw_dimension_measurement(d);
     let measured_cad = if angular {
         raw_meas
     } else if raw_meas.is_finite() {
@@ -227,7 +319,7 @@ pub(crate) fn effective_dim(
     let mut blk_shown = String::new();
     let bname = base.block_name.trim();
     if !bname.is_empty() {
-        if let Some(dbr) = doc.block_records.get(bname) {
+        if let Some(dbr) = cad_kernel::resolve_block_record(doc, bname) {
             for &dh in &dbr.entity_handles {
                 if let Some(de) = doc.get_entity(dh) {
                     match de {
@@ -252,31 +344,15 @@ pub(crate) fn effective_dim(
         }
     }
 
-    let formatted_from_formula = {
-        let base_num = format_dim_override_text("", shown_numeric);
-        let post_clean = dimpost_eff.trim();
-        let with_post = if !post_clean.is_empty() && post_clean != "." && !base_num.is_empty() {
-            if post_clean.contains("<>") {
-                post_clean.replace("<>", &base_num)
-            } else {
-                format!("{base_num}{post_clean}")
-            }
-        } else {
-            base_num
-        };
-        if override_clean.is_empty() {
-            with_post
-        } else if override_clean.contains("<>") {
-            override_clean.replace("<>", &with_post)
-        } else {
-            override_clean.clone()
-        }
-    };
+    let formatted_from_formula =
+        resolve_dimension_override_text(&override_clean, shown_numeric, &dimpost_eff);
 
     let shown_text = if is_explicit_override {
         override_clean.clone()
-    } else if !blk_shown.is_empty() {
+    } else if !blk_shown.is_empty() && !blk_shown.contains("<>") {
         blk_shown.clone()
+    } else if blk_shown.contains("<>") {
+        resolve_dimension_override_text(&blk_shown, shown_numeric, &dimpost_eff)
     } else {
         formatted_from_formula
     };
@@ -1042,25 +1118,95 @@ pub struct GridTableItem {
     pub table_style: Option<&'static str>,
 }
 
-pub(crate) fn estimate_cad_text_width(text: &str, height: f64, width_factor: f64) -> f64 {
-    let wf = if width_factor.is_finite() && width_factor > 0.1 {
-        width_factor.clamp(0.35, 1.8)
+/// Clamp a CAD text style / entity `width_factor` into a safe positive drafting range (`#46`).
+#[inline]
+pub(crate) fn clamp_cad_width_factor(width_factor: f64) -> f64 {
+    if width_factor.is_finite() && width_factor > 0.05 {
+        width_factor.clamp(0.25, 2.5)
     } else {
         0.85
-    };
+    }
+}
+
+/// Script- and glyph-class normalized em-advance for a single Unicode character (`#46`).
+///
+/// Fullwidth CJK ideographs, Kana, Hangul, and fullwidth forms advance by `1.0` em
+/// (`1.0 * height * width_factor`); halfwidth ASCII/Latin characters use proportional
+/// SHX/TrueType class advances (`0.34 .. 0.82` em); control/zero-width codepoints advance `0.0`.
+#[inline]
+pub(crate) fn cad_char_em_advance(ch: char) -> f64 {
+    if ch.is_control() || matches!(ch, '\u{200B}'..='\u{200F}' | '\u{FEFF}') {
+        return 0.0;
+    }
+    if matches!(
+        ch,
+        '\u{1100}'..='\u{115F}'
+            | '\u{2E80}'..='\u{33FF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{AC00}'..='\u{D7AF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{FE30}'..='\u{FE6F}'
+            | '\u{FF01}'..='\u{FF60}'
+            | '\u{FFE0}'..='\u{FFE6}'
+            | '\u{20000}'..='\u{2FA1F}'
+    ) {
+        return 1.0;
+    }
+    if matches!(ch, '\u{FF61}'..='\u{FFDC}') {
+        return 0.55;
+    }
+    match ch {
+        ' ' => 0.34,
+        '\t' => 1.36,
+        'i' | 'l' | 'I' | '1' | '!' | '|' | ':' | ';' | '.' | ',' | '\'' | '`' | '[' | ']'
+        | '(' | ')' => 0.36,
+        'W' | 'M' | '@' | '%' => 0.82,
+        'm' | 'w' | '&' | 'G' | 'O' | 'Q' | 'D' | 'H' | 'N' | 'U' => 0.70,
+        '0'..='9' | 'a'..='z' | 'A'..='Z' => 0.58,
+        ch if ch.is_ascii() => 0.54,
+        '\u{00B0}' | '\u{00B2}' | '\u{00B3}' | '\u{00B9}' | '\u{2070}' => 0.45,
+        '\u{00D8}' | '\u{00F8}' | '\u{03A6}' | '\u{03C6}' | '\u{2205}' | '\u{2300}'
+        | '\u{00B1}' | '\u{00D7}' => 0.75,
+        _ => 0.65,
+    }
+}
+
+/// Estimate multi-line CAD text width in drawing units, optionally using a pre-measured font
+/// em-advance (`font_em_advance`) when glyph metrics are available (`#46`).
+pub(crate) fn estimate_cad_text_width_with_metrics(
+    text: &str,
+    height: f64,
+    width_factor: f64,
+    font_em_advance: Option<f64>,
+) -> f64 {
+    if text.is_empty() || !height.is_finite() || height == 0.0 {
+        return 0.0;
+    }
+    let h = height.abs();
+    let wf = clamp_cad_width_factor(width_factor);
+    if let Some(em) = font_em_advance.filter(|v| v.is_finite() && *v >= 0.0) {
+        return em * h * wf;
+    }
     let mut max_line_units = 0.0f64;
     let mut cur = 0.0f64;
     for ch in text.chars() {
         if ch == '\n' || ch == '\r' {
             max_line_units = max_line_units.max(cur);
             cur = 0.0;
-        } else if ch.is_ascii() {
-            cur += 0.58;
+        } else if ch == '\t' {
+            cur += cad_char_em_advance(ch);
         } else {
-            cur += 0.96;
+            cur += cad_char_em_advance(ch);
         }
     }
-    max_line_units.max(cur) * height.abs() * wf
+    max_line_units.max(cur) * h * wf
+}
+
+/// Canonical 3-parameter CAD text width estimator shared across `inspect`, `scene_ir`, `render`,
+/// `batch_frames`, `titleblock_tables`, `hatch_table`, `topology`, `tiles`, and domain packs (`#46`).
+pub(crate) fn estimate_cad_text_width(text: &str, height: f64, width_factor: f64) -> f64 {
+    estimate_cad_text_width_with_metrics(text, height, width_factor, None)
 }
 
 pub(crate) fn text_entity_visual_center_ocs(
@@ -3402,4 +3548,97 @@ pub(crate) fn validate_title_scale(val: &str) -> Option<&'static str> {
         }
     }
     Some("invalid_scale_format")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acadrust::entities::{Dimension, DimensionAngular3Pt, DimensionLinear};
+    use acadrust::tables::DimStyle;
+    use acadrust::types::Vector3;
+
+    #[test]
+    fn resolve_dimension_text_handles_placeholder_dimlfac_empty_and_angular() {
+        let mut doc = CadDocument::new();
+        let mut ds = DimStyle::new("SCALE_2_5".to_string());
+        ds.dimlfac = 2.5;
+        doc.dim_styles.add(ds).unwrap();
+
+        // 1. Plain `<>` with dimlfac = 2.5 (40.0 * 2.5 = 100)
+        let mut d_plain = DimensionLinear::horizontal(
+            Vector3::new(0.0, 0.0, 0.0),
+            Vector3::new(40.0, 0.0, 0.0),
+        );
+        d_plain.base.style_name = "SCALE_2_5".to_string();
+        d_plain.base.text = "<>".to_string();
+        assert_eq!(
+            resolve_dimension_text(&doc, &Dimension::Linear(d_plain), 1.0),
+            "100"
+        );
+
+        // 2. `A<>B` with fractional scaled value and trailing-zero trimming (12.3 * 2.5 = 30.75)
+        let mut d_wrap = DimensionLinear::horizontal(
+            Vector3::new(0.0, 0.0, 0.0),
+            Vector3::new(12.3, 0.0, 0.0),
+        );
+        d_wrap.base.style_name = "SCALE_2_5".to_string();
+        d_wrap.base.text = "A<>B".to_string();
+        assert_eq!(
+            resolve_dimension_text(&doc, &Dimension::Linear(d_wrap), 1.0),
+            "A30.75B"
+        );
+
+        // 3. Empty measurement (NaN defpoint AND negative group-42 unmeasured sentinel):
+        //    `<>` -> `""` (never literal `"<>"`), `A<>B` -> `"AB"`
+        let mut d_nan = DimensionLinear::horizontal(
+            Vector3::new(f64::NAN, 0.0, 0.0),
+            Vector3::new(10.0, 0.0, 0.0),
+        );
+        d_nan.base.text = "<>".to_string();
+        assert_eq!(resolve_dimension_text(&doc, &Dimension::Linear(d_nan), 1.0), "");
+
+        let mut d_sentinel = DimensionLinear::default();
+        d_sentinel.base.actual_measurement = -1.0;
+        d_sentinel.base.text = "<>".to_string();
+        assert_eq!(
+            resolve_dimension_text(&doc, &Dimension::Linear(d_sentinel.clone()), 1.0),
+            ""
+        );
+        d_sentinel.base.text = "A<>B".to_string();
+        assert_eq!(
+            resolve_dimension_text(&doc, &Dimension::Linear(d_sentinel), 1.0),
+            "AB"
+        );
+
+        // 4. Angular dimension NEVER multiplies linear `DIMLFAC`
+        let mut d_ang = DimensionAngular3Pt::new(
+            Vector3::ZERO,
+            Vector3::new(10.0, 0.0, 0.0),
+            Vector3::new(10.0, 10.0, 0.0),
+        );
+        d_ang.definition_point = Vector3::new(8.0, 3.0, 0.0);
+        d_ang.base.style_name = "SCALE_2_5".to_string();
+        d_ang.base.text = "<> deg".to_string();
+        assert_eq!(
+            resolve_dimension_text(&doc, &Dimension::Angular3Pt(d_ang), 1.0),
+            "45 deg"
+        );
+    }
+
+    #[test]
+    fn estimate_cad_text_width_distinguishes_cjk_narrow_wide_and_clamps_wf() {
+        // 4 CJK ideographs -> exact 4 * 1.0 * h * wf
+        let w_cjk = estimate_cad_text_width("\u{8BBE}\u{8BA1}\u{8BF4}\u{660E}", 10.0, 1.0);
+        assert!((w_cjk - 40.0).abs() < 1e-9);
+
+        // Narrow ASCII glyphs ('1', 'I', '.') are strictly narrower than wide glyphs ('W', 'M')
+        let w_narrow = estimate_cad_text_width("1111", 10.0, 1.0);
+        let w_std = estimate_cad_text_width("2345", 10.0, 1.0);
+        let w_wide = estimate_cad_text_width("WWWW", 10.0, 1.0);
+        assert!(w_narrow < w_std && w_std < w_wide);
+
+        // Multi-line takes max line width, invalid wf falls back safely to 0.85
+        let w_multi = estimate_cad_text_width("AB\n\u{56FE}\u{53F7}", 5.0, f64::NAN);
+        assert!((w_multi - 2.0 * 5.0 * 0.85).abs() < 1e-9);
+    }
 }

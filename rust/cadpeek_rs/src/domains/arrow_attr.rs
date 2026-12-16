@@ -223,15 +223,7 @@ fn detect_solid_arrowhead(pts_raw: [[f64; 2]; 4]) -> Option<([f64; 2], [f64; 2],
 }
 
 fn text_approx_width(txt: &str, h: f64) -> f64 {
-    let mut units = 0.0_f64;
-    for ch in txt.chars() {
-        if ch.is_ascii() {
-            units += 0.65;
-        } else {
-            units += 1.05;
-        }
-    }
-    (units * h).max(h)
+    crate::estimate_cad_text_width(txt, h, 1.0).max(h.abs())
 }
 
 /// Extract universal leader & hand-drawn arrow attributions from an already-loaded `CadDocument`.
