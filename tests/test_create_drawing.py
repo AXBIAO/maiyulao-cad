@@ -51,7 +51,7 @@ def test_editable_plan_round_trip(tmp_path):
 
 def test_mcp_create_inline_and_conflicts(tmp_path):
     def request(args):
-        return run("mcp", stdin=json.dumps({
+        return run("mcp", "--workspace", str(tmp_path), stdin=json.dumps({
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": {"name": "cad_annotate", "arguments": args},
         }) + "\n")["result"]

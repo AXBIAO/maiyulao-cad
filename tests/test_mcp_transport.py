@@ -15,7 +15,7 @@ DRAWINGS = ROOT / "tests" / "fixtures" / "public_dwgs"
 
 
 @pytest.fixture
-def server(request):
+def server(request, tmp_path):
     target = ROOT / "rust" / "cadpeek_rs" / "target"
     binary = os.environ.get("MAIYULAO_CAD_BIN")
     if not binary:
@@ -26,7 +26,7 @@ def server(request):
         )
     assert binary, "Build the CLI or set MAIYULAO_CAD_BIN"
     proc = subprocess.Popen(
-        [binary, "mcp"],
+        [binary, "mcp", "--workspace", str(tmp_path)],
         env={**os.environ, "CADPEEK_MCP_WORKERS": "1", **getattr(request, "param", {})},
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     )

@@ -64,8 +64,11 @@ def _mcp_call(tool: str, expect_error: bool = False, **arguments: object) -> dic
         "method": "tools/call",
         "params": {"name": tool, "arguments": arguments},
     }) + "\n"
+    mcp_cmd = [str(cli), "mcp"]
+    if "out" in arguments:
+        mcp_cmd.extend(["--workspace", str(Path(str(arguments["out"])).parent)])
     with subprocess.Popen(
-        [str(cli), "mcp"],
+        mcp_cmd,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
