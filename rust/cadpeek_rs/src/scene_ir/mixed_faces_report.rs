@@ -174,6 +174,7 @@ pub(super) fn side_by_side(
                 false,
                 false,
                 audit.then_some(&skips),
+                None,
             )
         },
         || partition_in(&entities, frame),
@@ -291,6 +292,7 @@ pub(super) fn side_by_side(
                 false,
                 false,
                 Some(&keep),
+                None,
             );
             let walks: Vec<_> = retained
                 .stitched

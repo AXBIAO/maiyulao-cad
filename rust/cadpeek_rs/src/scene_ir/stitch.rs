@@ -8,6 +8,9 @@ use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, HashSet};
 
+mod sparse;
+pub(super) use sparse::LinePlan;
+
 #[derive(Default)]
 pub(super) struct SpaceOpenStitchSummary {
     pub(super) stitched: Vec<StitchedCycleLocal>,
@@ -21,7 +24,7 @@ pub(super) struct SpaceOpenStitchSummary {
     pub(super) restitch_segs: usize,
 }
 
-enum LayerJob {
+pub(super) enum LayerJob {
     Whole,
     Reuse(String),
     Isolated(String),
@@ -47,59 +50,65 @@ fn closed_walks(segs: &[&OpenSeg], comp: &[usize]) -> bool {
     degree.len() == comp.len()
 }
 
-fn components(segs: &[&OpenSeg], indices: &[usize], min_margin: f64) -> Vec<Vec<usize>> {
+type Ends = [(f64, f64); 2];
+type Jobs = Vec<(Vec<usize>, LayerJob)>;
+
+fn components(
+    ends: &impl Fn(usize) -> Ends, indices: &[usize], min_margin: f64, singles: bool,
+) -> Vec<Vec<usize>> {
     let mut lengths: Vec<_> = indices
         .iter()
         .map(|&i| {
-            let s = segs[i];
-            (s.b.0 - s.a.0).hypot(s.b.1 - s.a.1)
+            let [a, b] = ends(i);
+            (b.0 - a.0).hypot(b.1 - a.1)
         })
         .collect();
     let mid = lengths.len() / 2;
     let median = *lengths.select_nth_unstable_by(mid, f64::total_cmp).1;
     let local_margin = min_margin.max(median * 1e-3);
     drop(lengths);
-    let mut groups = partition_by_bounds(indices.len(), 1e-4, |i| {
-        let s = segs[indices[i]];
+    let sets = super::bounds_components(indices.len(), 1e-4, |i| {
+        let [a, b] = ends(indices[i]);
         [
-            s.a.0.min(s.b.0) - local_margin,
-            s.a.1.min(s.b.1) - local_margin,
-            s.a.0.max(s.b.0) + local_margin,
-            s.a.1.max(s.b.1) + local_margin,
+            a.0.min(b.0) - local_margin,
+            a.1.min(b.1) - local_margin,
+            a.0.max(b.0) + local_margin,
+            a.1.max(b.1) + local_margin,
         ]
     });
+    let mut groups = crate::components::groups_with_singles(sets, singles);
     for id in groups.iter_mut().flatten() {
         *id = indices[*id];
     }
     groups
 }
 
-fn plan(segs: &[&OpenSeg], margin: f64, per_layer: bool) -> Vec<(Vec<usize>, LayerJob)> {
-    let all: Vec<_> = (0..segs.len()).collect();
-    let mut jobs: Vec<_> = components(segs, &all, margin)
+fn plan<'a>(
+    count: usize, ends: impl Fn(usize) -> Ends, layer: impl Fn(usize) -> &'a str,
+    margin: f64, per_layer: bool, omit_singles: bool,
+) -> Jobs {
+    let all: Vec<_> = (0..count).collect();
+    let mut jobs: Vec<_> = components(&ends, &all, margin, !omit_singles)
         .into_iter()
         .map(|group| (group, LayerJob::Whole))
         .collect();
     if !per_layer {
         return jobs;
     }
-    if segs
-        .iter()
-        .all(|s| s.layer.eq_ignore_ascii_case(&segs[0].layer))
-    {
+    if (1..count).all(|i| layer(i).eq_ignore_ascii_case(layer(0))) {
         for (_, job) in &mut jobs {
-            *job = LayerJob::Reuse(segs[0].layer.to_ascii_lowercase());
+            *job = LayerJob::Reuse(layer(0).to_ascii_lowercase());
         }
         return jobs;
     }
     let mut by_layer = BTreeMap::<String, Vec<usize>>::new();
     for i in all {
         by_layer
-            .entry(segs[i].layer.to_ascii_lowercase())
+            .entry(layer(i).to_ascii_lowercase())
             .or_default()
             .push(i);
     }
-    let mut owner = vec![0; segs.len()];
+    let mut owner = vec![usize::MAX; count];
     for (j, (ids, _)) in jobs.iter().enumerate() {
         for &i in ids {
             owner[i] = j;
@@ -109,12 +118,12 @@ fn plan(segs: &[&OpenSeg], margin: f64, per_layer: bool) -> Vec<(Vec<usize>, Lay
         if indices.len() < 3 {
             continue;
         }
-        for group in components(segs, &indices, margin) {
+        for group in components(&ends, &indices, margin, false) {
             if group.len() < 3 {
                 continue;
             }
             let j = owner[group[0]];
-            if jobs[j].0 == group {
+            if j != usize::MAX && jobs[j].0 == group {
                 jobs[j].1 = LayerJob::Reuse(key.clone());
             } else {
                 jobs.push((group, LayerJob::Isolated(key.clone())));
@@ -124,6 +133,14 @@ fn plan(segs: &[&OpenSeg], margin: f64, per_layer: bool) -> Vec<(Vec<usize>, Lay
     jobs
 }
 
+fn partition_margin(scale: f64, text_height: f64, gap: Option<f64>) -> f64 {
+    gap.filter(|gt| gt.is_finite() && *gt > 0.0)
+        .map(|gt| gt * scale)
+        .unwrap_or(0.0)
+        .max(text_height * scale * 1e-2)
+        .max(1e-6)
+}
+
 pub(super) fn stitch_open_segments_for_space(
     scene: &super::NormalizedScene,
     open_segments: &[OpenSeg],
@@ -131,8 +148,9 @@ pub(super) fn stitch_open_segments_for_space(
     med_text_h_world: f64,
     gap_tol_opt: Option<f64>,
     per_layer: bool,
+    jobs: Option<Jobs>,
 ) -> SpaceOpenStitchSummary {
-    stitch(scene, open_segments, scale, med_text_h_world, gap_tol_opt, per_layer, false, None)
+    stitch(scene, open_segments, scale, med_text_h_world, gap_tol_opt, per_layer, false, None, jobs)
 }
 
 pub(super) fn line_faces(
@@ -141,7 +159,7 @@ pub(super) fn line_faces(
     scale: f64,
     med_text_h_world: f64,
 ) -> SpaceOpenStitchSummary {
-    stitch(scene, lines, scale, med_text_h_world, None, false, true, None)
+    stitch(scene, lines, scale, med_text_h_world, None, false, true, None, None)
 }
 
 #[derive(Default)]
@@ -181,6 +199,7 @@ pub(super) fn stitch(
     per_layer: bool,
     line_faces: bool,
     skips: Option<&Skips>,
+    prepared: Option<Jobs>,
 ) -> SpaceOpenStitchSummary {
     let finite_segs: Vec<&OpenSeg> = open_segments
         .iter()
@@ -208,16 +227,11 @@ pub(super) fn stitch(
             }
         }
     }
-    if finite_segs.len() < 3 && groups.is_empty() {
+    if finite_segs.len() < 3 && groups.is_empty() && prepared.is_none() {
         summary.processed = finite_segs.len();
         return summary;
     }
-    let margin = gap_tol_opt
-        .filter(|gt| gt.is_finite() && *gt > 0.0)
-        .map(|gt| gt * scale)
-        .unwrap_or(0.0)
-        .max(med_text_h_world * scale * 1e-2)
-        .max(1e-6);
+    let margin = partition_margin(scale, med_text_h_world, gap_tol_opt);
     // A pair of crossings can fall between adjacent samples, even in
     // different chord components. Resolve them before partitioning.
     let mut radial = std::collections::BTreeSet::new();
@@ -245,7 +259,10 @@ pub(super) fn stitch(
         }
         expanded
     };
-    let cluster_jobs = plan(&finite_segs, margin, per_layer);
+    let cluster_jobs = prepared.unwrap_or_else(|| plan(
+        finite_segs.len(), |i| [finite_segs[i].a, finite_segs[i].b],
+        |i| &finite_segs[i].layer, margin, per_layer, false,
+    ));
     struct ClusterStitchResult {
         processed: usize,
         gap_snapped: usize,

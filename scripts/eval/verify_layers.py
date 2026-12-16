@@ -1,23 +1,23 @@
-#!/usr/bin/env python3
 """Independent verification jobs. Exit 0 passed, 1 failed, 2 incomplete."""
 from __future__ import annotations
 
 import argparse
 import json
 import os
-from pathlib import Path
 import signal
 import subprocess
 import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET
+from pathlib import Path
 
 import common
 
 # Assign each test to one evidence category. Do not count legacy snapshots as truth.
 SUITES = {
     "runtime": [
+        "tests/test_loop_workspace.py",
         "tests/test_runtime_stress.py",
         "tests/test_mcp_transport.py",
         "tests/test_python_runtime.py",

@@ -2525,9 +2525,14 @@ impl NormalizedScene {
 
     fn solve_layout(&self, layers: bool) -> Result<CachedAllLoops, String> {
         crate::cad_trace!("area.cache", "hit" => false, "layers" => layers);
-        let bytes = estimate_loop_workspace(self.entities.iter(), layers);
+        let plan = stitch::LinePlan::prepare(self, layers);
+        let bytes = match &plan {
+            Some(p) => estimate_loop_workspace(p.rows.iter().map(|&i| &self.entities[i]), layers)
+                .saturating_add(p.retained_bytes()),
+            None => estimate_loop_workspace(self.entities.iter(), layers),
+        };
         let _workspace = crate::memory_budget::reserve("scene closed loops", bytes)?;
-        let work = if layers { LoopWork::LayersReserved } else { LoopWork::WholeReserved };
+        let work = LoopWork::Reserved { layers, plan };
         let loops = compute_closed_loops_with_all_opts_budgeted(
             self, &[], None, None, false, false, work,
         );
@@ -9259,10 +9264,16 @@ fn partition_disjoint_bbox_components(bboxes: &[[f64; 4]], pad_rel: f64) -> Vec<
 fn partition_by_bounds(
     n: usize, pad_rel: f64, bbox: impl Fn(usize) -> [f64; 4],
 ) -> Vec<Vec<usize>> {
-    if n < 2 {
-        return (0..n).map(|i| vec![i]).collect();
-    }
+    crate::components::groups(bounds_components(n, pad_rel, bbox))
+}
+
+fn bounds_components(
+    n: usize, pad_rel: f64, bbox: impl Fn(usize) -> [f64; 4],
+) -> UnionFind {
     let mut sets = UnionFind::new(n);
+    if n < 2 {
+        return sets;
+    }
     let expanded: Vec<[f64; 4]> = (0..n)
         .map(|i| {
             let b = bbox(i);
@@ -9449,7 +9460,7 @@ fn partition_by_bounds(
         }
     }
 
-    crate::components::groups(sets)
+    sets
 }
 
 /// Share the solver between components but recompute its coordinate adapter.
@@ -11384,11 +11395,9 @@ fn collect_scene_area_inputs<'a>(
     }
 }
 
-#[derive(PartialEq, Eq)]
 enum LoopWork {
     Whole,
-    WholeReserved,
-    LayersReserved,
+    Reserved { layers: bool, plan: Option<stitch::LinePlan> },
     WithLayers,
     NativePaper(Vec<usize>),
 }
@@ -11426,12 +11435,19 @@ fn compute_closed_loops_with_all_opts_budgeted(
     work: LoopWork,
 ) -> LoopOverlaySummary {
     let native_paper = matches!(work, LoopWork::NativePaper(_));
-    let compute_per_layer = native_paper || matches!(work, LoopWork::WithLayers | LoopWork::LayersReserved);
-    let reserved = matches!(work, LoopWork::WholeReserved | LoopWork::LayersReserved);
+    let compute_per_layer = native_paper || matches!(work, LoopWork::WithLayers | LoopWork::Reserved { layers: true, .. });
+    let reserved = matches!(work, LoopWork::Reserved { .. });
     let norm_bbox = bbox_filter.map(normalize_bbox);
     let cont_axes = norm_bbox.map(bbox_axis_eps);
 
+    let mut prepared = None;
+    let mut open_segments_processed = 0usize;
     let candidate_indices = match work {
+        LoopWork::Reserved { plan: Some(plan), .. } => {
+            open_segments_processed = plan.singles;
+            prepared = Some(plan.jobs);
+            Some(plan.rows)
+        }
         LoopWork::NativePaper(ids) => Some(ids),
         _ => norm_bbox.map(|nb| {
             let env = AABB::from_corners([nb[0], nb[1]], [nb[2], nb[3]]);
@@ -11517,7 +11533,6 @@ fn compute_closed_loops_with_all_opts_budgeted(
     let mut total_gross_area = 0.0_f64;
     let mut total_hatch_area = 0.0_f64;
     let mut overlay_shapes_count = 0usize;
-    let mut open_segments_processed = 0usize;
     let mut stitched_open_cycles = 0usize;
     let mut gap_snapped_count = 0usize;
     let gap_tol_applied = gap_tol_opt.filter(|gt| gt.is_finite() && *gt > 0.0);
@@ -11555,6 +11570,7 @@ fn compute_closed_loops_with_all_opts_budgeted(
             med_text_h_world,
             gap_tol_opt,
             compute_per_layer,
+            prepared.take(),
         );
         drop(bucket.open_segments);
         open_segments_processed += whole.processed;
@@ -12667,6 +12683,7 @@ fn prepare_model_region_contours(
                 med_text_h_world,
                 gap_tol,
                 false,
+                None,
             );
             for r in stitched.reasons {
                 if seen_reasons.insert(r.clone()) {
@@ -13913,6 +13930,7 @@ pub fn extract_closed_loops_rs_with_all_opts(
             gap_snapped_count: native.gap_tol_applied.map(|_| native.gap_snapped_count),
         }
     } else {
+        drop(cached_doc);
         scaled_closed_loops(
             &scene, layers, bbox, min_area, include_vertices, limit, include_nonplot_layers,
             gap_tol, include_occluded, explicit_to_m, scale_arg,

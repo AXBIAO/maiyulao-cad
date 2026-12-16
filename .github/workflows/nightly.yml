@@ -20,7 +20,7 @@ jobs:
           workspaces: rust/cadpeek_rs
       - name: Install dependencies & build release CLI
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-cjk xvfb poppler-utils
+          sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-cjk xvfb poppler-utils time util-linux
           python -m venv .venv
           .venv/bin/pip install --upgrade pip maturin pytest ezdxf pymupdf Pillow numpy 'shapely>=2' 'networkx>=3' scipy
           VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release
@@ -28,12 +28,26 @@ jobs:
       - name: Check 1008 paired geometry cases
         timeout-minutes: 20
         run: .venv/bin/python scripts/eval/geometry_oracle.py --out verification/geometry
+      - name: Check million-row measure admission and geometry thread parity
+        timeout-minutes: 15
+        env:
+          CAD_BIN: ${{ github.workspace }}/rust/cadpeek_rs/target/release/maiyulao-cad
+        run: |
+          status=0
+          for mode in flat tiled; do
+            .venv/bin/python scripts/eval/scale_baseline.py "$CAD_BIN" "verification/$mode" \
+              --mode "$mode" --counts 1000000 || status=1
+          done
+          .venv/bin/python scripts/eval/scale_geometry.py "$CAD_BIN" verification/matrix || status=1
+          exit "$status"
       - name: Retain geometry measurements and failed reproducers
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: geometry-oracle
-          path: verification/geometry
+          path: |
+            verification/geometry
+            verification/*/results.ndjson
           if-no-files-found: warn
       - name: Run L1-L3 eval gates
         run: .venv/bin/python scripts/eval/ci_gate.py

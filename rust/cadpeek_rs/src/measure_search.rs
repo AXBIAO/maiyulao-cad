@@ -326,6 +326,7 @@ pub fn measure_only(
         return Err("InvalidArgs: lengths requires Model. Use full measure for paper and viewport lengths".into());
     }
     let scene = scene_ir::load_scene_snapshot(path, &active, rotate, Some((&doc, version)))?;
+    drop(doc);
     let filter = layers.iter().flat_map(|s| s.split(',')).map(str::trim)
         .filter(|s| !s.is_empty()).map(str::to_ascii_lowercase).collect();
     let q = collect_quantities(&scene, &active, &filter, bounds, nonplot, occluded, None, Some(only))?;
@@ -424,14 +425,16 @@ pub fn stats_impl_with_all_opts(
             &cached.doc, &effective_layout, &scene, &layers_vec, norm_region,
             include_nonplot_layers, include_occluded, unit_arg, scale_arg, gap_tol,
         )?;
+        drop(cached);
         (Some(bd), std::borrow::Cow::Owned(native))
     } else {
+        // Model topology consumes only the immutable scene. Do not pin the
+        // decoded document (or its working-set lease) during noding.
+        drop(cached);
         (None, crate::scene_ir::compute_closed_loops_with_all_opts(
             &scene, &layers_vec, norm_region, gap_tol, include_nonplot_layers, include_occluded,
         ))
     };
-    drop(cached);
-
     let mut totals = collect_quantities(
         &scene, &effective_layout, &layer_set, norm_region, include_nonplot_layers,
         include_occluded, ps_breakdown.as_ref(), None,
@@ -1227,4 +1230,3 @@ pub fn search_file_rs(
 ) -> Result<SearchOutput, String> {
     search_file_rs_paged(path, pattern, is_regex, layout, auto_rotate, 0, limit)
 }
-

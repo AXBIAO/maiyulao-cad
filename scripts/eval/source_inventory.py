@@ -203,9 +203,9 @@ def compare(record, other, refs=None, classes=None, version=None):
     if kind == "SPLINE":
         original_keys = other.keys()
         other = dict(other)
-        aliases = dict(knot_tolerance="knot_tol", control_tolerance="ctrl_tol",
-                       fit_tolerance="fit_tol", dwg_flags1="splineflags",
-                       knot_parameterization="knotparam")
+        aliases = {"knot_tolerance": "knot_tol", "control_tolerance": "ctrl_tol",
+                       "fit_tolerance": "fit_tol", "dwg_flags1": "splineflags",
+                       "knot_parameterization": "knotparam"}
         names.update(aliases)
         pairs.update({k: raw[k] for k in (*aliases, "weights", "cv_frame_visible", "dxf_flags") if k in raw})
         pairs.update(raw.get("flags", {}))

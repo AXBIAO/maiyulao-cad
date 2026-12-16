@@ -36,13 +36,18 @@ def observe(binary, path, count, mode, action, timeout):
                str(timeout), binary, action, path, "--layout", "Model", "--no-rotate", "--json"]
     if action == "query":
         command += ["--offset", str(count-1), "--limit", "1", "--include-points"]
-    proc = subprocess.run(command, check=False, capture_output=True, env={**os.environ, "LC_ALL": "C"})
+    env = {**os.environ, "LC_ALL": "C"}
+    env.pop("CADPEEK_MEASURE_CACHE_DIR", None)
+    proc = subprocess.run(command, check=False, capture_output=True, env=env)
     wall, rss = usage.read_text().splitlines()[-1].split()
     result = {"action": action, "count": count, "input": mode,
               "bytes": path.stat().st_size, "exit": proc.returncode, "seconds": float(wall),
               "peak_rss_kib": int(rss)}
     try:
-        data, _ = json.JSONDecoder().raw_decode((proc.stdout or proc.stderr).decode().lstrip())
+        if proc.returncode:
+            data, _ = json.JSONDecoder().raw_decode((proc.stdout or proc.stderr).decode().lstrip())
+        else:
+            data = json.loads(proc.stdout)
     except ValueError:
         data = {}
     if proc.returncode:
@@ -67,11 +72,16 @@ def observe(binary, path, count, mode, action, timeout):
     else:
         result.update(actual=data.get("total_visible_entities"), length=data.get("total_linear_length"),
                       net=data.get("total_net_area"), incomplete=data.get("loops_incomplete"))
+        result.update(certainty=data.get("area_certainty"), inserts=data.get("total_inserts"))
         valid = (valid and result["actual"] == count and result["length"] == 5*count
-                 and result["net"] == 0 and result["incomplete"] is False)
+                 and result["net"] == data.get("total_gross_area") == 0
+                 and result["incomplete"] is False and result["certainty"] == "exact"
+                 and result["inserts"] == (0 if mode == "flat" else count))
     partial = (data.get("truncated") if action == "query" else
                data.get("loops_incomplete") and data.get("area_certainty") == "unavailable")
-    if result["degraded"] and partial and result["reasons"]:
+    if result["degraded"] and partial and result["reasons"] and (
+        action == "query" or data.get("total_net_area") is None
+    ):
         return {**result, "status": "partial"}
     return {**result, "status": "pass" if valid else "mismatch"}
 
@@ -96,7 +106,8 @@ def main():
             drawing(path, count, args.mode)
             for action in ("query", "measure"):
                 row = observe(binary, path, count, args.mode, action, args.timeout)
-                row.update(build=build, budget_mb=os.getenv("CADPEEK_WORKING_SET_MB", "2048"))
+                row.update(build=build, budget_mb=os.getenv("CADPEEK_WORKING_SET_MB", "2048"),
+                           rayon_threads=os.getenv("RAYON_NUM_THREADS", "auto"))
                 statuses.add(row["status"])
                 print(json.dumps(row), file=stream, flush=True)
                 print(json.dumps(row), flush=True)

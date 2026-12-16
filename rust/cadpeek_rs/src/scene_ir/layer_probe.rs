@@ -37,7 +37,7 @@ fn trace_partitions() {
         });
         crate::cad_trace!("partition.begin", "rows" => rows, "gap" => gap,
             "sources" => rows.iter().map(|&i| source::identity(&scene.entities[i])).collect::<Vec<_>>());
-        let result = stitch::stitch(&scene, segments, scale, med, gap, false, false, None);
+        let result = stitch::stitch(&scene, segments, scale, med, gap, false, false, None, None);
         assert!(!result.any_step_trunc && result.reasons.is_empty());
         assert_eq!(result.processed, segments.len());
         crate::cad_trace!("partition.end", "snapped" => result.gap_snapped,

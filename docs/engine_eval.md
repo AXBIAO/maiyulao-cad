@@ -65,9 +65,15 @@ Linux 下使用 GNU time 和 timeout，按进程记录耗时、峰值 RSS、构�
 .venv/bin/python scripts/eval/scale_baseline.py "$CAD_BIN" outputs/flat --mode flat
 .venv/bin/python scripts/eval/scale_baseline.py "$CAD_BIN" outputs/tiled --mode tiled
 .venv/bin/python scripts/eval/scale_baseline.py "$CAD_BIN" outputs/clamped --mode oversized
-CADPEEK_WORKING_SET_MB=3072 .venv/bin/python scripts/eval/scale_baseline.py \
-  "$CAD_BIN" outputs/tiled-3g --mode tiled --counts 1000000
+.venv/bin/python scripts/eval/scale_geometry.py "$CAD_BIN" outputs/matrix \
+  --count 10000 --grid 128 --threads 1 4
 ```
+
+默认预算下，百万独立直线和分块实例都应完整返回 `5000000` 长度、零净面积和零毛面积。`oversized` 应显式报告截断，不能按完整通过计数。`CADPEEK_WORKING_SET_MB=8` 配合一万独立直线可验证读入拒绝。工作集预留不等于操作系统的峰值 RSS；两个指标不可互相替代。基准运行会关闭可选的跨进程量算缓存。
+
+全布局默认量算对大规模单空间直线网络先借用场景端点分区，再物化参与求交的边。按原有的空间、图层各自的长度中位数确定扩张量，保留两种任务需要的全部边，不能仅按端点度数剪枝。仅排除已证明是单边连通分量的直线，仍计入长度和处理数量。闭合轮廓、填充及非打印图层记录仍经原路径；开放曲线、显式补缝、过滤请求和复杂视口不能套用这个预分区。`area.sparse_plan` 记录直线、单边分量、保留边和任务数。可用 `pytest -q tests/test_loop_workspace.py` 验证受限预算下的内部交叉、跨层切分和闭合轮廓。
+
+`scale_geometry.py` 对圆、闭合矩形、半圆弧加三角形、实心填充、二次样条加弦、密集直线网格分别计算解析真值。`--count` 是重复单元数，`--grid` 是每个方向的直线数；网格真值为 `(grid-1)^2`。HATCH 单独核对 `hatch_area`。仅 `approximate` 样条面允许千分之一相对误差，其他面积按 `1e-9`，长度按 `1e-7`。各线程配置还必须给出完全相同的汇总数值和可信度。`results.ndjson` 保留真值、实际值、耗时、峰值 RSS、降级和退出状态。运行前选择新输出目录。
 
 ## 上游问题和官方用例
 
