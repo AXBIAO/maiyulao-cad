@@ -793,6 +793,95 @@ fn validate_arg_type(key: &str, val: &Value, arg_type: cad_plugin_api::ArgType) 
     Ok(())
 }
 
+fn validate_mcp_enum_and_range_values(tool_name: &str, args: &Value) -> Result<(), String> {
+    let Some(obj) = args.as_object() else {
+        return Ok(());
+    };
+    if let Some(s) = obj.get("theme").and_then(Value::as_str) {
+        crate::error_classify::validate_theme(s)?;
+    }
+    if let Some(s) = obj.get("domain").and_then(Value::as_str) {
+        crate::error_classify::validate_domain(s)?;
+    }
+    if let Some(s) = obj.get("cad_format").and_then(Value::as_str) {
+        if !matches!(s.trim().to_ascii_lowercase().as_str(), "dwg" | "dxf") {
+            return Err(format!(
+                "InvalidArgs: invalid 'cad_format' '{s}' (expected 'dwg' or 'dxf')"
+            ));
+        }
+    }
+    if let Some(s) = obj.get("format").and_then(Value::as_str) {
+        let low = s.trim().to_ascii_lowercase();
+        let is_tiles = tool_name == "cad_tile" || opt_bool(args, "tiles", false);
+        let valid = if is_tiles {
+            matches!(low.as_str(), "png" | "jpg" | "jpeg" | "geojson")
+        } else {
+            matches!(low.as_str(), "png" | "jpg" | "jpeg")
+        };
+        if !valid {
+            return Err(format!(
+                "InvalidArgs: invalid 'format' '{s}' (expected {})",
+                if is_tiles {
+                    "'png', 'jpg', 'jpeg', or 'geojson'"
+                } else {
+                    "'png', 'jpg', or 'jpeg'"
+                }
+            ));
+        }
+    }
+    if let Some(s) = obj.get("unit").and_then(Value::as_str) {
+        let u = s.trim().to_ascii_lowercase();
+        if u.is_empty()
+            || (u != "auto" && cad_plugin_api::rule_pack::unit_conversion_for(&u, "explicit").is_none())
+        {
+            return Err(format!(
+                "InvalidUnit: unsupported 'unit' '{s}', expected auto|mm|cm|m|in|ft"
+            ));
+        }
+    }
+    if let Some(s) = obj.get("only").and_then(Value::as_str) {
+        if !matches!(s.trim(), "blocks" | "lengths") {
+            return Err(format!(
+                "InvalidArgs: invalid 'only' '{s}' (expected 'blocks' or 'lengths')"
+            ));
+        }
+    }
+    if let Some(s) = obj.get("group_by").and_then(Value::as_str) {
+        if !matches!(s.trim(), "layer" | "type" | "block_name") {
+            return Err(format!(
+                "InvalidArgs: invalid 'group_by' '{s}' (expected 'layer', 'type', or 'block_name')"
+            ));
+        }
+    }
+    if let Some(v) = obj.get("gap_tol").filter(|v| !v.is_null()) {
+        crate::error_classify::validate_gap_tol(v.as_f64())?;
+    }
+    if let Some(v) = obj.get("min_area").filter(|v| !v.is_null()) {
+        crate::error_classify::validate_finite_nonneg("min_area", v.as_f64())?;
+    }
+    if let Some(v) = obj.get("tol").filter(|v| !v.is_null()) {
+        crate::error_classify::validate_finite_nonneg("tol", v.as_f64())?;
+    }
+    if let Some(v) = obj.get("clash_tol").filter(|v| !v.is_null()) {
+        crate::error_classify::validate_finite_nonneg("clash_tol", v.as_f64())?;
+    }
+    if let Some(v) = obj.get("min_score").filter(|v| !v.is_null()) {
+        if let Some(ms) = v.as_f64() {
+            crate::error_classify::validate_min_score(ms)?;
+        }
+    }
+    if let Some(v) = obj.get("scale").filter(|v| !v.is_null()) {
+        if let Some(sc) = v.as_f64() {
+            if !sc.is_finite() || sc <= 0.0 {
+                return Err(format!(
+                    "InvalidScale: 'scale' must be finite and > 0 (got {sc})"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_mcp_args_against_spec(tool_name: &str, args: &Value) -> Result<(), String> {
     use cad_plugin_api::ArgType;
     let Some(obj) = args.as_object() else {
@@ -808,6 +897,10 @@ fn validate_mcp_args_against_spec(tool_name: &str, args: &Value) -> Result<(), S
         ("include_vertices", ArgType::Boolean),
         ("no_vertices", ArgType::Boolean),
         ("max_anomalies", ArgType::Integer),
+        ("max_files", ArgType::Integer),
+        ("budget_tokens", ArgType::Integer),
+        ("chord_tol", ArgType::Number),
+        ("close_gaps", ArgType::Number),
         ("export_dir", ArgType::Path),
         ("export_pdf", ArgType::Path),
         ("out_dir", ArgType::Path),
@@ -815,24 +908,32 @@ fn validate_mcp_args_against_spec(tool_name: &str, args: &Value) -> Result<(), S
         ("block_name", ArgType::String),
         ("block_filter", ArgType::String),
         ("layers", ArgType::Csv),
+        ("layer", ArgType::Csv),
         ("types", ArgType::Csv),
+        ("type", ArgType::Csv),
         ("entity_types", ArgType::Csv),
         ("entity_type", ArgType::Csv),
+        ("gcps", ArgType::StringArray),
         ("pattern", ArgType::String),
     ] {
         if let Some(v) = obj.get(k) {
             validate_arg_type(k, v, ty)?;
         }
     }
-    if let Some(spec) = cad_plugin_api::find_command_spec(tool_name) {
+    let spec_lookup = if tool_name == "cad_match_symbol" {
+        "match-symbol"
+    } else {
+        tool_name
+    };
+    if let Some(spec) = cad_plugin_api::find_command_spec(spec_lookup) {
         for arg in spec.args {
             let key = arg.effective_mcp_name();
             if let Some(v) = obj.get(key) {
-                // Some CLI paths have an inline object schema on the MCP transport.
+                // Some CLI paths have an inline object schema on the MCP transport; null means omitted.
                 if arg.mcp_schema_json.is_some()
                     && arg.to_mcp_property_schema()["type"] == "object"
                 {
-                    if !v.is_object() {
+                    if !v.is_null() && !v.is_object() {
                         return Err(format!("InvalidArgs: argument '{key}' expects an object"));
                     }
                 } else {
@@ -846,6 +947,7 @@ fn validate_mcp_args_against_spec(tool_name: &str, args: &Value) -> Result<(), S
             }
         }
     }
+    validate_mcp_enum_and_range_values(tool_name, args)?;
     Ok(())
 }
 
@@ -1418,16 +1520,22 @@ fn tool_cad_query(args: &Value) -> Result<Value, String> {
 }
 
 fn query_with_context(args: &Value, file: &str) -> Result<Value, String> {
-    let link_field = if args.get("dependencies").is_some() { "dependencies" } else { "suggest_links" };
-    if args.get(link_field).is_some() {
+    let link_field = if args.get("dependencies").is_some_and(|v| !v.is_null()) {
+        "dependencies"
+    } else {
+        "suggest_links"
+    };
+    if args.get(link_field).is_some_and(|v| !v.is_null()) {
         let key = req_str(args, link_field)?;
         crate::verify_file_snapshot_version(Path::new(file), opt_str(args, "snapshot_version"))?;
         let filters = args.as_object().is_none_or(|obj| {
-            obj.keys().any(|k| {
-                !matches!(
-                    k.as_str(),
-                    "file" | "layout" | "no_rotate" | "snapshot_version"
-                ) && k != link_field
+            obj.iter().any(|(k, v)| {
+                !v.is_null()
+                    && !matches!(
+                        k.as_str(),
+                        "file" | "layout" | "no_rotate" | "snapshot_version"
+                    )
+                    && k != link_field
             })
         });
         let query = if link_field == "dependencies" {
@@ -1458,7 +1566,7 @@ fn query_with_context(args: &Value, file: &str) -> Result<Value, String> {
     let group = opt_str(args,"group_by");
     let aggregate = group.is_some() || opt_bool(args,"count_only",false);
     let has_instances = crate::scene_ir::instance_mode(&types, opt_bool(args,"instances",false),group)?;
-    if aggregate && (has_text || has_like || args.get("source").is_some() || opt_usize(args,"offset",0)!=0) {
+    if aggregate && (has_text || has_like || args.get("source").is_some_and(|v| !v.is_null()) || opt_usize(args,"offset",0)!=0) {
         return Err("InvalidArgs: counts cannot combine with text, source, like_bbox or offset".into());
     }
     let has_block = opt_str(args, "block_name").or_else(|| opt_str(args, "block")).is_some();
@@ -1483,7 +1591,7 @@ fn query_with_context(args: &Value, file: &str) -> Result<Value, String> {
     } else {
         None
     };
-    let mut val = if args.get("source").is_some() {
+    let mut val = if args.get("source").is_some_and(|v| !v.is_null()) {
         source_action(args, crate::scene_ir::source::Action::Query {
             offset: opt_usize(args,"offset",0), limit: opt_usize(args,"limit",200),
         })?
@@ -1823,14 +1931,14 @@ fn measure_with_context(
     config: &McpServerConfig,
 ) -> Result<Value, String> {
     let only = opt_str(args, "only");
-    if args.get("only").is_some() && (only.is_none()
+    if args.get("only").is_some_and(|v| !v.is_null()) && (only.is_none()
         || ["loops","instances","line_faces","mixed_faces"].iter().any(|k| opt_bool(args, k, false))
-        || ["csv_dir","gap_tol","block","block_filter","source"].iter().any(|k| args.get(*k).is_some())
+        || ["csv_dir","gap_tol","block","block_filter","source"].iter().any(|k| args.get(*k).is_some_and(|v| !v.is_null()))
         || opt_str(args,"layout").is_some_and(|l| l.eq_ignore_ascii_case("all")))
     {
         return Err("InvalidArgs: only requires a single layout without other measurement modes".into());
     }
-    if args.get("source").is_some() {
+    if args.get("source").is_some_and(|v| !v.is_null()) {
         return source_action(args, crate::scene_ir::source::Action::Measure);
     }
     let line_faces = opt_bool(args, "line_faces", false);

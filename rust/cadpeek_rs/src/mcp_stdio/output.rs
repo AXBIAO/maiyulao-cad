@@ -141,7 +141,7 @@ pub(super) fn encode(
         Err(message) => {
             let code = classify_mcp_error(&message);
             (
-                json!({"ok":false,"error_code":code,"message":message}),
+                json!({"ok":false,"error_code":code,"error":message,"message":message}),
                 None,
                 true,
             )
