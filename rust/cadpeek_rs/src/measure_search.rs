@@ -690,10 +690,18 @@ pub fn stats_impl_with_all_opts(
         out_area_m2_confidence = "unavailable".to_string();
         out_scale_zones.clear();
         if !is_paperspace {
-            out_m2_reason = Some(crate::derive_area_m2_unavailable_reason(
+            let mut derived = crate::derive_area_m2_unavailable_reason(
                 &out_degraded_reasons,
                 out_m2_reason,
-            ));
+            );
+            if !crate::has_doc_completeness_degradation(&out_degraded_reasons)
+                && out_degraded_reasons
+                    .iter()
+                    .any(|r| r.starts_with("loop_budget_exceeded"))
+            {
+                derived = "loop_budget_exceeded".to_string();
+            }
+            out_m2_reason = Some(derived);
         }
         for row in &mut by_layer {
             row.closed_area = None;

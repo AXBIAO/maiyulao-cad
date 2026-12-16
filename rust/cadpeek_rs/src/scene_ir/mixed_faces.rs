@@ -527,6 +527,11 @@ fn solve_intersections(
             first = Some(bounds);
         }
     }
+    let env_budget = super::overlay_budget::has_custom_loop_budget()
+        .then(super::overlay_budget::LoopWorkBudget::from_env);
+    if env_budget.as_ref().is_some_and(|b| b.is_exceeded()) {
+        return Err("loop_budget_exceeded");
+    }
     let mut candidates = Vec::new();
     for j in 1..parts.len() {
         let (before, after) = parts.split_at_mut(j);
@@ -542,6 +547,11 @@ fn solve_intersections(
         for &i in &candidates {
             if before[i].row == b.row && !(b.conic.is_some() && b.curve.degree() == 1) {
                 continue;
+            }
+            if let Some(ref lb) = env_budget {
+                if !lb.charge_work(16, "mixed_curve_intersections") {
+                    return Err("loop_budget_exceeded");
+                }
             }
             let a = &mut before[i];
             pairs += 1;

@@ -2139,6 +2139,14 @@ pub struct ClosedLoopsResult {
     pub gap_tol_applied: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gap_snapped_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub partial_reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_work_used: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_work_limit: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_elapsed_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -2164,6 +2172,10 @@ pub struct CachedAllLoops {
     pub loops_incomplete: bool,
     pub degraded: bool,
     pub degraded_reasons: Vec<String>,
+    pub partial_reasons: Vec<String>,
+    pub loop_work_used: Option<u64>,
+    pub loop_work_limit: Option<u64>,
+    pub loop_elapsed_ms: Option<u64>,
     pub excluded_nonplot_layers: Vec<ExcludedNonplotLayer>,
     pub gap_tol_applied: Option<f64>,
     pub gap_snapped_count: usize,
@@ -2223,6 +2235,10 @@ impl CachedAllLoops {
             loops_incomplete: true,
             degraded: true,
             degraded_reasons: vec![reason],
+            partial_reasons: Vec::new(),
+            loop_work_used: None,
+            loop_work_limit: None,
+            loop_elapsed_ms: None,
             excluded_nonplot_layers: Vec::new(),
             gap_tol_applied: None,
             gap_snapped_count: 0,
@@ -7836,7 +7852,12 @@ fn node_open_segments_local_with_limits(
         for cand in tree.locate_in_envelope_intersecting(env) {
             let j = cand.data;
             if j == i || seg_lens[j] <= min_seg { continue; }
-            if j > i { checks += 1; }
+            if j > i {
+                checks += 1;
+                if checks > eff_max_pair_checks {
+                    break;
+                }
+            }
             check_pair(i, j, sp);
         }
         if pairs.fetch_add(checks, Ordering::Relaxed) + checks > eff_max_pair_checks {
@@ -10293,9 +10314,22 @@ fn polygon_strictly_contained_in_with_tree(
 /// `depth(i) = 0` if no contour strictly contains `i`, else `1 + max_{j strictly contains i} depth(j)`.
 /// Overlapping outer contours both have `depth = 0`; a hole inside their intersection has `depth = 1`.
 fn compute_strict_containment_depths(nodes: &[ContourNode], eps: f64) -> Option<Vec<usize>> {
+    compute_strict_containment_depths_budgeted(nodes, eps, None)
+}
+
+fn compute_strict_containment_depths_budgeted(
+    nodes: &[ContourNode],
+    eps: f64,
+    loop_budget: Option<&overlay_budget::LoopWorkBudget>,
+) -> Option<Vec<usize>> {
     let k = nodes.len();
     if k == 0 {
         return Some(Vec::new());
+    }
+    if let Some(lb) = loop_budget {
+        if !lb.charge_work(k as u64, "containment_nesting") {
+            return None;
+        }
     }
     // Process in area-descending order (topological order of strict containment DAG).
     let mut order: Vec<usize> = (0..k).collect();
@@ -10334,11 +10368,18 @@ fn compute_strict_containment_depths(nodes: &[ContourNode], eps: f64) -> Option<
         let bi = nodes[i].bbox;
         let area_i = nodes[i].area;
         cands.clear();
+        let mut step_visits = 0u64;
         for cand in tree.locate_with_selection_function(PossibleParent(bi, eps)) {
             visits += 1;
+            step_visits += 1;
             let j = cand.data;
             if j != i && nodes[j].area > area_i && bbox_contained_in(bi, nodes[j].bbox, eps) {
                 cands.push(j);
+            }
+        }
+        if let Some(lb) = loop_budget {
+            if step_visits > 0 && !lb.charge_work(step_visits, "containment_nesting") {
+                return None;
             }
         }
         candidates += cands.len();
@@ -10356,6 +10397,16 @@ fn compute_strict_containment_depths(nodes: &[ContourNode], eps: f64) -> Option<
         }
         for &j in &cands {
             tested += 1;
+            if let Some(lb) = loop_budget {
+                let test_cost = if nodes[j].is_axis_aligned_rect {
+                    4
+                } else {
+                    ((nodes[i].pts.len() + nodes[j].pts.len()) as u64 / 2).max(8)
+                };
+                if !lb.charge_work(test_cost, "containment_nesting") {
+                    return None;
+                }
+            }
             if !nodes[j].is_axis_aligned_rect
                 && nodes[j].pts.len() >= 16
                 && outer_edge_trees[j].is_none()
@@ -11048,7 +11099,7 @@ fn partitioned_area_with_identity(
         }
         (result, local, duplicates, #[cfg(test)] detail)
     };
-    let results: Vec<_> = if comps.len() >= 2 && input_count >= 128 {
+    let results: Vec<_> = if !budget.loop_work.is_active() && comps.len() >= 2 && input_count >= 128 {
         let request = crate::mcp_stdio::RequestContext::capture();
         comps.into_par_iter().map(|comp| request.run(|| eval_comp(comp))).collect()
     } else {
@@ -11127,16 +11178,26 @@ fn local_area(
     if unique.is_empty() {
         return Some((0.0, 0.0, 0, false));
     }
-    let Some(by_depth) = contours_by_depth(&unique, eps_len) else {
-        stats.unresolved_containment = true;
+    let Some(by_depth) = contours_by_depth_budgeted(&unique, eps_len, Some(&budget.loop_work)) else {
+        if !budget.loop_work.is_exceeded() {
+            stats.unresolved_containment = true;
+        }
         return None;
     };
     area_by_depth(&by_depth, stats, budget, #[cfg(test)] trace)
 }
 
 fn contours_by_depth(unique: &[ContourNode], eps_len: f64) -> Option<Vec<Vec<&ContourNode>>> {
+    contours_by_depth_budgeted(unique, eps_len, None)
+}
+
+fn contours_by_depth_budgeted<'a>(
+    unique: &'a [ContourNode],
+    eps_len: f64,
+    loop_budget: Option<&overlay_budget::LoopWorkBudget>,
+) -> Option<Vec<Vec<&'a ContourNode>>> {
     if unique.len() > 1000 { crate::cad_trace!("area.nesting", "nodes" => unique.len()); }
-    let depths = compute_strict_containment_depths(unique, eps_len)?;
+    let depths = compute_strict_containment_depths_budgeted(unique, eps_len, loop_budget)?;
     if unique.len() > 1000 { crate::cad_trace!("area.nested", "nodes" => unique.len()); }
     let max_depth = depths.iter().copied().max().unwrap_or(0);
     let mut by_depth = vec![Vec::new(); max_depth + 1];
@@ -11286,7 +11347,13 @@ fn measure_geometry<'a>(
     per_layer: bool,
 ) -> std::borrow::Cow<'a, LoopOverlaySummary> {
     use std::borrow::Cow;
-    if layers.is_empty() && bbox.is_none() && gap.is_none() && !nonplot && !occluded {
+    if layers.is_empty()
+        && bbox.is_none()
+        && gap.is_none()
+        && !nonplot
+        && !occluded
+        && !overlay_budget::has_custom_loop_budget()
+    {
         let result = if per_layer {
             scene.layer_loops()
         } else {
@@ -12027,6 +12094,10 @@ fn compute_closed_loops_with_all_opts_budgeted(
                     loops_incomplete: true,
                     degraded: true,
                     degraded_reasons: vec![reason],
+                    partial_reasons: Vec::new(),
+                    loop_work_used: None,
+                    loop_work_limit: None,
+                    loop_elapsed_ms: None,
                     excluded_nonplot_layers: Vec::new(),
                     gap_tol_applied: gap_tol_opt.filter(|gt| gt.is_finite() && *gt > 0.0),
                     gap_snapped_count: 0,
@@ -12108,6 +12179,7 @@ fn compute_closed_loops_with_all_opts_budgeted(
             gap_tol_opt,
             compute_per_layer,
             prepared.take(),
+            Some(&overlay_budget.loop_work),
         );
         drop(bucket.open_segments);
         open_segments_processed += whole.processed;
@@ -12161,9 +12233,25 @@ fn compute_closed_loops_with_all_opts_budgeted(
         );
         let mut shifted = Vec::new();
         for ci in bucket.closed_contours {
+            if !overlay_budget
+                .loop_work
+                .check_contour_count(raw_loops.len() + 1, "contour_preparation")
+                || !overlay_budget
+                    .loop_work
+                    .charge_work((ci.pts.len() as u64).max(4), "contour_preparation")
+            {
+                break;
+            }
             let Some(local) = ci.prepare(&mut reusable_ov, &mut ring_buffer, &mut shifted) else {
                 continue;
             };
+            if local.shapes.is_some()
+                && !overlay_budget
+                    .loop_work
+                    .charge_work((ci.pts.len() as u64).saturating_mul(4), "self_intersection_split")
+            {
+                break;
+            }
             if ci.gap_bridged {
                 gap_snapped_count += 1;
                 *by_layer_used_approx
@@ -12302,6 +12390,15 @@ fn compute_closed_loops_with_all_opts_budgeted(
             }
         };
         for cyc in stitched_world {
+            if !overlay_budget
+                .loop_work
+                .check_contour_count(raw_loops.len() + 1, "stitched_contour_assembly")
+                || !overlay_budget
+                    .loop_work
+                    .charge_work((cyc.pts.len() as u64).max(4), "stitched_contour_assembly")
+            {
+                break;
+            }
             let pts_world = cyc.pts;
             let ly = cyc.layer;
             if pts_world.len() >= 3 {
@@ -12437,8 +12534,20 @@ fn compute_closed_loops_with_all_opts_budgeted(
         let mut space_error = OverlayError::default();
         let mut aliases = FxHashMap::default();
         let (net_space, gross_space, shapes_cnt, incomplete, overlay_curved) =
-            partitioned_area_with_identity(&all_overlay_inputs[..whole_len], 0..whole_len, evidence,
-                &mut space_error, &overlay_budget, Some(&mut aliases), #[cfg(test)] traces.last_mut());
+            if overlay_budget.loop_work.is_exceeded() {
+                (0.0, 0.0, 0, true, false)
+            } else {
+                partitioned_area_with_identity(
+                    &all_overlay_inputs[..whole_len],
+                    0..whole_len,
+                    evidence,
+                    &mut space_error,
+                    &overlay_budget,
+                    Some(&mut aliases),
+                    #[cfg(test)]
+                    traces.last_mut(),
+                )
+            };
         overlay_error.merge(space_error, inv_scale);
         if compute_per_layer && !incomplete && !scene.model_clips.is_empty()
             && scene.active_layout.eq_ignore_ascii_case("Model")
@@ -12465,7 +12574,7 @@ fn compute_closed_loops_with_all_opts_budgeted(
         }
         overlay_shapes_count += shapes_cnt;
 
-        if compute_per_layer {
+        if compute_per_layer && !overlay_budget.loop_work.is_exceeded() {
             if by_layer_inputs.len() == 1
                 && !ran_per_layer_open_stitching
                 && by_layer_inputs
@@ -12486,18 +12595,22 @@ fn compute_closed_loops_with_all_opts_budgeted(
                 entries.sort_by(|a, b| a.0.cmp(&b.0));
                 trace_overlay_calls += entries.len();
                 let evaluate = |(key, indices): (String, Vec<usize>)| {
+                    if overlay_budget.loop_work.is_exceeded() {
+                        return (key, 0.0, true, false, false);
+                    }
                     let mut error = OverlayError::default();
                     let (net, _, _, partial, curved) =
                         partitioned_area_indices(&all_overlay_inputs, indices.into_iter(), evidence,
                             &mut error, &overlay_budget, #[cfg(test)] None);
                     (key, net * inv_scale2, partial, curved, error.unresolved_containment)
                 };
-                let layer_nets: Vec<_> = if entries.len() >= 2 && whole_len >= 128 {
-                    let request = crate::mcp_stdio::RequestContext::capture();
-                    entries.into_par_iter().map(|entry| request.run(|| evaluate(entry))).collect()
-                } else {
-                    entries.into_iter().map(evaluate).collect()
-                };
+                let layer_nets: Vec<_> =
+                    if !overlay_budget.loop_work.is_active() && entries.len() >= 2 && whole_len >= 128 {
+                        let request = crate::mcp_stdio::RequestContext::capture();
+                        entries.into_par_iter().map(|entry| request.run(|| evaluate(entry))).collect()
+                    } else {
+                        entries.into_iter().map(evaluate).collect()
+                    };
                 for (key, net, partial, curved, unresolved) in layer_nets {
                     if partial {
                         if incomplete_layers.insert(key) && unresolved {
@@ -12518,11 +12631,17 @@ fn compute_closed_loops_with_all_opts_budgeted(
         if incomplete {
             any_incomplete = true;
             any_area_degraded = true;
-            degraded_reasons.push(if space_error.unresolved_containment {
-                "unresolved_curve_containment"
+            if let Some(lb_reason) = overlay_budget.loop_work.format_exceeded_reason() {
+                if !degraded_reasons.contains(&lb_reason) {
+                    degraded_reasons.push(lb_reason);
+                }
             } else {
-                "conic_overlay_point_budget"
-            }.into());
+                degraded_reasons.push(if space_error.unresolved_containment {
+                    "unresolved_curve_containment"
+                } else {
+                    "conic_overlay_point_budget"
+                }.into());
+            }
         }
         all_overlay_inputs.truncate(whole_len);
         crate::cad_trace!("area.before_rows", "rows" => raw_loops.len());
@@ -12623,6 +12742,18 @@ fn compute_closed_loops_with_all_opts_budgeted(
         row.id = i + 1;
     }
 
+    let mut partial_reasons = Vec::new();
+    let loop_budget_tripped = overlay_budget.loop_work.is_exceeded();
+    if let Some(lb_reason) = overlay_budget.loop_work.format_exceeded_reason() {
+        any_area_degraded = true;
+        any_incomplete = true;
+        overlay_error = OverlayError::default();
+        overlay_shapes_count = 0;
+        clip_area = Some(Err("loop_budget_exceeded"));
+        degraded_reasons.retain(|r| !r.starts_with("loop_budget_exceeded("));
+        degraded_reasons.push(lb_reason.clone());
+        partial_reasons.push(lb_reason);
+    }
     if overlay_budget.exhausted() {
         // Which component runs first depends on Rayon scheduling. Do not
         // expose schedule-dependent partial sums or estimated precision.
@@ -12647,7 +12778,7 @@ fn compute_closed_loops_with_all_opts_budgeted(
     let mut by_layer_certainty: HashMap<String, AreaCertainty> = HashMap::new();
     let (out_net, out_gross, out_net_lb, out_gross_lb, area_certainty) = if any_area_degraded {
         by_layer_net_area.clear();
-        let certainty = if rows.is_empty() {
+        let certainty = if rows.is_empty() && !(loop_budget_tripped && !scene.entities.is_empty()) {
             AreaCertainty::Unavailable
         } else {
             AreaCertainty::Partial
@@ -12711,6 +12842,12 @@ fn compute_closed_loops_with_all_opts_budgeted(
         "degraded" => degraded
     );
 
+    let report_budget_telemetry =
+        overlay_budget.loop_work.is_active() || overlay_budget.loop_work.is_exceeded();
+    let loop_work_used = report_budget_telemetry.then(|| overlay_budget.loop_work.work_used());
+    let loop_work_limit = overlay_budget.loop_work.work_limit();
+    let loop_elapsed_ms = overlay_budget.loop_work.virtual_elapsed_ms();
+
     LoopOverlaySummary {
         overlay_error,
         clip_area,
@@ -12732,6 +12869,10 @@ fn compute_closed_loops_with_all_opts_budgeted(
         loops_incomplete: any_incomplete,
         degraded,
         degraded_reasons,
+        partial_reasons,
+        loop_work_used,
+        loop_work_limit,
+        loop_elapsed_ms,
         excluded_nonplot_layers,
         gap_tol_applied,
         gap_snapped_count,
@@ -12860,6 +13001,7 @@ fn scaled_closed_loops(
         && !include_nonplot_layers
         && eff_gap.is_none()
         && !include_occluded
+        && !overlay_budget::has_custom_loop_budget()
     {
         match scene.try_closed_loops_all() {
             Ok(loops) => loops,
@@ -12971,10 +13113,19 @@ fn scaled_closed_loops(
         _ => None,
     };
     if cached.total_net_area.is_none() {
-        area_m2_unavailable_reason = Some(crate::derive_area_m2_unavailable_reason(
+        let mut derived = crate::derive_area_m2_unavailable_reason(
             &cached.degraded_reasons,
             area_m2_unavailable_reason,
-        ));
+        );
+        if !crate::has_doc_completeness_degradation(&cached.degraded_reasons)
+            && cached
+                .degraded_reasons
+                .iter()
+                .any(|r| r.starts_with("loop_budget_exceeded"))
+        {
+            derived = "loop_budget_exceeded".to_string();
+        }
+        area_m2_unavailable_reason = Some(derived);
     }
     let is_model_space = scene.active_layout.eq_ignore_ascii_case("Model");
     let scale_zones: Vec<crate::ScaleZoneRow> =
@@ -13062,6 +13213,10 @@ fn scaled_closed_loops(
         model_visible_union: None,
         gap_tol_applied: cached.gap_tol_applied,
         gap_snapped_count: cached.gap_tol_applied.map(|_| cached.gap_snapped_count),
+        partial_reasons: cached.partial_reasons.clone(),
+        loop_work_used: cached.loop_work_used,
+        loop_work_limit: cached.loop_work_limit,
+        loop_elapsed_ms: cached.loop_elapsed_ms,
     }
 }
 
@@ -13222,6 +13377,8 @@ fn prepare_model_region_contours(
         let inv_scale = 1.0 / scale;
         let inv_scale2 = inv_scale * inv_scale;
 
+        let region_budget = overlay_budget::has_custom_loop_budget()
+            .then(overlay_budget::LoopWorkBudget::from_env);
         if !bucket.open_segments.is_empty() {
             let stitched = stitch_open_segments_for_space(
                 model_scene,
@@ -13231,6 +13388,7 @@ fn prepare_model_region_contours(
                 gap_tol,
                 false,
                 None,
+                region_budget.as_ref(),
             );
             for r in stitched.reasons {
                 if seen_reasons.insert(r.clone()) {
@@ -13273,9 +13431,33 @@ fn prepare_model_region_contours(
 
         let mut shifted = Vec::new();
         for ci in bucket.closed_contours {
+            if let Some(ref lb) = region_budget {
+                if !lb.check_contour_count(contours.len() + 1, "contour_preparation")
+                    || !lb.charge_work((ci.pts.len() as u64).max(4), "contour_preparation")
+                {
+                    if let Some(r) = lb.format_exceeded_reason() {
+                        if seen_reasons.insert(r.clone()) {
+                            degraded_reasons.push(r);
+                        }
+                    }
+                    break;
+                }
+            }
             let Some(local) = ci.prepare(&mut reusable_ov, &mut ring_buffer, &mut shifted) else {
                 continue;
             };
+            if local.shapes.is_some() {
+                if let Some(ref lb) = region_budget {
+                    if !lb.charge_work((ci.pts.len() as u64).saturating_mul(4), "self_intersection_split") {
+                        if let Some(r) = lb.format_exceeded_reason() {
+                            if seen_reasons.insert(r.clone()) {
+                                degraded_reasons.push(r);
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
             let [ci_ox, ci_oy, _, _] = local.bbox;
             let ci_eps_area = local.eps_area;
             if let Some(shapes) = local.shapes {
@@ -14480,6 +14662,10 @@ pub fn extract_closed_loops_rs_with_all_opts(
             model_visible_union: Some(bd.model_visible_union),
             gap_tol_applied: native.gap_tol_applied,
             gap_snapped_count: native.gap_tol_applied.map(|_| native.gap_snapped_count),
+            partial_reasons: native.partial_reasons,
+            loop_work_used: native.loop_work_used,
+            loop_work_limit: native.loop_work_limit,
+            loop_elapsed_ms: native.loop_elapsed_ms,
         }
     } else {
         drop(cached_doc);

@@ -141,6 +141,7 @@ fn partition_margin(scale: f64, text_height: f64, gap: Option<f64>) -> f64 {
         .max(1e-6)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn stitch_open_segments_for_space(
     scene: &super::NormalizedScene,
     open_segments: &[OpenSeg],
@@ -149,8 +150,20 @@ pub(super) fn stitch_open_segments_for_space(
     gap_tol_opt: Option<f64>,
     per_layer: bool,
     jobs: Option<Jobs>,
+    loop_budget: Option<&super::overlay_budget::LoopWorkBudget>,
 ) -> SpaceOpenStitchSummary {
-    stitch(scene, open_segments, scale, med_text_h_world, gap_tol_opt, per_layer, false, None, jobs)
+    stitch_with_budget(
+        scene,
+        open_segments,
+        scale,
+        med_text_h_world,
+        gap_tol_opt,
+        per_layer,
+        false,
+        None,
+        jobs,
+        loop_budget,
+    )
 }
 
 pub(super) fn line_faces(
@@ -201,6 +214,44 @@ pub(super) fn stitch(
     skips: Option<&Skips>,
     prepared: Option<Jobs>,
 ) -> SpaceOpenStitchSummary {
+    let env_budget = super::overlay_budget::has_custom_loop_budget()
+        .then(super::overlay_budget::LoopWorkBudget::from_env);
+    stitch_with_budget(
+        scene,
+        open_segments,
+        scale,
+        med_text_h_world,
+        gap_tol_opt,
+        per_layer,
+        line_faces,
+        skips,
+        prepared,
+        env_budget.as_ref(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stitch_with_budget(
+    scene: &super::NormalizedScene,
+    open_segments: &[OpenSeg],
+    scale: f64,
+    med_text_h_world: f64,
+    gap_tol_opt: Option<f64>,
+    per_layer: bool,
+    line_faces: bool,
+    skips: Option<&Skips>,
+    prepared: Option<Jobs>,
+    loop_budget: Option<&super::overlay_budget::LoopWorkBudget>,
+) -> SpaceOpenStitchSummary {
+    if let Some(lb) = loop_budget {
+        if lb.is_exceeded() && !open_segments.is_empty() {
+            let mut summary = SpaceOpenStitchSummary::default();
+            if let Some(r) = lb.format_exceeded_reason() {
+                summary.reasons.push(r);
+            }
+            return summary;
+        }
+    }
     let finite_segs: Vec<&OpenSeg> = open_segments
         .iter()
         .filter(|s| {
@@ -374,6 +425,19 @@ pub(super) fn stitch(
                 layer_job,
             };
         }
+        if let Some(lb) = loop_budget {
+            if !lb.charge_work(processed as u64, "open_segment_stitching") {
+                return ClusterStitchResult {
+                    processed: 0,
+                    gap_snapped: 0,
+                    stitched: Vec::new(),
+                    reasons: lb.format_exceeded_reason().into_iter().collect(),
+                    step_trunc: false,
+                    used_approx: false,
+                    layer_job,
+                };
+            }
+        }
 
         let mut reasons = Vec::new();
         let mut gap_snapped = 0usize;
@@ -446,11 +510,49 @@ pub(super) fn stitch(
                 p.tol.powi(2).min(open_eps_area)
             } else { open_eps_area }
         } else { open_eps_area };
+        let (eff_max_splits, eff_max_pairs) = match loop_budget.and_then(|lb| lb.remaining_work()) {
+            Some(0) => (0usize, Some(0u64)),
+            Some(rem) => (
+                (rem as usize).min(1_500_000).max(1),
+                Some(rem.min(6_000_000)),
+            ),
+            None => (1_500_000usize, None),
+        };
         let (mut stitched_local, step_trunc, noding_budget_err) =
             super::extract_cycles_from_open_segments_local_with_limits(
                 seg_slice, snap_tol_space, open_eps_len, open_eps_area,
-                Some(super::noding_budget_ms()), 1_500_000, None, policy, precision.as_ref(),
+                Some(super::noding_budget_ms()), eff_max_splits, eff_max_pairs, policy, precision.as_ref(),
             );
+        if let Some(lb) = loop_budget {
+            let cycle_work: u64 = stitched_local
+                .iter()
+                .map(|c| (c.pts.len() as u64).saturating_mul(2))
+                .sum::<u64>()
+                .saturating_add(
+                    if noding_budget_err
+                        .as_deref()
+                        .is_some_and(|r| r.starts_with("loop_noding_budget_exceeded"))
+                        && eff_max_pairs.is_some()
+                    {
+                        eff_max_pairs.unwrap_or(0).saturating_add(1)
+                    } else {
+                        (seg_slice.len() as u64).saturating_mul(2)
+                    },
+                );
+            if !lb.charge_work(cycle_work, "open_segment_noding") {
+                if let Some(r) = lb.format_exceeded_reason() {
+                    return ClusterStitchResult {
+                        processed,
+                        gap_snapped,
+                        stitched: Vec::new(),
+                        reasons: vec![r],
+                        step_trunc: false,
+                        used_approx: false,
+                        layer_job,
+                    };
+                }
+            }
+        }
         if let Some(reason) = noding_budget_err {
             reasons.push(reason);
         } else if !line_faces && !step_trunc && !gap_tol_opt.is_some_and(|gt| gt > 0.) {
@@ -544,7 +646,10 @@ pub(super) fn stitch(
     };
 
     let cluster_results: Vec<ClusterStitchResult> =
-        if cluster_jobs.len() >= 2 && finite_segs.len() >= 256 {
+        if !loop_budget.is_some_and(|lb| lb.is_active())
+            && cluster_jobs.len() >= 2
+            && finite_segs.len() >= 256
+        {
             cluster_jobs.into_par_iter().map(run_cluster).collect()
         } else {
             cluster_jobs.into_iter().map(run_cluster).collect()

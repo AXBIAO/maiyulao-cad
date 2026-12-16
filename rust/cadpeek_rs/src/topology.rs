@@ -254,6 +254,14 @@ pub struct AuditOutcome {
     pub loops_incomplete: bool,
     #[serde(flatten)]
     pub degradation: cad_kernel::DegradationMeta,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub partial_reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_work_used: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_work_limit: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_elapsed_ms: Option<u64>,
     #[serde(default)]
     pub area_certainty: crate::scene_ir::AreaCertainty,
     #[serde(default)]
@@ -1336,6 +1344,10 @@ pub(crate) fn audit_doc_filtered_with_source(
         total_gross_area_cad_lower_bound,
         loops_incomplete,
         degradation,
+        partial_reasons: loop_summary.partial_reasons.clone(),
+        loop_work_used: loop_summary.loop_work_used,
+        loop_work_limit: loop_summary.loop_work_limit,
+        loop_elapsed_ms: loop_summary.loop_elapsed_ms,
         area_certainty: if let Some(ref ps) = paper_space_breakdown {
             ps.combined_area_certainty
         } else {
@@ -1347,7 +1359,17 @@ pub(crate) fn audit_doc_filtered_with_source(
         area_m2_unavailable_reason: if is_paper_layout {
             Some("paperspace_sheet_units_not_building_m2".into())
         } else if net_raw.is_none() {
-            Some(crate::derive_area_m2_unavailable_reason(&loop_summary.degraded_reasons, m2_reason))
+            let mut derived =
+                crate::derive_area_m2_unavailable_reason(&loop_summary.degraded_reasons, m2_reason);
+            if !crate::has_doc_completeness_degradation(&loop_summary.degraded_reasons)
+                && loop_summary
+                    .degraded_reasons
+                    .iter()
+                    .any(|r| r.starts_with("loop_budget_exceeded"))
+            {
+                derived = "loop_budget_exceeded".to_string();
+            }
+            Some(derived)
         } else { m2_reason },
         area_checks_unavailable_reason: is_paper_layout
             .then_some("paperspace_sheet_units_not_building_m2"),
