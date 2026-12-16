@@ -343,3 +343,8 @@ If **Maiyulao CAD** saved you from installing a 5 GB CAD suite or helped your AI
 - **Community / QQ Group (中文交流群)**: `450053762`
 
 <!-- mcp-name: io.github.daugf2527/maiyulao-cad -->
+
+## Acknowledgements
+
+Thanks to the [LINUX DO](https://linux.do) community for feedback and support.
+
