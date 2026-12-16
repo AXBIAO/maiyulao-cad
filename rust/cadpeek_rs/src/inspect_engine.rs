@@ -59,40 +59,65 @@ pub(crate) fn count_block_limits_rec(
     layer_states: &HashMap<String, LayerState>,
     depth: usize,
     stack: &mut Vec<String>,
-) -> (usize, usize) {
-    match check_block_expand(depth, block_name, stack) {
-        BlockExpandGuard::DepthExceeded => return (1, 0),
-        BlockExpandGuard::CycleDetected => return (0, 1),
-        BlockExpandGuard::EmptyName => return (0, 0),
-        BlockExpandGuard::Allow => {}
+    memo: &mut HashMap<(String, usize), (usize, usize)>,
+    steps: &mut usize,
+) -> (usize, usize, Option<usize>) {
+    const MAX_LIMIT_SCAN_STEPS: usize = 250_000;
+    if block_name.is_empty() {
+        return (0, 0, None);
     }
+    if depth >= MAX_BLOCK_DEPTH {
+        return (1, 0, None);
+    }
+    let key = block_name.to_ascii_lowercase();
+    if let Some(cycle_idx) = stack.iter().position(|s| s == &key) {
+        return (0, 1, Some(cycle_idx));
+    }
+    let rem = MAX_BLOCK_DEPTH - depth;
+    if let Some(&(t, c)) = memo.get(&(key.clone(), rem)) {
+        return (t, c, None);
+    }
+    if *steps >= MAX_LIMIT_SCAN_STEPS {
+        return (1, 0, None);
+    }
+    *steps += 1;
     let Some(br) = doc.block_records.get(block_name) else {
-        return (0, 0);
+        return (0, 0, None);
     };
-    stack.push(block_name.to_string());
+    let my_idx = stack.len();
+    stack.push(key.clone());
     let mut trunc = 0usize;
     let mut cycles = 0usize;
+    let mut min_cycle: Option<usize> = None;
     for &h in &br.entity_handles {
         let Some(e) = doc.get_entity(h) else {
             continue;
         };
         if !entity_is_visible(e, layer_states) {
             continue;
-        }
+        };
         if let Some(ins) = cad_kernel::as_insert(e) {
-            let (t, c) = count_block_limits_rec(
+            let (t, c, cyc) = count_block_limits_rec(
                 doc,
                 &ins.block_name,
                 layer_states,
                 depth + 1,
                 stack,
+                memo,
+                steps,
             );
-            trunc += t;
-            cycles += c;
+            trunc = trunc.saturating_add(t);
+            cycles = cycles.saturating_add(c);
+            if let Some(idx) = cyc {
+                min_cycle = Some(min_cycle.map_or(idx, |cur| cur.min(idx)));
+            }
         }
     }
     stack.pop();
-    (trunc, cycles)
+    if *steps < MAX_LIMIT_SCAN_STEPS && min_cycle.is_none_or(|idx| idx >= my_idx) {
+        memo.insert((key, rem), (trunc, cycles));
+    }
+    (trunc, cycles, min_cycle.filter(|&idx| idx < my_idx))
 }
 
 pub(crate) fn count_block_limits(
@@ -101,13 +126,23 @@ pub(crate) fn count_block_limits(
     layer_states: &HashMap<String, LayerState>,
 ) -> (usize, usize) {
     let mut stack = Vec::with_capacity(MAX_BLOCK_DEPTH + 1);
+    let mut memo: HashMap<(String, usize), (usize, usize)> = HashMap::new();
+    let mut steps = 0usize;
     let mut trunc = 0usize;
     let mut cycles = 0usize;
     for &e in ents {
         if let Some(ins) = cad_kernel::as_insert(e) {
-            let (t, c) = count_block_limits_rec(doc, &ins.block_name, layer_states, 0, &mut stack);
-            trunc += t;
-            cycles += c;
+            let (t, c, _) = count_block_limits_rec(
+                doc,
+                &ins.block_name,
+                layer_states,
+                0,
+                &mut stack,
+                &mut memo,
+                &mut steps,
+            );
+            trunc = trunc.saturating_add(t);
+            cycles = cycles.saturating_add(c);
         }
     }
     (trunc, cycles)
@@ -615,13 +650,16 @@ fn inspect_with_rows(
         proxy_banners_filtered: &mut usize,
         minsert_cells_truncated: &mut usize,
         table_non_finite_bbox_count: &mut usize,
+        visit_budget: &mut usize,
     ) {
-        if depth > MAX_BLOCK_DEPTH
+        if *visit_budget == 0
+            || depth > MAX_BLOCK_DEPTH
             || bname.is_empty()
             || stack.iter().any(|s| s.eq_ignore_ascii_case(bname))
         {
             return;
         }
+        *visit_budget -= 1;
         let Some(br) = cad_kernel::resolve_block_record(doc, bname) else {
             return;
         };
@@ -1038,6 +1076,7 @@ fn inspect_with_rows(
                             proxy_banners_filtered,
                             minsert_cells_truncated,
                             table_non_finite_bbox_count,
+                            visit_budget,
                         );
                     }
                 }
@@ -1090,6 +1129,7 @@ fn inspect_with_rows(
 
     let r2 = |v: f64| (v * 100.0).round() / 100.0;
     let mut blk_stack: Vec<String> = Vec::new();
+    let mut blk_visit_budget: usize = crate::DEFAULT_MAX_EXPANDED_ENTITIES as usize;
     let mut spline_error_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
     let ordered_ents = sort_index.entity_view(br_h, ents.as_slice().into());
     for &e in ordered_ents.iter() {
@@ -1165,6 +1205,7 @@ fn inspect_with_rows(
                         &mut proxy_banners_filtered,
                         &mut minsert_cells_truncated,
                         &mut table_non_finite_bbox_count,
+                        &mut blk_visit_budget,
                     );
                 }
             }
@@ -1487,6 +1528,7 @@ fn inspect_with_rows(
                         &mut proxy_banners_filtered,
                         &mut minsert_cells_truncated,
                         &mut table_non_finite_bbox_count,
+                        &mut blk_visit_budget,
                     );
                 }
             }
@@ -2335,6 +2377,7 @@ fn inspect_with_rows(
                                 &mut ps_banners_filtered,
                                 &mut minsert_cells_truncated,
                                 &mut table_non_finite_bbox_count,
+                                &mut blk_visit_budget,
                             );
                         }
                     }

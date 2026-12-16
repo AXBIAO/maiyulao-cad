@@ -141,72 +141,91 @@ pub(crate) fn max_expanded_entities() -> u64 {
 /// depth & cycle guard and the same `MAX_MINSERT_DIM` clamping applied by every expansion pipeline).
 /// Returns `(total_estimated_entities, non_pageable_model_expanded, clamped_minsert_count)`.
 pub(crate) fn estimate_expanded_entities_with_clamped(doc: &CadDocument) -> (u64, u64, usize) {
+    const MAX_ESTIMATOR_STEPS: usize = 250_000;
+    const SATURATED_ESTIMATE: u64 = u64::MAX / 4;
+
     fn entity_cost(
         doc: &CadDocument,
         e: &EntityType,
         depth: usize,
-        memo: &mut HashMap<String, (u64, usize)>,
+        memo: &mut HashMap<(String, usize), (u64, usize)>,
         stack: &mut Vec<String>,
-    ) -> (u64, usize, bool) {
+        steps: &mut usize,
+    ) -> (u64, usize, Option<usize>) {
+        if *steps >= MAX_ESTIMATOR_STEPS {
+            return (SATURATED_ESTIMATE, 0, None);
+        }
+        *steps += 1;
         match e {
             other if cad_kernel::is_insert(other) => {
                 let ins = cad_kernel::as_insert(other).unwrap();
                 let (rows, cols, clamped) =
                     cad_kernel::minsert_grid_dims(ins, cad_kernel::MAX_MINSERT_DIM);
                 let reps = (rows as u64).saturating_mul(cols as u64);
-                let (per, inner_clamped, hit_limit) =
-                    block_cost(doc, &ins.block_name, depth, memo, stack);
+                let (per, inner_clamped, cycle_idx) =
+                    block_cost(doc, &ins.block_name, depth, memo, stack, steps);
                 let cost = 1u64
                     .saturating_add(reps.saturating_mul(per))
                     .saturating_add(ins.attributes.len() as u64);
                 let clamped_total = usize::from(clamped).saturating_add(inner_clamped);
-                (cost, clamped_total, hit_limit)
+                (cost, clamped_total, cycle_idx)
             }
-            _ => (1, 0, false),
+            _ => (1, 0, None),
         }
     }
     fn block_cost(
         doc: &CadDocument,
         name: &str,
         depth: usize,
-        memo: &mut HashMap<String, (u64, usize)>,
+        memo: &mut HashMap<(String, usize), (u64, usize)>,
         stack: &mut Vec<String>,
-    ) -> (u64, usize, bool) {
-        match check_block_expand(depth, name, stack) {
-            BlockExpandGuard::Allow => {}
-            BlockExpandGuard::DepthExceeded | BlockExpandGuard::CycleDetected => {
-                return (1, 0, true);
-            }
-            BlockExpandGuard::EmptyName => return (0, 0, false),
+        steps: &mut usize,
+    ) -> (u64, usize, Option<usize>) {
+        if name.is_empty() {
+            return (0, 0, None);
+        }
+        if depth >= MAX_BLOCK_DEPTH {
+            // Depth truncation depends purely on `remaining_depth == 0`, never on ancestor
+            // identity; keep memoization enabled for all `(block_key, remaining_depth)` ancestors.
+            return (1, 0, None);
         }
         let key = name.to_ascii_lowercase();
-        if let Some(&(v, c)) = memo.get(&key) {
-            return (v, c, false);
+        if let Some(cycle_idx) = stack.iter().position(|s| s == &key) {
+            return (1, 0, Some(cycle_idx));
         }
-        stack.push(name.to_string());
+        let rem = MAX_BLOCK_DEPTH - depth;
+        if let Some(&(v, c)) = memo.get(&(key.clone(), rem)) {
+            return (v, c, None);
+        }
+        if *steps >= MAX_ESTIMATOR_STEPS {
+            return (SATURATED_ESTIMATE, 0, None);
+        }
+        let my_idx = stack.len();
+        stack.push(key.clone());
         let mut total: u64 = 0;
         let mut clamped_total: usize = 0;
-        let mut any_limit = false;
+        let mut min_cycle: Option<usize> = None;
         if let Some(br) = doc.block_records.get(name) {
             for &h in &br.entity_handles {
                 if let Some(be) = doc.get_entity(h) {
-                    let (c, cl, lim) = entity_cost(doc, be, depth + 1, memo, stack);
+                    let (c, cl, cyc) = entity_cost(doc, be, depth + 1, memo, stack, steps);
                     total = total.saturating_add(c);
                     clamped_total = clamped_total.saturating_add(cl);
-                    if lim {
-                        any_limit = true;
+                    if let Some(idx) = cyc {
+                        min_cycle = Some(min_cycle.map_or(idx, |cur| cur.min(idx)));
                     }
                 }
             }
         }
         stack.pop();
-        if !any_limit {
-            memo.insert(key, (total, clamped_total));
+        if *steps < MAX_ESTIMATOR_STEPS && min_cycle.is_none_or(|idx| idx >= my_idx) {
+            memo.insert((key, rem), (total, clamped_total));
         }
-        (total, clamped_total, any_limit)
+        (total, clamped_total, min_cycle.filter(|&idx| idx < my_idx))
     }
-    let mut memo: HashMap<String, (u64, usize)> = HashMap::new();
+    let mut memo: HashMap<(String, usize), (u64, usize)> = HashMap::new();
     let mut stack: Vec<String> = Vec::with_capacity(MAX_BLOCK_DEPTH + 1);
+    let mut steps: usize = 0;
     let mut total: u64 = 0;
     let mut model_total: u64 = 0;
     let mut model_has_entities = false;
@@ -220,7 +239,7 @@ pub(crate) fn estimate_expanded_entities_with_clamped(doc: &CadDocument) -> (u64
         }
         for &h in &br.entity_handles {
             if let Some(e) = doc.get_entity(h) {
-                let (c, cl, _) = entity_cost(doc, e, 0, &mut memo, &mut stack);
+                let (c, cl, _) = entity_cost(doc, e, 0, &mut memo, &mut stack, &mut steps);
                 total = total.saturating_add(c);
                 clamped_total = clamped_total.saturating_add(cl);
                 if is_model {
@@ -229,7 +248,12 @@ pub(crate) fn estimate_expanded_entities_with_clamped(doc: &CadDocument) -> (u64
                     if model_all_single_child_inserts {
                         let single_child_grid = cad_kernel::as_insert(e)
                             .and_then(|ins| cad_kernel::resolve_insert_block(doc, ins))
-                            .is_some_and(|target| target.entity_handles.len() == 1);
+                            .is_some_and(|target| {
+                                target.entity_handles.len() == 1
+                                    && doc
+                                        .get_entity(target.entity_handles[0])
+                                        .is_some_and(|ce| !cad_kernel::is_insert(ce))
+                            });
                         if !single_child_grid {
                             model_all_single_child_inserts = false;
                         }
@@ -306,7 +330,18 @@ pub fn check_ole_budget(doc: &CadDocument) -> Result<(), String> {
 pub(crate) fn check_dxf_preflight_limits(path: &Path) -> Result<bool, String> {
     use std::io::{BufRead, BufReader};
 
+    const MAX_LTYPE_ELEMS: i64 = 100_000;
+    const MAX_DXF_FILE_BYTES: u64 = 512 * 1024 * 1024;
     let f = File::open(path).map_err(|e| format!("DxfReadError: {e}"))?;
+    if let Ok(meta) = f.metadata() {
+        if meta.len() > MAX_DXF_FILE_BYTES {
+            return Err(format!(
+                "ResourceLimitExceeded: DXF file size ({} bytes) exceeds safety limit ({MAX_DXF_FILE_BYTES})",
+                meta.len()
+            ));
+        }
+    }
+
     let mut reader = BufReader::with_capacity(64 * 1024, f);
     let mut code_buf = Vec::with_capacity(64);
     let n = reader.read_until(b'\n', &mut code_buf).unwrap_or(0);
@@ -315,16 +350,6 @@ pub(crate) fn check_dxf_preflight_limits(path: &Path) -> Result<bool, String> {
     }
 
     let ole_limit = max_ole_bytes();
-    const MAX_LTYPE_ELEMS: i64 = 100_000;
-    const MAX_DXF_FILE_BYTES: u64 = 512 * 1024 * 1024;
-    if let Ok(meta) = fs::metadata(path) {
-        if meta.len() > MAX_DXF_FILE_BYTES {
-            return Err(format!(
-                "ResourceLimitExceeded: DXF file size ({} bytes) exceeds safety limit ({MAX_DXF_FILE_BYTES})",
-                meta.len()
-            ));
-        }
-    }
 
     let mut cur_kind = String::new();
     let mut cur_ole_bytes: usize = 0;
@@ -1063,6 +1088,61 @@ mod tests {
         let (total_m, non_pageable_m, _) = estimate_expanded_entities_with_clamped(&mixed_doc);
         assert_eq!(non_pageable_m, total_m);
         assert!(non_pageable_m >= 2001);
+    }
+
+    #[test]
+    fn deep_branching_block_dag_estimator_memoizes_past_max_block_depth() {
+        let mut dxf = String::from(
+            "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n0\nENDSEC\n0\nSECTION\n2\nBLOCKS\n",
+        );
+        dxf.push_str(
+            "0\nBLOCK\n8\n0\n2\nL0\n70\n0\n10\n0\n20\n0\n30\n0\n3\nL0\n1\n\n\
+             0\nLINE\n8\n0\n10\n0\n20\n0\n30\n0\n11\n1\n21\n0\n31\n0\n0\nENDBLK\n8\n0\n",
+        );
+        for i in 1..=70 {
+            let prev = i - 1;
+            dxf.push_str(&format!(
+                "0\nBLOCK\n8\n0\n2\nL{i}\n70\n0\n10\n0\n20\n0\n30\n0\n3\nL{i}\n1\n\n\
+                 0\nINSERT\n8\n0\n2\nL{prev}\n10\n0\n20\n0\n30\n0\n\
+                 0\nINSERT\n8\n0\n2\nL{prev}\n10\n5\n20\n0\n30\n0\n\
+                 0\nENDBLK\n8\n0\n"
+            ));
+        }
+        dxf.push_str(
+            "0\nENDSEC\n0\nSECTION\n2\nENTITIES\n\
+             0\nINSERT\n8\n0\n2\nL70\n10\n0\n20\n0\n30\n0\n\
+             0\nENDSEC\n0\nEOF\n",
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("neg_dag_d70_f2.dxf");
+        fs::write(&p, dxf).unwrap();
+        let t0 = std::time::Instant::now();
+        let err = load_cad_doc(&p).err().expect("must fail expansion budget");
+        assert!(
+            t0.elapsed().as_millis() < 1000,
+            "estimator took too long: {:?}",
+            t0.elapsed()
+        );
+        assert!(err.contains("ExpansionBudgetExceeded"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn binary_dxf_enforces_512mib_preflight_size_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("sparse_bomb_bin.dxf");
+        let f = File::create(&p).unwrap();
+        use std::io::Write;
+        let mut f = f;
+        f.write_all(b"AutoCAD Binary DXF\r\n\x1a\x00").unwrap();
+        f.set_len(512 * 1024 * 1024 + 4096).unwrap();
+        drop(f);
+        let err = check_dxf_preflight_limits(&p)
+            .err()
+            .expect("oversized binary DXF must be rejected by preflight");
+        assert!(
+            err.contains("ResourceLimitExceeded") && err.contains("DXF file size"),
+            "unexpected preflight error: {err}"
+        );
     }
 }
 
