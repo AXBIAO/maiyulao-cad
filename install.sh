@@ -91,6 +91,9 @@ lookup_builtin_sha256() {
     v11.3.1:maiyulao-cad-v11.3.1-windows-x86_64.zip)
       printf '%s' "1a31d6356c8d5c498da5bb859aa0fd7e5d33aaa9f9cd7605cd1843e853d1e4cf"
       ;;
+    v11.3.1:maiyulao-cad-v11.3.1-windows-x86_64-win7.zip)
+      printf '%s' "4db83234677c64b569a3f7bc1304c23bd2a687b928e5266c4a105286ac0a03dc"
+      ;;
     v11.2.1:maiyulao-cad-v11.2.1-android-aarch64.tar.gz)
       printf '%s' "021656b853206f1ddef0ff63b713420898a37cc78ca0581c9604fe8638deadb8"
       ;;
@@ -224,6 +227,10 @@ resolve_expected_sha256() {
   sums_file="$4"
 
   if builtin_hash="$(lookup_builtin_sha256 "$ver" "$asset_name" 2>/dev/null || true)" && [ -n "$builtin_hash" ]; then
+    if ! is_valid_sha256 "$builtin_hash"; then
+      echo "❌ Invalid built-in SHA256 format for ${asset_name}: ${builtin_hash}" >&2
+      return 1
+    fi
     echo "   Using built-in official SHA256 checksum for ${asset_name}." >&2
     printf '%s' "$builtin_hash"
     return 0
@@ -321,13 +328,18 @@ if [ "$OS_TAG-$ARCH_TAG" = "darwin-x86_64" ] && [ "$VERSION" = "v11.2.1" ]; then
 fi
 INSTALL_DIR="${MAIYULAO_CAD_INSTALL_DIR:-$DEFAULT_DIR}"
 ASSET="maiyulao-cad-${VERSION}-${OS_TAG}-${ARCH_TAG}.tar.gz"
-BASE="https://github.com/${REPO}/releases/download/${VERSION}"
+BASE="${MAIYULAO_CAD_DOWNLOAD_BASE:-https://github.com/${REPO}/releases/download/${VERSION}}"
+BASE="${BASE%/}"
 
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 echo "🐟 Installing 卖鱼佬看图王 (maiyulao-cad ${VERSION}) for ${OS_TAG}-${ARCH_TAG}..."
-download_with_fallback "${BASE}/${ASSET}" "${TMP_DIR}/${ASSET}"
+if [ -n "${MAIYULAO_CAD_DOWNLOAD_BASE:-}" ]; then
+  curl -fL --connect-timeout 15 --progress-bar "${BASE}/${ASSET}" -o "${TMP_DIR}/${ASSET}"
+else
+  download_with_fallback "${BASE}/${ASSET}" "${TMP_DIR}/${ASSET}"
+fi
 
 if [ "$SKIP_VERIFY" = "1" ]; then
   echo "⚠️  WARNING: Skipping SHA256 verification (--skip-verify / MAIYULAO_SKIP_VERIFY=1). Proceeding without integrity check!" >&2

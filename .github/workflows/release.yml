@@ -15,8 +15,7 @@ on:
         default: false
 
 permissions:
-  contents: write
-  id-token: write
+  contents: read
 
 jobs:
   build-linux:
@@ -363,9 +362,14 @@ jobs:
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = false
           gh release download "$TAG" -p SHA256SUMS.txt -p "maiyulao_cad-${TAG#v}-*.whl" -p "maiyulao_cad-${TAG#v}.tar.gz"
+          shopt -s nullglob
+          files=(maiyulao_cad-*.whl maiyulao_cad-*.tar.gz)
+          test "${#files[@]}" -gt 0
           mkdir dist
-          for file in maiyulao_cad-*.whl maiyulao_cad-*.tar.gz; do
-            awk -v name="$file" '$2 == name {print}' SHA256SUMS.txt | sha256sum -c -
+          for file in "${files[@]}"; do
+            line="$(awk -v name="$file" '{f=$2; sub(/^\*/, "", f); if (f == name) {print $1 "  " name; exit}}' SHA256SUMS.txt)"
+            test -n "$line"
+            printf '%s\n' "$line" | sha256sum -c -
             mv "$file" dist/
           done
           if ! compgen -G 'dist/*macosx*arm64.whl' > /dev/null; then
@@ -427,6 +431,9 @@ jobs:
     needs: [recover-arm-wheel, publish-recovered-python]
     runs-on: ubuntu-latest
     environment: pypi
+    permissions:
+      contents: write
+      id-token: write
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -453,6 +460,8 @@ jobs:
     name: Publish GitHub Release
     needs: [build-linux, build-windows, build-windows-win7, build-macos-cli, build-macos-wheels, build-android, build-wheels, build-sdist]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -479,13 +488,24 @@ jobs:
           jq --arg version "${TAG#v}" '.version = $version' .github/mcpb-manifest.json > bundle/manifest.json
           cd bundle
           zip -qr "../release-artifacts/maiyulao-cad-${TAG#v}.mcpb" manifest.json icon.png server
-      - name: Generate SHA256SUMS
+      - name: Generate SHA256SUMS and append to release notes
         working-directory: release-artifacts
         run: |
-          sha256sum * > SHA256SUMS.txt
+          LC_ALL=C sha256sum * > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
           python3 ../scripts/ci/sync_versions.py --sync-release-sha256 SHA256SUMS.txt --version "$(jq -r .version ../package.json)"
           python3 ../scripts/ci/sync_versions.py --check --require-tag-match
+          {
+            printf '\n### SHA-256 Checksums\n\n```text\n'
+            cat SHA256SUMS.txt
+            printf '```\n'
+          } >> ../release-notes.md
+          grep -q '^### SHA-256 Checksums$' ../release-notes.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-sha256sums
+          path: release-artifacts/SHA256SUMS.txt
+          if-no-files-found: error
       - name: Upload to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -528,6 +548,22 @@ jobs:
         with:
           node-version: "22"
           registry-url: "https://registry.npmjs.org"
+      - name: Embed verified release SHA256SUMS into npm package & verify postinstall download
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          gh release download "$TAG" -p SHA256SUMS.txt --clobber
+          python3 scripts/ci/sync_versions.py --sync-release-sha256 SHA256SUMS.txt --version "${TAG#v}"
+          python3 scripts/ci/sync_versions.py --check --require-tag-match
+          cp SHA256SUMS.txt npm/scripts/SHA256SUMS.txt
+          rm -f SHA256SUMS.txt
+          VERIFY_VENDOR="$(mktemp -d)"
+          MAIYULAO_CAD_VENDOR_DIR="$VERIFY_VENDOR" node npm/scripts/postinstall.js
+          "$VERIFY_VENDOR/maiyulao-cad" --version
+          rm -rf "$VERIFY_VENDOR"
       - name: Verify NPM_TOKEN is configured
         shell: bash
         env:
