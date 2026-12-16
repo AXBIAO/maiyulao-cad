@@ -316,8 +316,23 @@ pub fn window_cells(
     window: [f64; 4],
     max_coord: f64,
 ) -> Option<Vec<InsertCellSe3>> {
+    placed_window_cells(ins, base, points, window, max_coord, Mat4::IDENTITY)
+}
+
+/// For a nested grid, first bound the cell rectangle in parent space.
+/// Rotating those bounds is conservative even if row/column contributions
+/// cancel in world space. No inverse or division by grid spacing is needed.
+pub fn placed_window_cells(
+    ins: &Insert,
+    base: Vector3,
+    points: &[Vector3],
+    window: [f64; 4],
+    max_coord: f64,
+    parent: Mat4,
+) -> Option<Vec<InsertCellSe3>> {
     let (rows, cols, truncated) = minsert_grid_dims(ins, MAX_MINSERT_DIM);
-    if truncated || ins.normal != Vector3::UNIT_Z || points.is_empty() {
+    if truncated || ins.normal != Vector3::UNIT_Z || points.is_empty()
+        || parent.0[2] != 0. || parent.0[6] != 0. || !parent.0.iter().all(|v| v.is_finite()) {
         return None;
     }
     let mut pending = vec![(0, rows - 1, 0, cols - 1)];
@@ -325,6 +340,7 @@ pub fn window_cells(
     while let Some((r, end_r, c, end_c)) = pending.pop() {
         let mut lo = [f64::INFINITY; 2];
         let mut hi = [f64::NEG_INFINITY; 2];
+        let mut magnitude = 0.0_f64;
         for (i, j) in [(r, c), (end_r, c), (r, end_c), (end_r, end_c)] {
             let m = Mat4::from_insert_cell(ins, base, i, j, None);
             if !m.0.iter().all(|v| v.is_finite()) {
@@ -332,6 +348,12 @@ pub fn window_cells(
             }
             for p in points.iter().chain([&base]) {
                 let q = m.transform_point(*p);
+                if parent != Mat4::IDENTITY {
+                    for j in [0, 4] {
+                        magnitude = magnitude.max((m.0[j]*p.x).abs() + (m.0[j+1]*p.y).abs()
+                            + m.0[j+3].abs());
+                    }
+                }
                 for (axis, v) in [q.x, q.y].into_iter().enumerate() {
                     if !v.is_finite() || v.abs() > max_coord {
                         return None;
@@ -339,6 +361,16 @@ pub fn window_cells(
                     lo[axis] = lo[axis].min(v);
                     hi[axis] = hi[axis].max(v);
                 }
+            }
+        }
+        if parent != Mat4::IDENTITY {
+            let (x, y) = ([lo[0], hi[0]], [lo[1], hi[1]]);
+            for (axis, j) in [0,4].into_iter().enumerate() {
+                let (a,b,t) = (parent.0[j], parent.0[j+1], parent.0[j+3]);
+                let pad = 128. * f64::EPSILON * ((a.abs()+b.abs())*magnitude + t.abs());
+                lo[axis] = a*x[usize::from(a < 0.)] + b*y[usize::from(b < 0.)] + t - pad;
+                hi[axis] = a*x[usize::from(a >= 0.)] + b*y[usize::from(b >= 0.)] + t + pad;
+                if !(lo[axis] >= -max_coord && hi[axis] <= max_coord) { return None; }
             }
         }
         if (0..2).any(|k| hi[k] < window[k] || lo[k] > window[k + 2]) {

@@ -203,6 +203,7 @@ impl<'a> QueryPage<'a> {
             && text.is_none()
             && (limit > 0 || offset == usize::MAX);
         let window = QueryWindow {
+            instances,
             bounds: bbox
                 .filter(|b| b.iter().all(|v| v.is_finite()))
                 .map(normalize_bbox),

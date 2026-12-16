@@ -77,6 +77,9 @@ pub fn edit(file: &str, spec: &Value, out: &str) -> Result<Value, String> {
     if members != seen {
         return Err("InvalidArgs: missing entity".into());
     }
+    let deleted = actions.iter().filter_map(Change::deletion).collect::<HashSet<_>>();
+    let modified = actions.iter().filter_map(Change::modifies_original).collect::<HashSet<_>>();
+    writeback::check_references(original, &deleted, &modified)?;
     let estimate = crate::doc_loader::estimate_doc_bytes_for_doc(probe.file_size_bytes, original);
     let _budget = crate::memory_budget::reserve("edit clone & encode", estimate.saturating_mul(2))?;
     let mut working = (**original).clone();
@@ -87,6 +90,21 @@ pub fn edit(file: &str, spec: &Value, out: &str) -> Result<Value, String> {
             op.apply(&mut working)
                 .map_err(|e| format!("InvalidArgs: operations[{i}]: {e}"))?,
         );
+    }
+    // The document clone shares immutable entity images. A write to an
+    // unrelated entity (including a COPY source) would detach that image.
+    for entity in original.entities() {
+        let h = entity.common().handle;
+        if !modified.contains(&h)
+            && !working.get_entity(h).is_some_and(|saved| std::ptr::eq(entity, saved))
+        {
+            return Err(format!("LOSSY_WRITE_REFUSED: unintended edit at {h}"));
+        }
+    }
+    for block in original.block_records.iter().filter(|b| !b.is_model_space()) {
+        if working.block_records.get(&block.name) != Some(block) {
+            return Err(format!("LOSSY_WRITE_REFUSED: unintended block edit at {}", block.handle));
+        }
     }
     // Expand the saved bounds for moved geometry without discarding hidden
     // content, Z extents, or the user's current viewport.

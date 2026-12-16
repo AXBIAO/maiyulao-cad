@@ -8,6 +8,58 @@ from test_spline_conservation import cli
 ezdxf = pytest.importorskip("ezdxf")
 
 
+@pytest.mark.parametrize("external,nested", [(False, False), (True, False), (False, True)])
+def test_mixed_grid_nested_window(tmp_path, monkeypatch, external, nested):
+    doc = ezdxf.new("R2013", units=4)
+    child = ezdxf.new("R2013", units=4) if external else doc
+    leaf = child.blocks.new("LEAF", base_point=(3, 1))
+    leaf.add_circle((4, 4), 3)
+    leaf.add_text("LABEL", height=1).set_placement((15, 0))
+    leaf.add_mtext("DETAIL", dxfattribs={"width": 5, "char_height": 1})
+    leaf.add_hatch().paths.add_polyline_path([(0, 0), (3, 2), (7, 1)], is_closed=True)
+    mid = child.blocks.new("MID")
+    mid.add_blockref("LEAF", (12, 3), dxfattribs={"rotation": 23}).add_attrib("ID", "A-2", (-7, 4))
+    if external:
+        child.header["$INSBASE"] = (5000, 3000, 0)
+        child.modelspace().add_blockref("MID", (5001, 3002))
+        child.saveas(tmp_path / "base.dxf")
+        doc.add_xref_def(filename="base.dxf", name="DETAIL")
+    else:
+        doc.blocks.new("DETAIL").add_blockref("MID", (1, 2))
+    host = doc.modelspace()
+    if nested:
+        host.add_blockref("GROUP", (-9000, 700), dxfattribs={"rotation": 57, "xscale": -1.25})
+        host = doc.blocks.new("GROUP")
+    grid = host.add_blockref("DETAIL", (11, 23), dxfattribs={
+        "rotation": 37, "xscale": -2, "yscale": .5})
+    grid.grid((12, 14), (-120, 130))
+    grid.add_attrib("NOTE", "ROOT", (8000, 10))
+    path = tmp_path / "mixed.dxf"
+    doc.saveas(path)
+    rows = cli("query", path, "--include-points", "--limit", "0")["entities"]
+    assert {r["etype"] for r in rows} >= {"ATTRIB", "TEXT", "MTEXT", "HATCH", "CIRCLE"}
+    if external:
+        assert any(r["source_document_id"] != 0 for r in rows)
+    for option, key in (("--include-points", "entities"), ("--instances", "instances")):
+        full = cli("query", path, option, "--limit", "0")[key]
+        boxes = [r["bbox"] for r in rows if any(s.endswith("[9,10]") for s in r["insert_handle_path"])]
+        assert len(boxes) == 5
+        trace = tmp_path / f"{key}.jsonl"
+        with monkeypatch.context() as env:
+            env.setenv("CADPEEK_TRACE_JSONL", str(trace))
+            for x, y, _, _ in [*boxes, (8000, 10, 8001, 11)]:
+                page = cli("query", path, option, "--limit", "0", "--bbox", f"{x},{y},{x+1},{y+1}")
+                assert not page["degraded"]
+                assert page[key] == [r for r in full if r["bbox"][0] <= x+1 and r["bbox"][2] >= x
+                                     and r["bbox"][1] <= y+1 and r["bbox"][3] >= y]
+        counts = [e["data"]["candidates"] for e in map(json.loads, trace.read_text().splitlines())
+                  if e["node"] == "query.array_window"]
+        if nested and key == "instances":
+            assert not counts  # The outer GROUP bbox must include all nested instances.
+        else:
+            assert len(counts) == 6 and max(counts) < 50
+
+
 @pytest.mark.parametrize("angle,spacing", [(0, (9, 13)), (37, (-9, 13)), (90, (0, -13))])
 def test_window_matches_full_order_and_preserves_cache(tmp_path, monkeypatch, angle, spacing):
     import cadpeek

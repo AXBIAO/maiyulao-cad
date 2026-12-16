@@ -2,6 +2,8 @@
 mod conservation;
 mod fidelity;
 mod preflight;
+mod references;
+pub(crate) use references::check_references;
 pub(crate) use preflight::{inspect_dwg_write_losses, check_encoding};
 use acadrust::{CadDocument, DwgWriter, DxfWriter};
 pub(crate) use conservation::{same_review, same_spline_shape};

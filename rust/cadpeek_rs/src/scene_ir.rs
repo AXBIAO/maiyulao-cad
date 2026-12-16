@@ -533,6 +533,7 @@ pub struct SceneMat2D {
 use crate::transform::Mat4;
 pub mod spatial;
 mod array_page;
+mod array_bounds;
 pub use array_page::QueryPage;
 use spatial::Representation;
 pub mod source;
@@ -2782,6 +2783,7 @@ pub(crate) fn load_scene_snapshot(
 }
 
 struct QueryWindow {
+    instances: bool,
     bounds: Option<[f64; 4]>,
     page: Option<array_page::Request>,
     total: std::cell::Cell<Option<usize>>,
@@ -4912,21 +4914,35 @@ impl<'a> BuildCtx<'a> {
     }
 
     fn query_cells(
-        &mut self, ins: &Insert, br: &acadrust::tables::BlockRecord,
+        &mut self, ins: &Insert, br: &acadrust::tables::BlockRecord, parent: Mat4, depth: usize,
     ) -> Option<Vec<cad_kernel::InsertCellSe3>> {
+        let window = self.window?;
+        // Pruning children would shrink an ancestor's reported instance bbox.
+        if depth > 0 && (window.instances || depth + 8 >= MAX_BLOCK_DEPTH) {
+            return None;
+        }
         if let Some(page) = &mut self.page_cells {
             return page.remove(&ins.common.handle);
         }
-        let window = self.window?;
         let bounds = window.bounds?;
-        let points = self.grid_points(ins, br)?;
         let total = cad_kernel::minsert_raw_cell_count(ins);
-        let cells = cad_kernel::expander::window_cells(
-            ins, br.base_point, &points, bounds, crate::MAX_SAFE_COORD,
+        if total < 64 {
+            return None;
+        }
+        let points = if parent == Mat4::IDENTITY {
+            self.grid_points(ins, br)
+        } else { None }.or_else(|| array_bounds::points(self, ins, br, parent))?;
+        let mut cells = cad_kernel::expander::placed_window_cells(
+            ins, br.base_point, &points, bounds, crate::MAX_SAFE_COORD, parent,
         )?;
+        // Attached attributes live in the parent's coordinates, and are
+        // emitted only by cell (0,0), not translated with every copy.
+        if !ins.attributes.is_empty() && cells.first().is_none_or(|c| (c.row,c.col) != (0,0)) {
+            cells.insert(0, cad_kernel::InsertCellSe3::new(ins, br.base_point, None, 0, 0));
+        }
         if (cells.len() as u64) < total {
             window.pruned.set(true);
-            crate::cad_trace!("query.array_window","total"=>total,"candidates"=>cells.len());
+            crate::cad_trace!("query.array_window","total"=>total,"candidates"=>cells.len(),"depth"=>depth);
         }
         Some(cells)
     }
@@ -4970,8 +4986,8 @@ impl<'a> BuildCtx<'a> {
         let parent_mat = SceneMat2D::projected(parent);
         let name = ins.block_name.to_ascii_lowercase();
         let matched_xref = self.xrefs.get(&name).copied();
-        let selected = if depth == 0 && parent == Mat4::IDENTITY && matched_xref.is_none() {
-            self.query_cells(ins, br)
+        let selected = if clips.is_empty() && vp_frozen.is_none() {
+            self.query_cells(ins, br, parent, depth)
         } else { None };
         let (se3_cells, grid_truncated) = selected.map(|v| (v, false)).unwrap_or_else(||
             cad_kernel::expand_insert_cells_se3(ins, br.base_point, None, MAX_MINSERT_DIM));
@@ -5086,7 +5102,7 @@ impl<'a> BuildCtx<'a> {
 
             if let Some((xref, layers, xclip, sort, style_fonts, children, order)) = &prepared {
                 let mut xctx = BuildCtx {
-                    window: None,
+                    window: self.window.filter(|w| !w.instances && w.bounds.is_some()),
                     page_cells: None,
                     native_space: self.native_space,
                     doc: &xref.doc,
@@ -5651,7 +5667,10 @@ fn build_scene_with_diagnostics(
     // Assign IDs before walking the layout. Sorting canonical paths makes the
     // numbering independent of hash order, pagination and INSERT traversal.
     // Keep paths in this temporary index only, never in public entity rows.
-    let document_ids: BTreeMap<_, _> = ordered_xref_documents(resolved_xrefs)
+    let documents = ordered_xref_documents(resolved_xrefs);
+    let window = window.filter(|_| is_model && array_bounds::independent(doc)
+        && documents.values().all(|xref| array_bounds::independent(xref)));
+    let document_ids: BTreeMap<_, _> = documents
         .into_keys().enumerate().map(|(index, path)| (path, index + 1)).collect();
     let mut surfaces = crate::rich_ir::explode_bridge::SurfaceCache::new();
     let mut definitions = spatial::Definitions::default();
@@ -5659,8 +5678,7 @@ fn build_scene_with_diagnostics(
     let mut xref_issues = Vec::new();
     let mut ctx = BuildCtx {
         page_cells: None,
-        window: window.filter(|_| is_model && resolved_xrefs.is_empty()
-            && !doc.entities().any(|e| matches!(e, EntityType::Wipeout(_)))),
+        window,
         native_space: &raw_layout,
         doc,
         model_clips: &mut model_clips,

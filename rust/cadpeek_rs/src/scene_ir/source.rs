@@ -1,7 +1,6 @@
 //! On-demand inspection of native model and paper entities.
 use super::{load_or_build_scene_with_rotate, spatial::Geometry, NormalizedScene, SceneEntity};
 use crate::render::{PixelProjector, Viewport};
-use acadrust::entities::Dimension;
 use curvo::prelude::{NurbsCurve3D, Split};
 use nalgebra::{Point3, Point4};
 use serde_json::{json, Value};
@@ -630,29 +629,6 @@ fn hatch_boundary(entity: &acadrust::EntityType) -> Result<Value, String> {
     Ok(row)
 }
 
-fn dimension_geometry(d: &Dimension) -> Value {
-    let p = |v: acadrust::Vector3| [v.x, v.y, v.z];
-    match d {
-        Dimension::Linear(x) => json!({"first_point":p(x.first_point),
-            "second_point":p(x.second_point),"rotation_rad":x.rotation}),
-        Dimension::Aligned(x) => json!({"first_point":p(x.first_point),"second_point":p(x.second_point)}),
-        Dimension::Radius(x) => json!({"angle_vertex":p(x.angle_vertex),"leader_length":x.leader_length}),
-        Dimension::Diameter(x) => json!({"angle_vertex":p(x.angle_vertex),"leader_length":x.leader_length}),
-        Dimension::Angular2Ln(x) => json!({"first_point":p(x.first_point),"second_point":p(x.second_point),
-            "angle_vertex":p(x.angle_vertex),"dimension_arc":p(x.dimension_arc)}),
-        Dimension::Angular3Pt(x) => json!({"first_point":p(x.first_point),"second_point":p(x.second_point),
-            "angle_vertex":p(x.angle_vertex)}),
-        Dimension::Ordinate(x) => json!({"feature_location":p(x.feature_location),
-            "leader_endpoint":p(x.leader_endpoint),"is_x":x.is_ordinate_type_x}),
-        Dimension::Arc(x) => json!({"center":p(x.center_point),"first_extension":p(x.first_extension_point),
-            "second_extension":p(x.second_extension_point),"partial":x.is_partial,
-            "parameters":[x.arc_start_parameter,x.arc_end_parameter],"has_leader":x.has_leader,
-            "leader_points":[p(x.first_leader_point),p(x.second_leader_point)]}),
-        Dimension::LargeRadial(x) => json!({"chord_point":p(x.chord_point),"jog_angle_rad":x.jog_angle,
-            "override_center":p(x.override_center),"jog_point":p(x.jog_point)}),
-    }
-}
-
 // Resolve once per exact selector, not once per placed instance. The
 // projected bbox and formatted text cannot reconstruct these fields.
 fn presentation_detail(
@@ -681,7 +657,7 @@ fn presentation_detail(
             acadrust::EntityType::Dimension(d) => json!({
                 "text_override":d.base().text, "normal":point(d.base().normal),
                 "definition_point":point(d.definition_point()),
-                "geometry":dimension_geometry(d),
+                "geometry":crate::presentation::dimension_geometry(d, std::convert::identity),
                 "insertion_point":point(d.base().insertion_point),
                 "insertion_scale":point(d.base().insertion_scale),
                 "text_middle_point":point(d.base().text_middle_point),

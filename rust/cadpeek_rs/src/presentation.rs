@@ -5,6 +5,115 @@ use acadrust::{CadDocument, EntityType};
 use serde::Serialize;
 use std::hash::{Hash, Hasher};
 
+/// Named witness geometry in the source coordinate system. Compare typed
+/// numbers on readback, without comparing rounded JSON or the label.
+#[derive(Serialize, PartialEq)]
+#[serde(untagged)]
+pub(crate) enum DimensionGeometry<N> {
+    Linear {
+        first_point: [N; 3],
+        second_point: [N; 3],
+        rotation_rad: N,
+    },
+    Aligned {
+        first_point: [N; 3],
+        second_point: [N; 3],
+    },
+    Radial {
+        angle_vertex: [N; 3],
+        leader_length: N,
+    },
+    TwoLines {
+        first_point: [N; 3],
+        second_point: [N; 3],
+        angle_vertex: [N; 3],
+        dimension_arc: [N; 3],
+    },
+    ThreePoints {
+        first_point: [N; 3],
+        second_point: [N; 3],
+        angle_vertex: [N; 3],
+    },
+    Ordinate {
+        feature_location: [N; 3],
+        leader_endpoint: [N; 3],
+        is_x: bool,
+    },
+    Arc {
+        center: [N; 3],
+        first_extension: [N; 3],
+        second_extension: [N; 3],
+        partial: bool,
+        parameters: [N; 2],
+        has_leader: bool,
+        leader_points: [[N; 3]; 2],
+    },
+    LargeRadial {
+        chord_point: [N; 3],
+        jog_angle_rad: N,
+        override_center: [N; 3],
+        jog_point: [N; 3],
+    },
+}
+
+pub(crate) fn dimension_geometry<N>(
+    d: &Dimension,
+    number: impl Fn(f64) -> N,
+) -> DimensionGeometry<N> {
+    use DimensionGeometry as G;
+    let p = |v: acadrust::Vector3| [v.x, v.y, v.z].map(&number);
+    match d {
+        Dimension::Linear(x) => G::Linear {
+            first_point: p(x.first_point),
+            second_point: p(x.second_point),
+            rotation_rad: number(x.rotation),
+        },
+        Dimension::Aligned(x) => G::Aligned {
+            first_point: p(x.first_point),
+            second_point: p(x.second_point),
+        },
+        Dimension::Radius(x) => G::Radial {
+            angle_vertex: p(x.angle_vertex),
+            leader_length: number(x.leader_length),
+        },
+        Dimension::Diameter(x) => G::Radial {
+            angle_vertex: p(x.angle_vertex),
+            leader_length: number(x.leader_length),
+        },
+        Dimension::Angular2Ln(x) => G::TwoLines {
+            first_point: p(x.first_point),
+            second_point: p(x.second_point),
+            angle_vertex: p(x.angle_vertex),
+            dimension_arc: p(x.dimension_arc),
+        },
+        Dimension::Angular3Pt(x) => G::ThreePoints {
+            first_point: p(x.first_point),
+            second_point: p(x.second_point),
+            angle_vertex: p(x.angle_vertex),
+        },
+        Dimension::Ordinate(x) => G::Ordinate {
+            feature_location: p(x.feature_location),
+            leader_endpoint: p(x.leader_endpoint),
+            is_x: x.is_ordinate_type_x,
+        },
+        Dimension::Arc(x) => G::Arc {
+            center: p(x.center_point),
+            first_extension: p(x.first_extension_point),
+            second_extension: p(x.second_extension_point),
+            partial: x.is_partial,
+            parameters: [number(x.arc_start_parameter), number(x.arc_end_parameter)],
+            has_leader: x.has_leader,
+            leader_points: [p(x.first_leader_point), p(x.second_leader_point)],
+        },
+        Dimension::LargeRadial(x) => G::LargeRadial {
+            chord_point: p(x.chord_point),
+            jog_angle_rad: number(x.jog_angle),
+            override_center: p(x.override_center),
+            jog_point: p(x.jog_point),
+        },
+    }
+}
+
 #[derive(Serialize, Hash, PartialEq)]
 #[serde(tag = "kind", rename_all = "UPPERCASE")]
 pub(crate) enum Presentation<'a, N> {

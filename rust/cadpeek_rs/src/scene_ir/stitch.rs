@@ -454,14 +454,22 @@ pub(super) fn stitch(
         if let Some(reason) = noding_budget_err {
             reasons.push(reason);
         } else if !line_faces && !step_trunc && !gap_tol_opt.is_some_and(|gt| gt > 0.) {
+            let mut refined = false;
             if let Some(rebuilt) = super::spline_nodes::refine(
                 scene, seg_slice, &stitched_local, [cluster_ox, cluster_oy], open_eps_len,
             ) {
                 stitched_local = rebuilt;
+                refined = true;
             } else if let Some(rebuilt) = super::curve_nodes::refine(
                 scene, seg_slice, &stitched_local, [cluster_ox, cluster_oy], open_eps_len,
             ) {
                 stitched_local = rebuilt;
+                refined = true;
+            }
+            if (refined || precision.is_some()) && gap_snapped == 0 && reasons.is_empty() {
+                super::spline_nodes::integrate_partition(
+                    scene, &mut stitched_local, [cluster_ox, cluster_oy], comp[0],
+                );
             }
         }
         let used_approx = !stitched_local.is_empty()

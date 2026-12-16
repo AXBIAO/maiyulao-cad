@@ -189,6 +189,14 @@ fn validate(
     Ok(())
 }
 impl Change {
+    pub(super) fn deletion(&self) -> Option<Handle> {
+        matches!(self.action, Operation::Delete { .. }).then_some(self.handle)
+    }
+
+    pub(super) fn modifies_original(&self) -> Option<Handle> {
+        (!matches!(self.action, Operation::Copy { .. })).then_some(self.handle)
+    }
+
     pub(super) fn legacy(&self) -> bool {
         matches!(self.action, Operation::MoveInsert { .. })
     }

@@ -44,6 +44,7 @@ SUITES = {
     ],
     "independent": [
         "tests/test_geometry_contracts.py::test_presentation_source_diff_and_roundtrip",
+        "tests/test_geometry_contracts.py::test_edit_keeps_extension_references_live",
         "tests/test_geometry_contracts.py::test_style_definition_and_inline_format_are_not_plain_text",
         "tests/test_spline_conservation.py",
         "tests/test_spline_branches.py",

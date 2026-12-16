@@ -16,6 +16,43 @@ def cli(*args, request=None):
     ))
 
 
+def test_edit_keeps_extension_references_live(tmp_path):
+    doc = ezdxf.new("R2013", units=4)
+    target = doc.modelspace().add_line((1, 2), (3, 4))
+    handle = target.dxf.handle
+    doc.styles.new("LAB", dxfattribs={"font": "label.ttf", "width": .7})
+    block = doc.blocks.new("DETAIL", base_point=(2, 4))
+    note = block.add_text("TEST", dxfattribs={"style": "LAB"})
+    doc.modelspace().add_blockref("DETAIL", (5, 3))
+    doc.appids.add("APP")
+    note.set_xdata("APP", [(1000, "untouched")])
+    record = note.new_extension_dict().add_xrecord("CROSS")
+    record.extend([(1, "KEEP"), (340, handle)])
+    src, moved, deleted = (tmp_path / name for name in ("src.dxf", "moved.dxf", "deleted.dxf"))
+    doc.saveas(src)
+    original = src.read_bytes()
+    action = {"op": "move", "handle_hex": handle, "etype": "LINE", "delta": [2, 3]}
+    spec = {"snapshot_version": cli("query", src)["snapshot_version"], "operations": [action]}
+    assert cli("annotate", src, "--edit", "-", "-o", moved, request=spec)["readback_verified"]
+    saved = ezdxf.readfile(moved)
+    assert saved.entitydb[handle].dxf.start == (3, 5, 0)
+    assert saved.blocks["DETAIL"].block.dxf.base_point == (2, 4, 0)
+    other = saved.entitydb[note.dxf.handle]
+    assert other.dxf.owner == note.dxf.owner and other.dxf.style == "LAB"
+    assert saved.styles.get("LAB").dxf.font == "label.ttf"
+    assert saved.styles.get("LAB").dxf.width == .7
+    assert other.get_xdata("APP") == note.get_xdata("APP")
+    assert other.get_extension_dict()["CROSS"].tags == record.tags
+    action.pop("delta")
+    action["op"] = "delete"
+    result = subprocess.run([common.cad_bin(), "annotate", src, "--edit", "-", "-o", deleted, "--json"],
+                            text=True, input=json.dumps(spec), capture_output=True, timeout=30, check=False)
+    assert result.returncode != 0 and not deleted.exists()
+    assert json.loads(result.stdout)["error_code"] == "LOSSY_WRITE_REFUSED"
+    assert "XRECORD" in json.loads(result.stdout)["message"]
+    assert src.read_bytes() == original
+
+
 @pytest.mark.parametrize("ext", ["dwg", "dxf"])
 @pytest.mark.parametrize("order", ["AB", "BA", "AA"])
 def test_quantized_signature_is_not_proof_of_equality(tmp_path, ext, order):

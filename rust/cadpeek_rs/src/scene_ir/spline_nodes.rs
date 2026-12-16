@@ -13,7 +13,7 @@ mod bracket;
 mod line_contacts;
 mod lenses;
 mod metrics;
-pub(super) use metrics::integrate_walk;
+pub(super) use metrics::{integrate_partition, integrate_walk};
 pub(super) use line_contacts::{line_contacts, split_at_contacts};
 
 type Chord = [usize; 2];

@@ -10,6 +10,59 @@ from test_spline_conservation import cli
 ezdxf = pytest.importorskip("ezdxf")
 
 
+@pytest.mark.parametrize("kind", ["spline", "arc", "ellipse"])
+@pytest.mark.parametrize("sx,sy,angle", [(1, 1, 0), (-2, 3, 37),
+                                         (-.505635439070975, 2.716805956457982, 141.9851181713989)])
+def test_intersecting_curves_with_closed_tails(tmp_path, kind, sx, sy, angle):
+    doc = ezdxf.new("R2013", units=4)
+    m = doc.blocks.new("CROSS")
+    if kind == "arc":
+        m.add_arc((0, 0), 2, 0, 180)
+    elif kind == "ellipse":
+        m.add_ellipse((0, 0), (0, 3), ratio=2/3, start_param=-math.pi/2, end_param=math.pi/2)
+    else:
+        m.add_open_spline([(-2, 0), (0, 4), (2, 0)], degree=2)
+    m.add_open_spline([(-2, 1), (0, 0), (2, 1)], degree=2)
+    for x in (-2, 2):
+        m.add_line((x, 0), (x, 1))
+    doc.modelspace().add_blockref("CROSS", (10, -10), dxfattribs={
+        "rotation": angle, "xscale": sx, "yscale": sy})
+    path = tmp_path / "cross.dxf"
+    doc.saveas(path)
+    # x=2u; lower y=(1+u^2)/2. Integrate the signed separation
+    # up to the positive root and then out to the cap, independently.
+    b = 3 if kind == "ellipse" else 2
+    root = math.sqrt(.6) if kind == "spline" else math.sqrt(2*b*math.sqrt(b*b+2)-2*b*b-1)
+
+    def integral(u):
+        upper = (4*(u-u**3/3) if kind == "spline" else
+                 b*(u*math.sqrt(1-u*u)+math.asin(u)))
+        return upper-u-u**3/3
+
+    center, side = 2*integral(root), integral(root)-integral(1)
+    nodes, weights = np.polynomial.legendre.leggauss(64)
+
+    def length(u):
+        x = (nodes+1)*u/2
+        lower = np.dot(weights, np.hypot(2*sx, sy*x))*u/2
+        if kind == "spline":
+            return lower + np.dot(weights, np.hypot(2*sx, 4*sy*x))*u/2
+        end = math.asin(u)
+        theta = (nodes+1)*end/2
+        return lower + np.dot(weights, np.hypot(2*sx*np.cos(theta), b*sy*np.sin(theta)))*end/2
+
+    factor = abs(sx*sy)
+    result = cli("measure", path, "--loops")
+    assert result["area_certainty"] == "approximate"
+    assert sorted(r["area"] for r in result["loops"]) == pytest.approx(
+        [factor*side, factor*side, factor*center], rel=1e-9)
+    assert result["total_net_area"] == pytest.approx(factor*(center+2*side), rel=1e-9)
+    edge = length(1)-length(root)+sy
+    assert sorted(r["perimeter"] for r in result["loops"]) == pytest.approx(
+        sorted([edge, edge, 2*length(root)]), rel=1e-9)
+    assert all(r["measurement"]["area_method"] == "integrated_edges" for r in result["loops"])
+
+
 @pytest.mark.parametrize("kind", ["quadratic", "cubic", "translated_cubic", "multi", "rational"])
 @pytest.mark.parametrize("reverse", [False, True])
 def test_divider_preserves_each_face(tmp_path, kind, reverse):

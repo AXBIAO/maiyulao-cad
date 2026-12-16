@@ -201,6 +201,9 @@ pub(crate) fn writeback_differences(expected: &CadDocument, actual: &CadDocument
             continue;
         };
         if l.is_frozen() != saved.is_frozen()
+            || l.line_type != saved.line_type
+            || l.line_weight != saved.line_weight
+            || l.flags.frozen_in_new_viewport != saved.flags.frozen_in_new_viewport
             || l.is_off() != saved.is_off()
             || l.is_locked() != saved.is_locked()
             || l.is_plottable != saved.is_plottable
@@ -230,9 +233,30 @@ pub(crate) fn writeback_differences(expected: &CadDocument, actual: &CadDocument
     {
         issues.push("dim_styles".into());
     }
+    let mut text_styles = conservation::Changes::default();
+    // Several SHX shape records can legitimately share the empty name.
+    let by_handle: std::collections::HashMap<_,_> =
+        actual.text_styles.iter().map(|s| (s.handle,s)).collect();
+    for style in expected.text_styles.iter() {
+        if by_handle.get(&style.handle).is_none_or(|s| {
+            style.name != s.name || style.flags != s.flags
+                || style.font_file != s.font_file || style.big_font_file != s.big_font_file
+                || style.true_type_font != s.true_type_font || style.is_vertical != s.is_vertical
+                || style.is_shape_file != s.is_shape_file || style.annotative != s.annotative
+                || !conservation::close(style.height, s.height)
+                || !conservation::close(style.width_factor, s.width_factor)
+                || !conservation::close(style.oblique_angle, s.oblique_angle)
+        }) {
+            text_styles.record(style.handle);
+        }
+    }
+    text_styles.report("text_style_content", &mut issues);
     let mut blocks = 0usize;
     let mut xrefs = 0usize;
     let mut block_content = conservation::Changes::default();
+    // DXF may materialize implicit sort keys, so compare effective order.
+    let before_order = crate::rich_ir::SortOrderIndex::build(expected);
+    let after_order = crate::rich_ir::SortOrderIndex::build(actual);
     for br in expected.block_records.iter() {
         let Some(saved) = actual.block_records.get(&br.name) else {
             blocks += 1;
@@ -240,6 +264,11 @@ pub(crate) fn writeback_differences(expected: &CadDocument, actual: &CadDocument
         };
         if br.handle != saved.handle
             || br.entity_handles != saved.entity_handles
+            || before_order.handle_view(br.handle,&br.entity_handles)
+                != after_order.handle_view(saved.handle,&saved.entity_handles)
+            || br.units != saved.units
+            || br.explodable != saved.explodable
+            || br.scale_uniformly != saved.scale_uniformly
             || !conservation::near(br.base_point, saved.base_point)
         {
             block_content.record(br.handle);
@@ -356,14 +385,18 @@ pub(crate) fn writeback_differences(expected: &CadDocument, actual: &CadDocument
         );
     }
     let mut objects_missing = 0usize;
+    let mut object_content = conservation::Changes::default();
     for (h, obj) in crate::iter_object_entries_deterministic(expected) {
         if expected.is_unwritten_object(obj) {
             continue;
         }
-        if !actual.objects.contains_key(&h) {
-            objects_missing += 1;
+        match actual.objects.get(&h) {
+            None => objects_missing += 1,
+            Some(saved) if !super::references::same_object(obj, saved) => object_content.record(h),
+            _ => {}
         }
     }
+    object_content.report("object_content", &mut issues);
     for (name, count) in [
         ("blocks", blocks),
         ("xrefs", xrefs),

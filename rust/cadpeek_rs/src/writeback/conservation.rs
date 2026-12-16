@@ -22,7 +22,7 @@ impl Changes {
     }
 }
 
-fn close(a: f64, b: f64) -> bool {
+pub(super) fn close(a: f64, b: f64) -> bool {
     a.is_finite()
         && b.is_finite()
         && (a - b).abs() <= 64.0 * f64::EPSILON * a.abs().max(b.abs()).max(1.0)
@@ -155,6 +155,11 @@ fn same_attribute(a: &AttributeEntity, b: &AttributeEntity) -> bool {
         && a.value == b.value
         && a.flags == b.flags
         && a.text_style == b.text_style
+        && a.text_generation_flags == b.text_generation_flags
+        && a.horizontal_alignment == b.horizontal_alignment
+        && a.vertical_alignment == b.vertical_alignment
+        && close(a.oblique_angle, b.oblique_angle)
+        && near(a.alignment_point, b.alignment_point)
         && near(a.insertion_point, b.insertion_point)
         && near(a.normal, b.normal)
         && close(a.height, b.height)
@@ -176,6 +181,11 @@ pub(super) fn same_attributes(a: &EntityType, b: &EntityType) -> bool {
                 && x.prompt == y.prompt
                 && x.flags == y.flags
                 && x.text_style == y.text_style
+                && x.text_generation_flags == y.text_generation_flags
+                && x.horizontal_alignment == y.horizontal_alignment
+                && x.vertical_alignment == y.vertical_alignment
+                && close(x.oblique_angle, y.oblique_angle)
+                && near(x.alignment_point, y.alignment_point)
                 && near(x.insertion_point, y.insertion_point)
                 && near(x.normal, y.normal)
                 && close(x.height, y.height)
@@ -294,6 +304,11 @@ pub(super) fn same_payload(a: &EntityType, b: &EntityType) -> bool {
         }
         (EntityType::Text(x), EntityType::Text(y)) => {
             same_review(a, b)
+                && match (x.alignment_point, y.alignment_point) {
+                    (Some(p), Some(q)) => near(p,q),
+                    (None, None) => true,
+                    _ => false,
+                }
                 && close(x.thickness, y.thickness)
                 && near(x.normal, y.normal)
                 && close(x.rotation, y.rotation)
@@ -305,6 +320,12 @@ pub(super) fn same_payload(a: &EntityType, b: &EntityType) -> bool {
         (EntityType::Surface(x), EntityType::Surface(y)) => same_acis(&x.acis_data, &y.acis_data),
         (EntityType::Dimension(x), EntityType::Dimension(y)) => {
             std::mem::discriminant(x.as_ref()) == std::mem::discriminant(y.as_ref())
+                && x.base().block_name == y.base().block_name
+                && crate::presentation::dimension_geometry(x, Readback)
+                    == crate::presentation::dimension_geometry(y, Readback)
+                && near(x.base().normal, y.base().normal)
+                && near(x.base().insertion_point, y.base().insertion_point)
+                && near(x.base().insertion_scale, y.base().insertion_scale)
                 && near(x.definition_point(), y.definition_point())
                 && close(x.measurement(), y.measurement())
                 && x.base().text == y.base().text
@@ -351,7 +372,8 @@ pub(super) fn same_payload(a: &EntityType, b: &EntityType) -> bool {
             near(x.normal, y.normal) && paired(&x.vertices, &y.vertices, |u, v| near(*u, *v))
         }
         (EntityType::Hatch(x), EntityType::Hatch(y)) => {
-            near(x.normal, y.normal)
+            x.is_associative == y.is_associative
+                && near(x.normal, y.normal)
                 && close(x.elevation, y.elevation)
                 && paired(crate::presentation::pattern_lines(x), crate::presentation::pattern_lines(y), |u, v| {
                     crate::presentation::pattern_line(u, |_, n| Readback(n))
@@ -440,6 +462,40 @@ mod tests {
     fn check(doc: &CadDocument, actual: &CadDocument, name: &str) {
         let diff = writeback_differences(doc, actual);
         assert!(diff.iter().any(|s| s.starts_with(name)), "{diff:?}");
+    }
+
+    #[test]
+    fn unchanged_measurement_does_not_hide_shifted_dimension_witnesses() {
+        let mut dim = DimensionLinear::new(Vector3::ZERO, Vector3::UNIT_X);
+        let original = EntityType::Dimension(Box::new(Dimension::Linear(dim.clone())));
+        dim.first_point.y += 2.;
+        dim.second_point.y += 2.;
+        let moved = EntityType::Dimension(Box::new(Dimension::Linear(dim)));
+        assert!(!same_payload(&original, &moved));
+    }
+
+    #[test]
+    fn readback_detects_same_handle_metadata_damage() {
+        use acadrust::objects::{ObjectType, XRecord};
+        let (mut doc, h) = baseline();
+        let mut record = XRecord::new();
+        let id = doc.allocate_handle();
+        record.handle = id;
+        record.add_handle(340, h);
+        record.add_string(1, "A");
+        doc.objects.insert(id, ObjectType::XRecord(record));
+        let mut saved = doc.clone();
+        if let Some(ObjectType::XRecord(r)) = saved.objects.get_mut(&id) {
+            r.entries.pop();
+            r.add_string(1, "B");
+        }
+        check(&doc, &saved, "object_content(");
+        let mut saved = doc.clone();
+        saved.text_styles.get_mut("Standard").unwrap().width_factor = 0.71;
+        check(&doc, &saved, "text_style_content(");
+        let mut saved = doc.clone();
+        saved.block_records.get_mut("*Model_Space").unwrap().scale_uniformly = true;
+        check(&doc, &saved, "block_content(");
     }
 
     #[test]
