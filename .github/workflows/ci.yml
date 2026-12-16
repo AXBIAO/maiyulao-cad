@@ -48,12 +48,21 @@ jobs:
             target: x86_64-pc-windows-msvc
             binary: maiyulao-cad.exe
             rustflags: "-C target-feature=+crt-static"
-          - os: macos-15
+            native_exec: true
+            lipo_arch: ""
+            cache_key: standalone-x86_64-pc-windows-msvc
+          - os: macos-15-intel
             target: aarch64-apple-darwin
             binary: maiyulao-cad
+            native_exec: false
+            lipo_arch: arm64
+            cache_key: macos-cli-aarch64-apple-darwin
           - os: macos-15-intel
             target: x86_64-apple-darwin
             binary: maiyulao-cad
+            native_exec: true
+            lipo_arch: x86_64
+            cache_key: standalone-x86_64-apple-darwin
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.0
@@ -65,14 +74,21 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust/cadpeek_rs
-          key: standalone-${{ matrix.target }}
+          key: ${{ matrix.cache_key }}
       - name: Build standalone CLI
         working-directory: rust/cadpeek_rs
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
           RUSTFLAGS: ${{ matrix.rustflags || '' }}
         run: cargo build --locked --release --no-default-features --features cli --bin maiyulao-cad --target ${{ matrix.target }}
+      - name: Verify Mach-O architecture & minos <= 11.0 (macOS)
+        if: ${{ matrix.lipo_arch != '' }}
+        shell: bash
+        run: |
+          lipo "rust/cadpeek_rs/target/${{ matrix.target }}/release/${{ matrix.binary }}" -verify_arch "${{ matrix.lipo_arch }}"
+          python3 scripts/ci/verify_platform_compat.py --macos-bin "rust/cadpeek_rs/target/${{ matrix.target }}/release/${{ matrix.binary }}" --max-minos 11.0
       - name: Verify copied CLI on DXF and DWG
+        if: ${{ matrix.native_exec }}
         run: python scripts/ci/verify_standalone.py "rust/cadpeek_rs/target/${{ matrix.target }}/release/${{ matrix.binary }}"
 
   python-suite:
