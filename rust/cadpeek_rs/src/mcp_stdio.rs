@@ -16,7 +16,7 @@ use crate::domains::{
 use crate::health_annotate::{audit_with_health, ReviewAnnotation};
 use crate::pdf_export::export_pdf_options;
 use crate::render::{
-    compute_robust_bbox_for_doc, render_file_with_labels, resolve_raster_out_path,
+    compute_robust_bbox_for_doc, render_file_with_labels_opts, resolve_raster_out_path,
 };
 use crate::scene_ir::{
     query_layouts_paged, QueryPage,
@@ -2148,7 +2148,19 @@ fn tool_cad_crop(
             }
             if !is_explicit_revcloud_input {
                 policy::validate_mcp_output_path(lj, OutputTargetKind::File, &[file], config)?;
-                policy::check_labels_json_overwrite(lj, overwrite, &config.startup_cwd)?;
+                let trimmed_lj = lj.trim();
+                let resolved_lj = if Path::new(trimmed_lj).is_absolute() {
+                    std::path::PathBuf::from(trimmed_lj)
+                } else {
+                    config.startup_cwd.join(trimmed_lj)
+                };
+                let allow_idempotent =
+                    crate::svg_labels::is_existing_labels_json_export(&resolved_lj);
+                policy::check_labels_json_overwrite(
+                    lj,
+                    overwrite || allow_idempotent,
+                    &config.startup_cwd,
+                )?;
                 labels_out_path = Some(lj);
             }
         }
@@ -2159,7 +2171,7 @@ fn tool_cad_crop(
         layers = opt_string_list(args, "layer");
     }
     let layers_opt = (!layers.is_empty()).then_some(layers.as_slice());
-    let (outcome, labels) = render_file_with_labels(
+    let (outcome, labels) = render_file_with_labels_opts(
         file,
         out,
         layout,
@@ -2175,6 +2187,7 @@ fn tool_cad_crop(
         shx_dir,
         layers_opt,
         labels_out_path,
+        overwrite,
     )?;
 
     let mut val = serde_json::to_value(&outcome)

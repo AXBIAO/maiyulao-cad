@@ -18,7 +18,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::f64::consts::TAU;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use tiny_skia::{
     BlendMode, Color as SkColor, FillRule, FilterQuality, LineCap, LineJoin, Mask, Paint,
@@ -3169,6 +3169,31 @@ pub fn render_file_with_layers(
     ).map(|(render, _)| render)
 }
 
+fn canonicalize_target_for_compare(p: &Path) -> Option<PathBuf> {
+    if let Ok(c) = fs::canonicalize(p) {
+        return Some(c);
+    }
+    let file_name = p.file_name()?;
+    let parent = match p.parent() {
+        Some(par) if !par.as_os_str().is_empty() => par,
+        _ => Path::new("."),
+    };
+    Some(fs::canonicalize(parent).ok()?.join(file_name))
+}
+
+fn paths_refer_to_same_target(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (
+        canonicalize_target_for_compare(a),
+        canonicalize_target_for_compare(b),
+    ) {
+        (Some(ca), Some(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
 /// A label sidecar must use this render's exact IR, projection and fonts.
 #[allow(clippy::too_many_arguments)]
 pub fn render_file_with_labels(
@@ -3188,10 +3213,66 @@ pub fn render_file_with_labels(
     layers: Option<&[String]>,
     labels_path: Option<&str>,
 ) -> Result<(RenderOutcome, Option<crate::svg_labels::LabelsExportOutcome>), String> {
+    render_file_with_labels_opts(
+        path_str,
+        out_path_str,
+        layout_arg,
+        auto_rotate,
+        theme,
+        bbox_override,
+        max_px,
+        max_kb,
+        font_path,
+        ctb_path,
+        coord_grid,
+        revcloud_boxes,
+        shx_dir,
+        layers,
+        labels_path,
+        false,
+    )
+}
+
+/// Internal variant of [`render_file_with_labels`] accepting explicit `allow_labels_overwrite`
+/// for MCP `cad_render` / `cad_crop` (`overwrite: true`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_file_with_labels_opts(
+    path_str: &str,
+    out_path_str: &str,
+    layout_arg: &str,
+    auto_rotate: bool,
+    theme: &str,
+    bbox_override: Option<(f64, f64, f64, f64)>,
+    max_px: u32,
+    max_kb: usize,
+    font_path: Option<&str>,
+    ctb_path: Option<&str>,
+    coord_grid: bool,
+    revcloud_boxes: &[(f64, f64, f64, f64, [u8; 3])],
+    shx_dir: Option<&str>,
+    layers: Option<&[String]>,
+    labels_path: Option<&str>,
+    allow_labels_overwrite: bool,
+) -> Result<(RenderOutcome, Option<crate::svg_labels::LabelsExportOutcome>), String> {
     if let Some(b) = bbox_override {
         if !(b.0.is_finite() && b.1.is_finite() && b.2.is_finite() && b.3.is_finite()) {
             return Err("InvalidBBox: bbox coordinates must be finite numbers".to_string());
         }
+    }
+    // Fail fast before any rendering or image write: a labels output path that
+    // would be refused at export time must abort the whole command up front,
+    // otherwise the caller loses the pre-existing image at `out_path_str` even
+    // though the command reports an error.
+    if let Some(lp) = labels_path {
+        // The image and the labels export cannot share one path: whichever is
+        // written second destroys the first, so reject the combination before
+        // either write happens.
+        if paths_refer_to_same_target(Path::new(lp), Path::new(out_path_str)) {
+            return Err(format!(
+                "InvalidArgs: InvalidArgument: labels_json path {lp} must differ from the image output path"
+            ));
+        }
+        crate::svg_labels::check_labels_out_writable(Path::new(lp), allow_labels_overwrite)?;
     }
     let path = Path::new(path_str);
     let (doc, probe, doc_hit) = load_cached_doc(path)?;
@@ -3379,8 +3460,8 @@ pub fn render_file_with_labels(
         ir.depth_truncated_count,
     );
     let degraded = !degraded_reasons.is_empty();
-    let labels = labels_path.map(|path| crate::svg_labels::export_labels_from_scene(
-        path, &ir, vp, (final_w, final_h), out_bb, font, shx_reg,
+    let labels = labels_path.map(|path| crate::svg_labels::export_labels_from_scene_with_overwrite(
+        path, &ir, vp, (final_w, final_h), out_bb, font, shx_reg, allow_labels_overwrite,
     )).transpose()?;
     Ok((RenderOutcome {
         ok: true,
