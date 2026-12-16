@@ -49,19 +49,24 @@ pub(crate) fn dist_pt_seg(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
     (p[0] - x).hypot(p[1] - y)
 }
 
+/// Transitional Z-only OCS wrapper routed through canonical `cad_kernel::transform::ocs_to_wcs_2d`.
+/// Prefer `cad_kernel::transform::ocs_to_wcs_2d(normal, x, y, elevation)` wherever the full 3D
+/// extrusion `Vector3` is available.
+#[inline]
 pub fn ocs_xy(normal_z: f64, x: f64, y: f64) -> (f64, f64) {
-    if normal_z.is_finite() && normal_z < -1e-12 {
-        (-x, y)
-    } else {
-        (x, y)
-    }
+    cad_kernel::transform::ocs_to_wcs_2d(
+        acadrust::types::Vector3::new(0.0, 0.0, normal_z),
+        x,
+        y,
+        0.0,
+    )
 }
 
 /// Full AutoCAD Arbitrary Axis Algorithm: map an OCS point `(x, y, elevation)` with
-/// extrusion `normal` to 2D world `(wx, wy)`, delegated to `transform::ocs_to_wcs_2d`.
+/// extrusion `normal` to 2D world `(wx, wy)`, delegated to `cad_kernel::transform::ocs_to_wcs_2d`.
 #[inline]
 pub fn ocs_to_wcs_xy(normal: acadrust::types::Vector3, x: f64, y: f64, elevation: f64) -> (f64, f64) {
-    crate::transform::ocs_to_wcs_2d(normal, x, y, elevation)
+    cad_kernel::transform::ocs_to_wcs_2d(normal, x, y, elevation)
 }
 
 /// Canonical entity type label for text recovered from `ACAD_PROXY_ENTITY` AcGi streams.
@@ -89,7 +94,7 @@ pub fn dimension_text_middle_wcs(base: &acadrust::entities::DimensionBase) -> Op
     {
         return None;
     }
-    let (wx, wy) = ocs_to_wcs_xy(n, p.x, p.y, p.z);
+    let (wx, wy) = cad_kernel::transform::ocs_to_wcs_2d(n, p.x, p.y, p.z);
     (wx.is_finite() && wy.is_finite()).then_some((wx, wy))
 }
 
@@ -108,12 +113,13 @@ pub fn ocs_arc_point_wcs(
 ) -> (f64, f64) {
     let ox = center.x + radius * ocs_angle_rad.cos();
     let oy = center.y + radius * ocs_angle_rad.sin();
-    ocs_to_wcs_xy(normal, ox, oy, center.z)
+    cad_kernel::transform::ocs_to_wcs_2d(normal, ox, oy, center.z)
 }
 
 /// Map an OCS counter-clockwise arc angle span `(start_angle, end_angle)` into WCS XY
-/// counter-clockwise angles when the extrusion normal is parallel to +/-Z.
-/// Returns `None` for tilted 3D normals (whose XY projection is elliptical and should be sampled in OCS).
+/// counter-clockwise angles when the canonical `Mat4::from_ocs_arbitrary_axis(normal)` basis
+/// is conformal in XY (i.e. parallel to `±Z`, regardless of non-unit magnitude).
+/// Returns `None` for tilted 3D normals (whose XY projection is elliptical and sampled via OCS).
 pub fn ocs_arc_wcs_angles_xy(
     normal: acadrust::types::Vector3,
     start_angle: f64,
@@ -121,31 +127,22 @@ pub fn ocs_arc_wcs_angles_xy(
 ) -> Option<(f64, f64)> {
     let tau = std::f64::consts::TAU;
     let sweep = cad_kernel::transform::positive_sweep(start_angle, end_angle)?;
-    let nlen = (normal.x * normal.x + normal.y * normal.y + normal.z * normal.z).sqrt();
-    if nlen <= 1e-12 || !nlen.is_finite() {
-        return Some(if sweep >= tau {
-            (0.0, tau)
-        } else {
-            (start_angle, end_angle)
-        });
+    let ocs_m = cad_kernel::transform::Mat4::from_ocs_arbitrary_axis(normal);
+    if !ocs_m.is_conformal_xy() {
+        return None;
     }
-    let nz = normal.z / nlen;
-    if nz >= 0.999 {
-        Some(if sweep >= tau {
-            (0.0, tau)
-        } else {
-            (start_angle, end_angle)
-        })
-    } else if nz <= -0.999 {
+    if sweep >= tau {
+        return Some((0.0, tau));
+    }
+    if ocs_m.is_mirrored_2d() {
         // Under arbitrary-axis reflection (-x, y), OCS CCW [start, end] becomes WCS CW,
         // which is equivalent to WCS CCW [PI - end, PI - start].
-        if sweep >= tau {
-            Some((0.0, tau))
-        } else {
-            Some((std::f64::consts::PI - end_angle, std::f64::consts::PI - start_angle))
-        }
+        Some((
+            std::f64::consts::PI - end_angle,
+            std::f64::consts::PI - start_angle,
+        ))
     } else {
-        None
+        Some((start_angle, end_angle))
     }
 }
 
@@ -689,12 +686,29 @@ pub fn detect_ucs_deg(
     if !(1.0..=359.0).contains(&ang) {
         return 0.0;
     }
+    fn push_world_text_rot(
+        parent_mat: &cad_kernel::transform::Mat4,
+        normal: acadrust::types::Vector3,
+        local_rot: f64,
+        vis_rots: &mut Vec<f64>,
+    ) {
+        let ocs_m = cad_kernel::transform::Mat4::from_ocs_arbitrary_axis(normal);
+        let mir = if ocs_m.is_mirrored_2d() { -1.0 } else { 1.0 };
+        let (ux, uy) =
+            cad_kernel::transform::ocs_to_wcs_2d(normal, local_rot.cos(), local_rot.sin(), 0.0);
+        let d = parent_mat.transform_vector(acadrust::types::Vector3::new(mir * ux, mir * uy, 0.0));
+        let deg = if d.x.hypot(d.y) < 1e-12 {
+            0.0
+        } else {
+            d.y.atan2(d.x).to_degrees().rem_euclid(360.0).round()
+        };
+        vis_rots.push(deg);
+    }
     fn collect_text_rots(
         doc: &CadDocument,
         e: &EntityType,
         layer_states: &HashMap<String, LayerState>,
-        parent_rot_rad: f64,
-        parent_mirror: f64,
+        parent_mat: cad_kernel::transform::Mat4,
         depth: usize,
         stack: &mut Vec<String>,
         vis_rots: &mut Vec<f64>,
@@ -704,51 +718,27 @@ pub fn detect_ucs_deg(
         }
         match e {
             EntityType::Text(t) => {
-                let t_mir = if cad_kernel::normalized_ocs_z(t.normal) < -0.999 { -1.0 } else { 1.0 };
-                vis_rots.push(
-                    (parent_rot_rad + parent_mirror * t_mir * t.rotation)
-                        .to_degrees()
-                        .rem_euclid(360.0)
-                        .round(),
-                );
+                push_world_text_rot(&parent_mat, t.normal, t.rotation, vis_rots);
             }
             EntityType::MText(m) => {
-                let m_mir = if cad_kernel::normalized_ocs_z(m.normal) < -0.999 { -1.0 } else { 1.0 };
-                vis_rots.push(
-                    (parent_rot_rad + parent_mirror * m_mir * m.rotation)
-                        .to_degrees()
-                        .rem_euclid(360.0)
-                        .round(),
-                );
+                push_world_text_rot(&parent_mat, m.normal, m.rotation, vis_rots);
             }
             EntityType::AttributeEntity(a) if !a.flags.invisible => {
-                let a_mir = if cad_kernel::normalized_ocs_z(a.normal) < -0.999 { -1.0 } else { 1.0 };
-                vis_rots.push(
-                    (parent_rot_rad + parent_mirror * a_mir * a.rotation)
-                        .to_degrees()
-                        .rem_euclid(360.0)
-                        .round(),
-                );
+                push_world_text_rot(&parent_mat, a.normal, a.rotation, vis_rots);
             }
             other if cad_kernel::is_insert(other) => {
                 let ins = cad_kernel::as_insert(other).unwrap();
-                let ins_mir = if cad_kernel::normalized_ocs_z(ins.normal) < -0.999 { -1.0 } else { 1.0 };
-                let scale_mir = if ins.x_scale() * ins.y_scale() < 0.0 { -1.0 } else { 1.0 };
-                let eff_rot = parent_rot_rad + parent_mirror * ins_mir * ins.rotation;
-                let child_mirror = parent_mirror * ins_mir * scale_mir;
                 for att in &ins.attributes {
                     if !att.flags.invisible {
-                        let a_mir = if cad_kernel::normalized_ocs_z(att.normal) < -0.999 { -1.0 } else { 1.0 };
-                        vis_rots.push(
-                            (parent_rot_rad + parent_mirror * a_mir * att.rotation)
-                                .to_degrees()
-                                .rem_euclid(360.0)
-                                .round(),
-                        );
+                        push_world_text_rot(&parent_mat, att.normal, att.rotation, vis_rots);
                     }
                 }
                 if check_block_expand(depth, &ins.block_name, stack) == BlockExpandGuard::Allow {
                     if let Some(br) = cad_kernel::resolve_insert_block(doc, ins) {
+                        let base_pt = cad_kernel::block_base_point(doc, &ins.block_name);
+                        let child_mat = parent_mat.mul(
+                            &cad_kernel::transform::Mat4::from_insert_cell(ins, base_pt, 0, 0, None),
+                        );
                         stack.push(ins.block_name.clone());
                         for &h in &br.entity_handles {
                             if vis_rots.len() >= 2048 {
@@ -759,8 +749,7 @@ pub fn detect_ucs_deg(
                                     doc,
                                     be,
                                     layer_states,
-                                    eff_rot,
-                                    child_mirror,
+                                    child_mat,
                                     depth + 1,
                                     stack,
                                     vis_rots,
@@ -777,7 +766,15 @@ pub fn detect_ucs_deg(
     let mut vis_rots = Vec::new();
     let mut stack = Vec::with_capacity(MAX_BLOCK_DEPTH + 2);
     for e in ents {
-        collect_text_rots(doc, e, layer_states, 0.0, 1.0, 0, &mut stack, &mut vis_rots);
+        collect_text_rots(
+            doc,
+            e,
+            layer_states,
+            cad_kernel::transform::Mat4::IDENTITY,
+            0,
+            &mut stack,
+            &mut vis_rots,
+        );
         if vis_rots.len() >= 2048 {
             break;
         }
@@ -881,13 +878,21 @@ pub(crate) fn text_visual_corners_2d(
             (0.0, v_align_default, pt, est_w)
         }
     };
-    let (ox, oy) = ocs_to_wcs_xy(t.normal, anchor.x, anchor.y, anchor.z);
+    let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(t.normal, anchor.x, anchor.y, anchor.z);
     let lx0 = -align_x * w;
     let lx1 = (1.0 - align_x) * w;
     let ly0 = -align_y * h;
     let ly1 = (1.0 - align_y) * h;
-    let cr = t.rotation.cos();
-    let sr = t.rotation.sin();
+    let ocs_m = cad_kernel::transform::Mat4::from_ocs_arbitrary_axis(t.normal);
+    let mir = if ocs_m.is_mirrored_2d() { -1.0 } else { 1.0 };
+    let (ux, uy) =
+        cad_kernel::transform::ocs_to_wcs_2d(t.normal, t.rotation.cos(), t.rotation.sin(), 0.0);
+    let ulen = ux.hypot(uy);
+    let (cr, sr) = if ulen > 1e-12 {
+        (mir * ux / ulen, mir * uy / ulen)
+    } else {
+        (t.rotation.cos(), t.rotation.sin())
+    };
     Some([
         (ox + lx0 * cr - ly0 * sr, oy + lx0 * sr + ly0 * cr),
         (ox + lx1 * cr - ly0 * sr, oy + lx1 * sr + ly0 * cr),
@@ -962,7 +967,7 @@ pub(crate) fn attrib_anchor_xy(att: &acadrust::entities::AttributeEntity) -> (f6
     } else {
         att.insertion_point
     };
-    ocs_to_wcs_xy(att.normal, pt.x, pt.y, pt.z)
+    cad_kernel::transform::ocs_to_wcs_2d(att.normal, pt.x, pt.y, pt.z)
 }
 
 pub(crate) fn attrib_visual_corners_2d(
@@ -995,8 +1000,20 @@ pub(crate) fn attrib_visual_corners_2d(
     let lx1 = (1.0 - align_x) * w;
     let ly0 = -align_y * h;
     let ly1 = (1.0 - align_y) * h;
-    let cr = att.rotation.cos();
-    let sr = att.rotation.sin();
+    let ocs_m = cad_kernel::transform::Mat4::from_ocs_arbitrary_axis(att.normal);
+    let mir = if ocs_m.is_mirrored_2d() { -1.0 } else { 1.0 };
+    let (ux, uy) = cad_kernel::transform::ocs_to_wcs_2d(
+        att.normal,
+        att.rotation.cos(),
+        att.rotation.sin(),
+        0.0,
+    );
+    let ulen = ux.hypot(uy);
+    let (cr, sr) = if ulen > 1e-12 {
+        (mir * ux / ulen, mir * uy / ulen)
+    } else {
+        (att.rotation.cos(), att.rotation.sin())
+    };
     Some([
         (ox + lx0 * cr - ly0 * sr, oy + lx0 * sr + ly0 * cr),
         (ox + lx1 * cr - ly0 * sr, oy + lx1 * sr + ly0 * cr),
@@ -1039,8 +1056,33 @@ pub(crate) fn entity_raw_bbox_2d_with_ctx(
         }
         other if cad_kernel::is_insert(other) => {
             let ins = cad_kernel::as_insert(other).unwrap();
-            let (x, y) = ocs_to_wcs_xy(ins.normal, ins.insert_point.x, ins.insert_point.y, ins.insert_point.z);
+            let (x, y) = cad_kernel::transform::ocs_to_wcs_2d(
+                ins.normal,
+                ins.insert_point.x,
+                ins.insert_point.y,
+                ins.insert_point.z,
+            );
             let b = (x, y, x, y);
+            return if is_finite_box(b) { Some(b) } else { None };
+        }
+        EntityType::Solid(s) => {
+            let pts = [
+                cad_kernel::transform::ocs_to_wcs_2d(s.normal, s.first_corner.x, s.first_corner.y, s.first_corner.z),
+                cad_kernel::transform::ocs_to_wcs_2d(s.normal, s.second_corner.x, s.second_corner.y, s.second_corner.z),
+                cad_kernel::transform::ocs_to_wcs_2d(s.normal, s.third_corner.x, s.third_corner.y, s.third_corner.z),
+                cad_kernel::transform::ocs_to_wcs_2d(s.normal, s.fourth_corner.x, s.fourth_corner.y, s.fourth_corner.z),
+            ];
+            return aabb_of_4(&pts);
+        }
+        EntityType::Shape(shp) => {
+            let (wx, wy) = cad_kernel::transform::ocs_to_wcs_2d(
+                shp.normal,
+                shp.insertion_point.x,
+                shp.insertion_point.y,
+                shp.insertion_point.z,
+            );
+            let r = (shp.size.abs() * 0.5).max(1e-4);
+            let b = (wx - r, wy - r, wx + r, wy + r);
             return if is_finite_box(b) { Some(b) } else { None };
         }
         EntityType::Wipeout(w) => {
@@ -1171,7 +1213,7 @@ pub(crate) fn dimension_bbox_points_2d(
     };
 
     // 1. Text middle point (OCS -> WCS)
-    let (tx, ty) = ocs_to_wcs_xy(
+    let (tx, ty) = cad_kernel::transform::ocs_to_wcs_2d(
         base.normal,
         base.text_middle_point.x,
         base.text_middle_point.y,
@@ -1293,7 +1335,9 @@ pub(crate) fn dimension_bbox_points_2d(
                         so.third_corner,
                         so.fourth_corner,
                     ] {
-                        push_valid(v.x, v.y);
+                        let (wx, wy) =
+                            cad_kernel::transform::ocs_to_wcs_2d(so.normal, v.x, v.y, v.z);
+                        push_valid(wx, wy);
                     }
                 }
                 EntityType::Text(t) => {
@@ -2033,10 +2077,10 @@ pub(crate) fn entity_bbox_rotated_indexed_with_layers(
         }
         EntityType::Solid(s) if do_rot => {
             let pts = [
-                ocs_to_wcs_xy(s.normal, s.first_corner.x, s.first_corner.y, s.first_corner.z),
-                ocs_to_wcs_xy(s.normal, s.second_corner.x, s.second_corner.y, s.second_corner.z),
-                ocs_to_wcs_xy(s.normal, s.third_corner.x, s.third_corner.y, s.third_corner.z),
-                ocs_to_wcs_xy(s.normal, s.fourth_corner.x, s.fourth_corner.y, s.fourth_corner.z),
+                cad_kernel::transform::ocs_to_wcs_2d(s.normal, s.first_corner.x, s.first_corner.y, s.first_corner.z),
+                cad_kernel::transform::ocs_to_wcs_2d(s.normal, s.second_corner.x, s.second_corner.y, s.second_corner.z),
+                cad_kernel::transform::ocs_to_wcs_2d(s.normal, s.third_corner.x, s.third_corner.y, s.third_corner.z),
+                cad_kernel::transform::ocs_to_wcs_2d(s.normal, s.fourth_corner.x, s.fourth_corner.y, s.fourth_corner.z),
             ];
             return box_of_pts(&pts);
         }
@@ -2679,6 +2723,23 @@ pub(crate) fn exact_insert_bbox_mat4_with_clips(
                     *leaf_budget = leaf_budget.saturating_sub(1);
                     let (wx, wy) = cell_m.apply_xyz_xy(p.location.x, p.location.y, p.location.z);
                     push_clipped_xy!(wx, wy, &cell_clips);
+                }
+                EntityType::Solid(s) => {
+                    *leaf_budget = leaf_budget.saturating_sub(1);
+                    let mut sx0 = f64::INFINITY;
+                    let mut sy0 = f64::INFINITY;
+                    let mut sx1 = f64::NEG_INFINITY;
+                    let mut sy1 = f64::NEG_INFINITY;
+                    for c in [s.first_corner, s.second_corner, s.third_corner, s.fourth_corner] {
+                        let (wx, wy) = cell_m.apply_ocs_xy(s.normal, c.x, c.y, c.z);
+                        if wx.is_finite() && wy.is_finite() {
+                            sx0 = sx0.min(wx);
+                            sy0 = sy0.min(wy);
+                            sx1 = sx1.max(wx);
+                            sy1 = sy1.max(wy);
+                        }
+                    }
+                    push_clipped_box!((sx0, sy0, sx1, sy1), &cell_clips);
                 }
                 _ => {
                     // Fall back cleanly on complex entities (TEXT, TABLE, etc.)

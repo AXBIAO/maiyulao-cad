@@ -10,7 +10,7 @@ use crate::pdf_export::{export_diff_redline_pdf, export_pdf_frames};
 use crate::render::{load_cached_doc, render_file_ex, render_file_with_revclouds};
 use crate::{
     build_layer_states, compute_block_bboxes, detect_ucs_deg, dxftype_name,
-    entity_bbox_rotated, entity_is_visible, ocs_xy, resolve_active_layout, rot_xy,
+    entity_bbox_rotated, entity_is_visible, resolve_active_layout, rot_xy,
 };
 use acadrust::{CadDocument, EntityType};
 use regex::Regex;
@@ -2179,25 +2179,36 @@ fn hash_str(h: &mut xxhash_rust::xxh3::Xxh3, s: &str) {
     h.update(&[0xff]);
 }
 
-fn normalize_arc_angles_wcs(normal_z: f64, start_angle: f64, end_angle: f64) -> (i64, i64) {
-    let Some(sweep) = cad_kernel::transform::positive_sweep(start_angle, end_angle) else {
-        return (0, 0);
-    };
-    if sweep >= TAU {
-        return (0, 3600);
-    }
-    let (s, e) = if normal_z.is_finite() && normal_z < -1e-12 {
-        (
-            (PI - end_angle).rem_euclid(TAU),
-            (PI - start_angle).rem_euclid(TAU),
-        )
+#[inline]
+fn ocs_is_mirrored_2d(normal: acadrust::types::Vector3) -> f64 {
+    if cad_kernel::transform::Mat4::from_ocs_arbitrary_axis(normal).is_mirrored_2d() {
+        -1.0
     } else {
-        (start_angle.rem_euclid(TAU), end_angle.rem_euclid(TAU))
+        1.0
+    }
+}
+
+#[inline]
+fn insert_ocs_wcs_placement(ins: &acadrust::entities::Insert) -> (f64, f64, f64, f64) {
+    let mir = ocs_is_mirrored_2d(ins.normal);
+    let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(
+        ins.normal,
+        ins.insert_point.x,
+        ins.insert_point.y,
+        ins.insert_point.z,
+    );
+    let (ux, uy) = cad_kernel::transform::ocs_to_wcs_2d(
+        ins.normal,
+        ins.rotation.cos(),
+        ins.rotation.sin(),
+        0.0,
+    );
+    let eff_rot = if ux.hypot(uy) < 1e-12 {
+        mir * ins.rotation
+    } else {
+        (mir * uy).atan2(mir * ux)
     };
-    (
-        (s.to_degrees().rem_euclid(360.0) * 10.0).round() as i64,
-        (e.to_degrees().rem_euclid(360.0) * 10.0).round() as i64,
-    )
+    (ox, oy, mir, eff_rot)
 }
 
 fn format_diff_dim_text(doc: &CadDocument, d: &acadrust::entities::Dimension) -> String {
@@ -2240,12 +2251,7 @@ fn hash_insert_attributes(
         .map(|a| {
             let tag = decode_ctx.decode_text(&a.tag, "").trim().to_string();
             let val = decode_ctx.extract_attrib_text(doc, a, "").trim().to_string();
-            let (ox, oy) = crate::ocs_to_wcs_xy(
-                a.normal,
-                a.insertion_point.x,
-                a.insertion_point.y,
-                a.insertion_point.z,
-            );
+            let [ox, oy] = crate::wcs_view::attrib_anchor_wcs_2d(a);
             (tag, val, a.common.layer.clone(), q(ox), q(oy))
         })
         .collect();
@@ -2543,22 +2549,30 @@ fn hash_entity_local_content(
             }
         }
         EntityType::Arc(a) => {
-            let nz = cad_kernel::normalized_ocs_z(a.normal);
-            let (ox, oy) = crate::ocs_to_wcs_xy(a.normal, a.center.x, a.center.y, a.center.z);
-            let (sa, ea) = normalize_arc_angles_wcs(nz, a.start_angle, a.end_angle);
-            hash_i64(&mut h, q(ox));
-            hash_i64(&mut h, q(oy));
-            hash_i64(&mut h, q(a.radius.abs()));
-            hash_i64(&mut h, sa);
-            hash_i64(&mut h, ea);
+            if let Some(arc) = cad_kernel::transform::Mat4::IDENTITY
+                .project_circle(a.center, a.radius, a.normal, a.start_angle, a.end_angle)
+            {
+                hash_i64(&mut h, i64::from(arc.full()));
+                for v in [
+                    arc.center,
+                    arc.u,
+                    arc.v,
+                    arc.point(arc.start),
+                    arc.point(arc.start + arc.sweep * 0.5),
+                    arc.point(arc.start + arc.sweep),
+                ] {
+                    hash_i64(&mut h, q(v.0));
+                    hash_i64(&mut h, q(v.1));
+                }
+            }
         }
         EntityType::LwPolyline(lp) => {
-            let mir_sign = if cad_kernel::normalized_ocs_z(lp.normal) < -0.999 { -1.0 } else { 1.0 };
+            let mir_sign = ocs_is_mirrored_2d(lp.normal);
             let qpts: Vec<(i64, i64, i64)> = lp
                 .vertices
                 .iter()
                 .map(|v| {
-                    let (ox, oy) = crate::transform::ocs_to_wcs_2d(
+                    let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(
                         lp.normal,
                         v.location.x,
                         v.location.y,
@@ -2571,12 +2585,12 @@ fn hash_entity_local_content(
             hash_bytes(&mut h, &ph.to_le_bytes());
         }
         EntityType::Polyline2D(p2) => {
-            let mir_sign = if cad_kernel::normalized_ocs_z(p2.normal) < -0.999 { -1.0 } else { 1.0 };
+            let mir_sign = ocs_is_mirrored_2d(p2.normal);
             let qpts: Vec<(i64, i64, i64)> = p2
                 .vertices
                 .iter()
                 .map(|v| {
-                    let (ox, oy) = crate::transform::ocs_to_wcs_2d(
+                    let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(
                         p2.normal,
                         v.location.x,
                         v.location.y,
@@ -2643,17 +2657,17 @@ fn hash_entity_local_content(
             );
             let (_att_sum, att_h) = hash_insert_attributes(doc, decode_ctx, ins, q);
             let (eff_block, _) = crate::resolve_effective_block_name_rs(doc, ins);
-            let mir = if cad_kernel::normalized_ocs_z(ins.normal) < -0.999 { -1.0 } else { 1.0 };
+            let (ox, oy, mir, eff_rot) = insert_ocs_wcs_placement(ins);
             hash_str(&mut h, &decode_ctx.decode_text(&eff_block, ""));
             hash_bytes(&mut h, &sub_h.to_le_bytes());
             hash_bytes(&mut h, &att_h.to_le_bytes());
-            hash_i64(&mut h, q(mir * ins.insert_point.x));
-            hash_i64(&mut h, q(ins.insert_point.y));
+            hash_i64(&mut h, q(ox));
+            hash_i64(&mut h, q(oy));
             hash_i64(&mut h, (mir * ins.x_scale() * 100.0).round() as i64);
             hash_i64(&mut h, (ins.y_scale() * 100.0).round() as i64);
             hash_i64(
                 &mut h,
-                ((mir * ins.rotation).to_degrees().rem_euclid(360.0) * 10.0).round() as i64,
+                (eff_rot.to_degrees().rem_euclid(360.0) * 10.0).round() as i64,
             );
             hash_i64(&mut h, ins.row_count.max(1) as i64);
             hash_i64(&mut h, ins.column_count.max(1) as i64);
@@ -2686,19 +2700,21 @@ fn hash_entity_local_content(
             hash_bytes(&mut h, &oh.to_le_bytes());
         }
         EntityType::Hatch(hat) => {
-            let hnz = cad_kernel::normalized_ocs_z(hat.normal);
+            let mir_sign = ocs_is_mirrored_2d(hat.normal);
+            let hat_pt = |x: f64, y: f64| {
+                cad_kernel::transform::ocs_to_wcs_2d(hat.normal, x, y, hat.elevation)
+            };
             hash_i64(&mut h, hat.paths.len() as i64);
             for path in &hat.paths {
                 hash_i64(&mut h, path.edges.len() as i64);
                 for edge in &path.edges {
                     match edge {
                         acadrust::entities::BoundaryEdge::Polyline(hp) => {
-                            let mir_sign = if hnz < -0.999 { -1.0 } else { 1.0 };
                             let qpts: Vec<(i64, i64, i64)> = hp
                                 .vertices
                                 .iter()
                                 .map(|v| {
-                                    let (ox, oy) = ocs_xy(hnz, v.x, v.y);
+                                    let (ox, oy) = hat_pt(v.x, v.y);
                                     (q(ox), q(oy), (v.z * mir_sign * 100.0).round() as i64)
                                 })
                                 .collect();
@@ -2706,8 +2722,8 @@ fn hash_entity_local_content(
                             hash_bytes(&mut h, &ph.to_le_bytes());
                         }
                         acadrust::entities::BoundaryEdge::Line(l) => {
-                            let (ax, ay) = ocs_xy(hnz, l.start.x, l.start.y);
-                            let (bx, by) = ocs_xy(hnz, l.end.x, l.end.y);
+                            let (ax, ay) = hat_pt(l.start.x, l.start.y);
+                            let (bx, by) = hat_pt(l.end.x, l.end.y);
                             let p0 = (q(ax), q(ay));
                             let p1 = (q(bx), q(by));
                             let (lo, hi) = if p0 <= p1 { (p0, p1) } else { (p1, p0) };
@@ -2726,8 +2742,7 @@ fn hash_entity_local_content(
                             let pts: Vec<(f64, f64)> = (0..9)
                                 .map(|i| {
                                     let ang = a.start_angle + sweep * (i as f64) / 8.0;
-                                    ocs_xy(
-                                        hnz,
+                                    hat_pt(
                                         a.center.x + a.radius.abs() * ang.cos(),
                                         a.center.y + a.radius.abs() * ang.sin(),
                                     )
@@ -2749,8 +2764,7 @@ fn hash_entity_local_content(
                                 .map(|i| {
                                     let t = el.start_angle + sweep * (i as f64) / 8.0;
                                     let (st, ct) = t.sin_cos();
-                                    ocs_xy(
-                                        hnz,
+                                    hat_pt(
                                         el.center.x + ax * ct + bx * st,
                                         el.center.y + ay * ct + by * st,
                                     )
@@ -2762,7 +2776,7 @@ fn hash_entity_local_content(
                         acadrust::entities::BoundaryEdge::Spline(sp) => {
                             let pts: Vec<(f64, f64)> = crate::curves::eval_hatch_spline_edge_2d(sp)
                                 .into_iter()
-                                .map(|(x, y)| ocs_xy(hnz, x, y))
+                                .map(|(x, y)| hat_pt(x, y))
                                 .collect();
                             let sh = hash_curve_samples_canonical(&pts, false, &q);
                             hash_bytes(&mut h, &sh.to_le_bytes());
@@ -2972,17 +2986,24 @@ fn extract_diff_entities_aligned(
             }
             EntityType::MText(m) => apply_r(m.insertion_point.x, m.insertion_point.y),
             EntityType::Circle(c) => {
-                let (ox, oy) = crate::ocs_to_wcs_xy(c.normal, c.center.x, c.center.y, c.center.z);
+                let (ox, oy) =
+                    cad_kernel::transform::ocs_to_wcs_2d(c.normal, c.center.x, c.center.y, c.center.z);
                 apply_r(ox, oy)
             }
             EntityType::Arc(a) => {
-                let (ox, oy) = crate::ocs_to_wcs_xy(a.normal, a.center.x, a.center.y, a.center.z);
+                let (ox, oy) =
+                    cad_kernel::transform::ocs_to_wcs_2d(a.normal, a.center.x, a.center.y, a.center.z);
                 apply_r(ox, oy)
             }
             other if cad_kernel::is_insert(other) => {
                 let ins = cad_kernel::as_insert(other).unwrap();
-                let mir = if cad_kernel::normalized_ocs_z(ins.normal) < -0.999 { -1.0 } else { 1.0 };
-                apply_r(mir * ins.insert_point.x, ins.insert_point.y)
+                let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(
+                    ins.normal,
+                    ins.insert_point.x,
+                    ins.insert_point.y,
+                    ins.insert_point.z,
+                );
+                apply_r(ox, oy)
             }
             _ => (0.5 * (bb.0 + bb.2), 0.5 * (bb.1 + bb.3)),
         };
@@ -3021,14 +3042,14 @@ fn extract_diff_entities_aligned(
                 format!("CO:{},{},{},{}", q(bb.0), q(bb.1), q(bb.2), q(bb.3))
             }
             EntityType::LwPolyline(lp) => {
-                let mir_sign = if cad_kernel::normalized_ocs_z(lp.normal) < -0.999 { -1.0 } else { 1.0 };
+                let mir_sign = ocs_is_mirrored_2d(lp.normal);
                 let mut cpts = Vec::with_capacity(lp.vertices.len());
                 let mut cbulges = Vec::with_capacity(lp.vertices.len());
                 let qpts: Vec<(i64, i64, i64)> = lp
                     .vertices
                     .iter()
                     .map(|v| {
-                        let (ox, oy) = crate::transform::ocs_to_wcs_2d(
+                        let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(
                             lp.normal,
                             v.location.x,
                             v.location.y,
@@ -3050,14 +3071,14 @@ fn extract_diff_entities_aligned(
                 format!("P:{}:{}:{:016x}", lp.is_closed as u8, cn, h)
             }
             EntityType::Polyline2D(p2) => {
-                let mir_sign = if cad_kernel::normalized_ocs_z(p2.normal) < -0.999 { -1.0 } else { 1.0 };
+                let mir_sign = ocs_is_mirrored_2d(p2.normal);
                 let mut cpts = Vec::with_capacity(p2.vertices.len());
                 let mut cbulges = Vec::with_capacity(p2.vertices.len());
                 let qpts: Vec<(i64, i64, i64)> = p2
                     .vertices
                     .iter()
                     .map(|v| {
-                        let (ox, oy) = crate::transform::ocs_to_wcs_2d(
+                        let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(
                             p2.normal,
                             v.location.x,
                             v.location.y,
@@ -3096,8 +3117,10 @@ fn extract_diff_entities_aligned(
                 format!("SP:{},{},{},{}", q(bb.0), q(bb.1), q(bb.2), q(bb.3))
             }
             EntityType::Text(t) => {
-                let rotation = crate::scene_ir::effective_text_rotation_rad(
-                    &crate::scene_ir::SceneMat2D::identity(), cad_kernel::normalized_ocs_z(t.normal), t.rotation,
+                let rotation = crate::scene_ir::effective_text_rotation_wcs_rad(
+                    &crate::scene_ir::SceneMat2D::identity(),
+                    t.normal,
+                    t.rotation,
                 );
                 cont_geom = DiffGeom::Text {
                     height: t.height * align_scale, rotation, aligned_rotation: rotation + align_rot,
@@ -3105,8 +3128,13 @@ fn extract_diff_entities_aligned(
                 format!("TX:{},{}", q(anchor_xy.0), q(anchor_xy.1))
             }
             EntityType::MText(t) => {
+                let rotation = crate::scene_ir::effective_text_rotation_wcs_rad(
+                    &crate::scene_ir::SceneMat2D::identity(),
+                    t.normal,
+                    t.rotation,
+                );
                 cont_geom = DiffGeom::Text {
-                    height: t.height * align_scale, rotation: t.rotation, aligned_rotation: t.rotation + align_rot,
+                    height: t.height * align_scale, rotation, aligned_rotation: rotation + align_rot,
                 };
                 format!("MT:{},{}", q(anchor_xy.0), q(anchor_xy.1))
             }
@@ -3127,14 +3155,13 @@ fn extract_diff_entities_aligned(
             }
             other if cad_kernel::is_insert(other) => {
                 let ins = cad_kernel::as_insert(other).unwrap();
-                let mir = if cad_kernel::normalized_ocs_z(ins.normal) < -0.999 { -1.0 } else { 1.0 };
-                let (ox, oy) = (mir * ins.insert_point.x, ins.insert_point.y);
+                let (ox, oy, mir, eff_rot) = insert_ocs_wcs_placement(ins);
                 let (rx, ry) = apply_r(ox, oy);
                 let blk_h = blk_hashes.hashes.get(&ins.block_name).copied().unwrap_or(0);
                 let (_att_s, att_h) = hash_insert_attributes(doc, &decode_ctx, ins, q);
                 let (eff_block, _) = crate::resolve_effective_block_name_rs(doc, ins);
                 let eff_name = decode_ctx.decode_text(&eff_block, "");
-                let rot_deg = (mir * ins.rotation + align_rot).to_degrees().rem_euclid(360.0);
+                let rot_deg = (eff_rot + align_rot).to_degrees().rem_euclid(360.0);
                 cont_geom = DiffGeom::Block {
                     eff_name: eff_name.clone(),
                     rows: ins.row_count.max(1),
@@ -3198,7 +3225,10 @@ fn extract_diff_entities_aligned(
                 format!("TOL:{},{}:{:016x}", q(ip.0), q(ip.1), th.digest())
             }
             EntityType::Hatch(hat) => {
-                let hnz = cad_kernel::normalized_ocs_z(hat.normal);
+                let mir_sign = ocs_is_mirrored_2d(hat.normal);
+                let hat_pt = |x: f64, y: f64| {
+                    cad_kernel::transform::ocs_to_wcs_2d(hat.normal, x, y, hat.elevation)
+                };
                 let mut hh = xxhash_rust::xxh3::Xxh3::new();
                 hash_i64(&mut hh, hat.paths.len() as i64);
                 for path in &hat.paths {
@@ -3206,12 +3236,11 @@ fn extract_diff_entities_aligned(
                     for edge in &path.edges {
                         match edge {
                             acadrust::entities::BoundaryEdge::Polyline(hp) => {
-                                let mir_sign = if hnz < -0.999 { -1.0 } else { 1.0 };
                                 let qpts: Vec<(i64, i64, i64)> = hp
                                     .vertices
                                     .iter()
                                     .map(|v| {
-                                        let (ox, oy) = ocs_xy(hnz, v.x, v.y);
+                                        let (ox, oy) = hat_pt(v.x, v.y);
                                         let (rx, ry) = apply_r(ox, oy);
                                         (q(rx), q(ry), (v.z * mir_sign * 100.0).round() as i64)
                                     })
@@ -3220,8 +3249,8 @@ fn extract_diff_entities_aligned(
                                 hash_bytes(&mut hh, &ph.to_le_bytes());
                             }
                             acadrust::entities::BoundaryEdge::Line(l) => {
-                                let (ax, ay) = ocs_xy(hnz, l.start.x, l.start.y);
-                                let (bx, by) = ocs_xy(hnz, l.end.x, l.end.y);
+                                let (ax, ay) = hat_pt(l.start.x, l.start.y);
+                                let (bx, by) = hat_pt(l.end.x, l.end.y);
                                 let ra = apply_r(ax, ay);
                                 let rb = apply_r(bx, by);
                                 let p0 = (q(ra.0), q(ra.1));
@@ -3233,16 +3262,16 @@ fn extract_diff_entities_aligned(
                                 hash_i64(&mut hh, hi.1);
                             }
                             acadrust::entities::BoundaryEdge::CircularArc(a) => {
-                                let mut sweep = a.end_angle - a.start_angle;
-                                if sweep <= 1e-9 {
-                                    sweep += TAU;
-                                }
-                                let closed = (sweep - TAU).abs() < 1e-4;
+                                let Some(sweep) =
+                                    cad_kernel::transform::positive_sweep(a.start_angle, a.end_angle)
+                                else {
+                                    continue;
+                                };
+                                let closed = sweep >= TAU;
                                 let pts: Vec<(f64, f64)> = (0..9)
                                     .map(|i| {
                                         let ang = a.start_angle + sweep * (i as f64) / 8.0;
-                                        let (ox, oy) = ocs_xy(
-                                            hnz,
+                                        let (ox, oy) = hat_pt(
                                             a.center.x + a.radius.abs() * ang.cos(),
                                             a.center.y + a.radius.abs() * ang.sin(),
                                         );
@@ -3253,19 +3282,19 @@ fn extract_diff_entities_aligned(
                                 hash_bytes(&mut hh, &ah.to_le_bytes());
                             }
                             acadrust::entities::BoundaryEdge::EllipticArc(el) => {
-                                let mut sweep = el.end_angle - el.start_angle;
-                                if sweep <= 1e-9 {
-                                    sweep += TAU;
-                                }
-                                let closed = (sweep - TAU).abs() < 1e-4;
+                                let Some(sweep) =
+                                    cad_kernel::transform::positive_sweep(el.start_angle, el.end_angle)
+                                else {
+                                    continue;
+                                };
+                                let closed = sweep >= TAU;
                                 let (ax, ay) = (el.major_axis_endpoint.x, el.major_axis_endpoint.y);
                                 let (bx, by) = (-ay * el.minor_axis_ratio, ax * el.minor_axis_ratio);
                                 let pts: Vec<(f64, f64)> = (0..9)
                                     .map(|i| {
                                         let t = el.start_angle + sweep * (i as f64) / 8.0;
                                         let (st, ct) = t.sin_cos();
-                                        let (ox, oy) = ocs_xy(
-                                            hnz,
+                                        let (ox, oy) = hat_pt(
                                             el.center.x + ax * ct + bx * st,
                                             el.center.y + ay * ct + by * st,
                                         );
@@ -3280,7 +3309,7 @@ fn extract_diff_entities_aligned(
                                     crate::curves::eval_hatch_spline_edge_2d(sp)
                                         .into_iter()
                                         .map(|(x, y)| {
-                                            let (ox, oy) = ocs_xy(hnz, x, y);
+                                            let (ox, oy) = hat_pt(x, y);
                                             apply_r(ox, oy)
                                         })
                                         .collect();

@@ -677,9 +677,15 @@ pub fn effective_bulge(bulge: f64, mirrored: bool) -> f64 {
     }
 }
 
-/// Compute exact world baseline text angle (radians) under entity OCS reflection and `SceneMat2D`.
-pub fn effective_text_rotation_rad(mat: &SceneMat2D, ent_normal_z: f64, local_rot: f64) -> f64 {
-    let (ux, uy) = ocs_xy(ent_normal_z, local_rot.cos(), local_rot.sin());
+/// Compute exact world baseline text angle (radians) under full 3D entity OCS `ent_normal`
+/// (`cad_kernel::transform::ocs_to_wcs_2d`) and parent `SceneMat2D`.
+pub fn effective_text_rotation_wcs_rad(
+    mat: &SceneMat2D,
+    ent_normal: acadrust::types::Vector3,
+    local_rot: f64,
+) -> f64 {
+    let (ux, uy) =
+        cad_kernel::transform::ocs_to_wcs_2d(ent_normal, local_rot.cos(), local_rot.sin(), 0.0);
     let wx = mat.a * ux + mat.b * uy;
     let wy = mat.c * ux + mat.d * uy;
     if wx.hypot(wy) < 1e-12 {
@@ -687,6 +693,15 @@ pub fn effective_text_rotation_rad(mat: &SceneMat2D, ent_normal_z: f64, local_ro
     } else {
         wy.atan2(wx)
     }
+}
+
+/// Transitional Z-only wrapper delegating to [`effective_text_rotation_wcs_rad`].
+pub fn effective_text_rotation_rad(mat: &SceneMat2D, ent_normal_z: f64, local_rot: f64) -> f64 {
+    effective_text_rotation_wcs_rad(
+        mat,
+        acadrust::types::Vector3::new(0.0, 0.0, ent_normal_z),
+        local_rot,
+    )
 }
 
 /// Angular sampling for the scene, including the bulge interval iterator.
@@ -863,14 +878,14 @@ use arc_metric::ArcMetric;
 fn exact_bulge_poly_bbox_world(
     raw_pts: &[((f64, f64), f64)],
     closed: bool,
-    normal_z: f64,
+    normal: acadrust::types::Vector3,
     mat: &SceneMat2D,
 ) -> Option<[f64; 4]> {
     let n = raw_pts.len();
     if n == 0 {
         return None;
     }
-    let ocs_mir = normal_z.is_finite() && normal_z < -1e-12;
+    let ocs_mir = Mat4::from_ocs_arbitrary_axis(normal).is_mirrored_2d();
     let mut xmin = f64::INFINITY;
     let mut ymin = f64::INFINITY;
     let mut xmax = f64::NEG_INFINITY;
@@ -884,7 +899,7 @@ fn exact_bulge_poly_bbox_world(
         }
     };
     for &((x, y), _) in raw_pts {
-        let (ox, oy) = ocs_xy(normal_z, x, y);
+        let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(normal, x, y, 0.0);
         let (wx, wy) = mat.apply(ox, oy);
         include_pt(wx, wy);
     }
@@ -896,8 +911,8 @@ fn exact_bulge_poly_bbox_world(
             continue;
         }
         let ((x1, y1), _) = raw_pts[(i + 1) % n];
-        let p0 = ocs_xy(normal_z, x0, y0);
-        let p1 = ocs_xy(normal_z, x1, y1);
+        let p0 = cad_kernel::transform::ocs_to_wcs_2d(normal, x0, y0, 0.0);
+        let p1 = cad_kernel::transform::ocs_to_wcs_2d(normal, x1, y1, 0.0);
         let Some(arc) = crate::curves::bulge_arc(p0.into(), p1.into(), eff_b) else {
             continue;
         };
@@ -1011,7 +1026,7 @@ pub(crate) fn length_in_rect(ent: &SceneEntity, nb: [f64; 4]) -> f64 {
 fn tessellate_poly_world_with_curvatures(
     raw_pts: &[((f64, f64), f64)],
     closed: bool,
-    normal_z: f64,
+    normal: acadrust::types::Vector3,
     mat: &SceneMat2D,
 ) -> (Vec<[f64; 2]>, f64, f64, Vec<(f64, f64)>) {
     let n = raw_pts.len();
@@ -1019,14 +1034,14 @@ fn tessellate_poly_world_with_curvatures(
         let pts = raw_pts
             .iter()
             .map(|&((x, y), _)| {
-                let (ox, oy) = ocs_xy(normal_z, x, y);
+                let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(normal, x, y, 0.0);
                 let (wx, wy) = mat.apply(ox, oy);
                 [wx, wy]
             })
             .collect();
         return (pts, 0.0, 0.0, Vec::new());
     }
-    let ocs_mir = normal_z.is_finite() && normal_z < -1e-12;
+    let ocs_mir = Mat4::from_ocs_arbitrary_axis(normal).is_mirrored_2d();
     let segs = if closed { n } else { n - 1 };
     let want_curv = !closed && raw_pts.iter().take(segs).any(|&(_, b)| b != 0.);
     let mut seg_curvatures: Vec<(f64, f64)> = if want_curv {
@@ -1035,7 +1050,7 @@ fn tessellate_poly_world_with_curvatures(
         Vec::new()
     };
     let mut ocs_pts = Vec::with_capacity(n + 8);
-    let p_first = ocs_xy(normal_z, raw_pts[0].0 .0, raw_pts[0].0 .1);
+    let p_first = cad_kernel::transform::ocs_to_wcs_2d(normal, raw_pts[0].0 .0, raw_pts[0].0 .1, 0.0);
     ocs_pts.push([p_first.0, p_first.1]);
     let det_mat = mat.det();
     let metric = ArcMetric::xy((mat.a, mat.c), (mat.b, mat.d));
@@ -1044,8 +1059,8 @@ fn tessellate_poly_world_with_curvatures(
     for i in 0..segs {
         let ((x0, y0), b0) = raw_pts[i];
         let ((x1, y1), _) = raw_pts[(i + 1) % n];
-        let p0 = ocs_xy(normal_z, x0, y0);
-        let p1 = ocs_xy(normal_z, x1, y1);
+        let p0 = cad_kernel::transform::ocs_to_wcs_2d(normal, x0, y0, 0.0);
+        let p1 = cad_kernel::transform::ocs_to_wcs_2d(normal, x1, y1, 0.0);
         let eff_b = effective_bulge(b0, ocs_mir);
         let before = ocs_pts.len();
         let arc = if eff_b != 0. {
@@ -1111,10 +1126,10 @@ fn tessellate_poly_world_with_curvatures(
 fn tessellate_poly_world(
     raw_pts: &[((f64, f64), f64)],
     closed: bool,
-    normal_z: f64,
+    normal: acadrust::types::Vector3,
     mat: &SceneMat2D,
 ) -> (Vec<[f64; 2]>, f64, f64) {
-    let (pts, len, area, _) = tessellate_poly_world_with_curvatures(raw_pts, closed, normal_z, mat);
+    let (pts, len, area, _) = tessellate_poly_world_with_curvatures(raw_pts, closed, normal, mat);
     (pts, len, area)
 }
 
@@ -3771,7 +3786,8 @@ impl<'a> BuildCtx<'a> {
                     .map(|v| ((v.location.x, v.location.y), 0.0))
                     .collect();
                 let closed = p.flags.is_closed();
-                let (pts, len, area) = tessellate_poly_world(&raw, closed, 1.0, &mat);
+                let (pts, len, area) =
+                    tessellate_poly_world(&raw, closed, acadrust::types::Vector3::UNIT_Z, &mat);
                 let bbox = bbox_from_points(&pts)?;
                 self.push_entity(
                     SceneEntity {
@@ -4091,7 +4107,7 @@ impl<'a> BuildCtx<'a> {
                     .decode_ctx
                     .extract_attdef_text(self.doc, attdef, font, raw_val);
                 if !txt.is_empty() {
-                    let (ox, oy) = crate::ocs_to_wcs_xy(
+                    let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(
                         attdef.normal,
                         attdef.insertion_point.x,
                         attdef.insertion_point.y,
@@ -4101,6 +4117,9 @@ impl<'a> BuildCtx<'a> {
                     let h = attdef.height.abs() * mat.scale_est().max(1e-6);
                     let w = crate::estimate_cad_text_width(&txt, h.max(1e-4), attdef.width_factor.abs().max(0.1));
                     let bbox = [wx, wy, wx + w.max(h * 0.5), wy + h.max(1e-4)];
+                    let attdef_rot_deg =
+                        effective_text_rotation_wcs_rad(&mat, attdef.normal, attdef.rotation)
+                            .to_degrees();
                     self.push_entity(
                         SceneEntity {
                             representation: Representation::TextAnchor,
@@ -4117,7 +4136,7 @@ impl<'a> BuildCtx<'a> {
                             area: 0.0,
                             closed: false,
                             height: h,
-                            rotation_deg: effective_text_rotation_rad(&mat, cad_kernel::normalized_ocs_z(attdef.normal), attdef.rotation).to_degrees(),
+                            rotation_deg: attdef_rot_deg,
                             ..Default::default()
                         },
                         clips,
@@ -4186,7 +4205,7 @@ impl<'a> BuildCtx<'a> {
                 return Some(bbox);
             }
             EntityType::Shape(shp) => {
-                let (ox, oy) = crate::ocs_to_wcs_xy(
+                let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(
                     shp.normal,
                     shp.insertion_point.x,
                     shp.insertion_point.y,
@@ -4592,9 +4611,9 @@ impl<'a> BuildCtx<'a> {
                 }
                 let h = (crate::tolerance_text_height_world(self.doc) * mat.scale_est()).max(1e-5);
                 let est_w = crate::estimate_cad_text_width(&txt, h, 0.85).max(h);
-                let rot_rad = effective_text_rotation_rad(
+                let rot_rad = effective_text_rotation_wcs_rad(
                     &mat,
-                    1.0,
+                    acadrust::types::Vector3::UNIT_Z,
                     tol.direction.y.atan2(tol.direction.x),
                 );
                 let bbox = [wx, wy - 0.5 * h, wx + est_w, wy + 0.5 * h];
@@ -4863,11 +4882,16 @@ impl<'a> BuildCtx<'a> {
         let plane = world.mul(&Mat4::from_ocs_arbitrary_axis(normal))
             .mul(&Mat4::translation(0.0, 0.0, elevation));
         let mat = SceneMat2D::projected(plane);
-        let (pts, len, area, seg_curvatures) =
-            tessellate_poly_world_with_curvatures(&raw, closed, 1.0, &mat);
+        let (pts, len, area, seg_curvatures) = tessellate_poly_world_with_curvatures(
+            &raw,
+            closed,
+            acadrust::types::Vector3::UNIT_Z,
+            &mat,
+        );
         let curve_segments = build_poly_curve_segments(&raw, closed, &mat);
-        let bbox = exact_bulge_poly_bbox_world(&raw, closed, 1.0, &mat)
-            .or_else(|| bbox_from_points(&pts))?;
+        let bbox =
+            exact_bulge_poly_bbox_world(&raw, closed, acadrust::types::Vector3::UNIT_Z, &mat)
+                .or_else(|| bbox_from_points(&pts))?;
         self.push_entity(
             SceneEntity {
                 handle,
@@ -4920,7 +4944,7 @@ impl<'a> BuildCtx<'a> {
         if !wx.is_finite() || !wy.is_finite() {
             return None;
         }
-        let rot_rad = effective_text_rotation_rad(mat, cad_kernel::normalized_ocs_z(t.normal), t.rotation);
+        let rot_rad = effective_text_rotation_wcs_rad(mat, t.normal, t.rotation);
         let h = (t.height.abs() * mat.scale_est()).max(0.0);
         let bbox = crate::text_visual_corners_2d(t, &self.decode_ctx)
             .and_then(|corners| {
@@ -4986,7 +5010,7 @@ impl<'a> BuildCtx<'a> {
         if !wx.is_finite() || !wy.is_finite() {
             return None;
         }
-        let rot_rad = effective_text_rotation_rad(mat, cad_kernel::normalized_ocs_z(m.normal), m.rotation);
+        let rot_rad = effective_text_rotation_wcs_rad(mat, m.normal, m.rotation);
         let h = (m.height.abs() * mat.scale_est()).max(0.0);
         let _ = AttachmentPoint::MiddleCenter;
         let bbox = crate::mtext_visual_corners_2d(m, &self.decode_ctx)
@@ -5051,7 +5075,7 @@ impl<'a> BuildCtx<'a> {
         if !wx.is_finite() || !wy.is_finite() {
             return None;
         }
-        let rot_rad = effective_text_rotation_rad(mat, cad_kernel::normalized_ocs_z(att.normal), att.rotation);
+        let rot_rad = effective_text_rotation_wcs_rad(mat, att.normal, att.rotation);
         let h = (att.height.abs() * mat.scale_est()).max(0.0);
         let bbox = crate::attrib_visual_corners_2d(att, &self.decode_ctx)
             .and_then(|corners| {
@@ -5121,7 +5145,7 @@ impl<'a> BuildCtx<'a> {
                 self.dim_samples.push(sample);
             }
         }
-        let rot_rad = effective_text_rotation_rad(mat, cad_kernel::normalized_ocs_z(base.normal), base.text_rotation);
+        let rot_rad = effective_text_rotation_wcs_rad(mat, base.normal, base.text_rotation);
         self.push_entity(
             SceneEntity {
                 representation: Representation::Dimension,
@@ -17266,10 +17290,11 @@ mod tests {
             let mat = SceneMat2D { a: -1e-5, d: 2e-7, ..SceneMat2D::identity() };
             assert!(!mat.is_conformal());
             let raw = [((-1., 0.), sign), ((1., 0.), 0.)];
-            let (_, open, _, pieces) = tessellate_poly_world_with_curvatures(&raw, false, 1., &mat);
+            let (_, open, _, pieces) =
+                tessellate_poly_world_with_curvatures(&raw, false, Vector3::UNIT_Z, &mat);
             assert!((open - pieces.iter().map(|p| p.1).sum::<f64>()).abs() < 1e-18);
             assert!(pieces[pieces.len()/2].1 > 10. * pieces[0].1);
-            let (_, closed, area) = tessellate_poly_world(&raw, true, 1., &mat);
+            let (_, closed, area) = tessellate_poly_world(&raw, true, Vector3::UNIT_Z, &mat);
             assert!((closed - open - 2e-5).abs() < 1e-18);
             assert!((area - PI * 1e-12).abs() < 1e-25);
         }
@@ -17279,7 +17304,8 @@ mod tests {
     fn curve_partition_open_bulge_keeps_slots_and_mirrored_affine_intervals() {
         let raw = [((0., 0.), 0.), ((0., 0.), -1.), ((4., 0.), 0.), ((4., 1.), 0.)];
         let mat = SceneMat2D { a: -2., d: 3., ..SceneMat2D::identity() };
-        let (pts, _, _, curvs) = tessellate_poly_world_with_curvatures(&raw, false, 1., &mat);
+        let (pts, _, _, curvs) =
+            tessellate_poly_world_with_curvatures(&raw, false, Vector3::UNIT_Z, &mat);
         let segs = build_poly_curve_segments(&raw, false, &mat).unwrap();
         let intervals: Vec<_> = open_poly_intervals(&segs).map(|(_, arc)| arc).collect();
         assert_eq!(intervals.len(), pts.len()-1);

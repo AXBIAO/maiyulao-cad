@@ -531,7 +531,7 @@ fn block_looks_like_border(
                 let pts: Vec<(f64, f64)> = lp
                     .vertices
                     .iter()
-                    .map(|v| crate::ocs_to_wcs_xy(lp.normal, v.location.x, v.location.y, lp.elevation))
+                    .map(|v| cad_kernel::transform::ocs_to_wcs_2d(lp.normal, v.location.x, v.location.y, lp.elevation))
                     .collect();
                 let mut xmin = f64::INFINITY;
                 let mut ymin = f64::INFINITY;
@@ -1146,7 +1146,7 @@ fn collect_raw_frame_candidates(
                     .vertices
                     .iter()
                     .map(|v| {
-                        let (ox, oy) = crate::ocs_to_wcs_xy(lp.normal, v.location.x, v.location.y, lp.elevation);
+                        let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(lp.normal, v.location.x, v.location.y, lp.elevation);
                         apply_r(ox, oy)
                     })
                     .collect();
@@ -1189,7 +1189,7 @@ fn collect_raw_frame_candidates(
                     .vertices
                     .iter()
                     .map(|v| {
-                        let (ox, oy) = crate::ocs_to_wcs_xy(p2.normal, v.location.x, v.location.y, p2.elevation);
+                        let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(p2.normal, v.location.x, v.location.y, p2.elevation);
                         apply_r(ox, oy)
                     })
                     .collect();

@@ -4,7 +4,7 @@
 use acadrust::entities::{
     EntityCommon, Polyline3D, Spline, SurfaceKind, Viewport, Wire,
 };
-use acadrust::types::{Handle, Matrix3, Matrix4, Transform, Vector3};
+use acadrust::types::{Handle, Matrix4, Transform, Vector3};
 use acadrust::{CadDocument, EntityType};
 use std::f64::consts::{PI, TAU};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -46,7 +46,7 @@ impl OrthoCamera3D {
     }
 
     /// Build an orthographic camera from a PaperSpace `Viewport`'s `view_direction`
-    /// using AutoCAD's `Matrix3::arbitrary_axis` DCS basis.
+    /// using the canonical `cad_kernel::transform::Mat4::from_ocs_arbitrary_axis` DCS basis.
     ///
     /// Note: `vp.twist_angle` is applied in the 2D paper-space transform matrix, so it is
     /// intentionally not baked into `right`/`up` here to avoid double rotation.
@@ -59,15 +59,15 @@ impl OrthoCamera3D {
         if !len_sq.is_finite() || len_sq <= 1e-18 {
             return Self::top_down();
         }
-        let d = dir / len_sq.sqrt();
+        let d = cad_kernel::normalize_ocs_normal(dir);
         if d.x.abs() < 1e-6 && d.y.abs() < 1e-6 && d.z > 0.999_999 {
             return Self::top_down();
         }
 
-        let basis = Matrix3::arbitrary_axis(d);
+        let basis = cad_kernel::transform::Mat4::from_ocs_arbitrary_axis(d);
         Self {
-            right: [basis.m[0][0], basis.m[1][0], basis.m[2][0]],
-            up: [basis.m[0][1], basis.m[1][1], basis.m[2][1]],
+            right: [basis.0[0], basis.0[4], basis.0[8]],
+            up: [basis.0[1], basis.0[5], basis.0[9]],
             view_dir: [d.x, d.y, d.z],
             is_top_down: false,
         }
@@ -695,11 +695,17 @@ pub fn project_exploded_entity_2d(
             if !ci.radius.is_finite() || ci.radius <= 1e-12 {
                 return Vec::new();
             }
+            let ocs_m = cad_kernel::transform::Mat4::from_ocs_arbitrary_axis(ci.normal);
             let steps = 48usize;
             let pts: Vec<[f64; 2]> = (0..steps)
                 .filter_map(|i| {
                     let ang = TAU * (i as f64) / (steps as f64);
-                    project_vec3(cam, ci.point_at_angle_wcs(ang))
+                    let local = acadrust::types::Vector3::new(
+                        ci.center.x + ci.radius * ang.cos(),
+                        ci.center.y + ci.radius * ang.sin(),
+                        ci.center.z,
+                    );
+                    project_vec3(cam, ocs_m.transform_point(local))
                 })
                 .collect();
             if pts.len() >= 3 {
