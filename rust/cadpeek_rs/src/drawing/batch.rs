@@ -56,6 +56,16 @@ pub(super) fn handle(s: &str) -> Result<Handle, String> {
 }
 
 impl Batch {
+    pub fn reserve(&mut self, count: usize, weight: usize) -> Result<(), String> {
+        if self.created.len().saturating_add(count) > 50000 {
+            return Err("maximum 50000 generated Model entities".into());
+        }
+        self.budget = self
+            .budget
+            .checked_sub(count.saturating_mul(weight.max(1)))
+            .ok_or("expanded drawing exceeds geometry budget")?;
+        Ok(())
+    }
     pub fn new() -> Self {
         Self {
             budget: 500_000,
@@ -148,6 +158,17 @@ impl Batch {
         obj.entry("offset").or_insert(json!(offset));
         Ok(())
     }
+    pub fn dimension_index(&mut self, doc: &CadDocument) -> Result<usize, String> {
+        self.dims += 1;
+        if self.dims > 1024 {
+            return Err("maximum 1024 dimensions".into());
+        }
+        self.next_dim += 1;
+        while doc.block_records.contains(&format!("*D{}", self.next_dim)) {
+            self.next_dim += 1;
+        }
+        Ok(self.next_dim)
+    }
     pub fn add(
         &mut self,
         doc: &mut CadDocument,
@@ -158,14 +179,7 @@ impl Batch {
         let kind = raw["type"].as_str().ok_or("missing type")?.to_owned();
         let axis = if kind == "dimension" {
             self.chain(doc, &mut raw)?;
-            self.dims += 1;
-            if self.dims > 1024 {
-                return Err("maximum 1024 dimensions".into());
-            }
-            self.next_dim += 1;
-            while doc.block_records.contains(&format!("*D{}", self.next_dim)) {
-                self.next_dim += 1;
-            }
+            self.dimension_index(doc)?;
             Some(
                 raw["axis"]
                     .as_str()
@@ -194,10 +208,7 @@ impl Batch {
             }
             _ => document::weight(&item),
         };
-        self.budget = self
-            .budget
-            .checked_sub(weight)
-            .ok_or("expanded drawing exceeds geometry budget")?;
+        self.reserve(1, weight)?;
         let h = entities::add_item(doc, item, None, self.next_dim)?;
         if let Some(axis) = axis {
             self.chains.insert(axis, h);
@@ -251,9 +262,20 @@ impl Batch {
                 } else if !editing && raw.get("handle_hex").is_some() {
                     return Err("create requires a previous id".into());
                 }
-                let (mut change, outputs) = if matches!(
+                let (mut change, outputs, existing) = if matches!(
                     raw["op"].as_str(),
-                    Some("set" | "offset" | "trim" | "extend" | "join")
+                    Some(
+                        "set"
+                            | "offset"
+                            | "trim"
+                            | "extend"
+                            | "join"
+                            | "break"
+                            | "fillet"
+                            | "chamfer"
+                            | "mirror"
+                            | "array"
+                    )
                 ) {
                     derive::apply(doc, self, raw)?
                 } else {
@@ -275,7 +297,8 @@ impl Batch {
                         vec![handle(h.as_str().ok_or("missing handle")?)?]
                     };
                     self.actions.push(action);
-                    (result, outputs)
+                    let existing = usize::from(result.get("new_handle_hex").is_none());
+                    (result, outputs, existing)
                 };
                 if let Some(id) = &id {
                     if outputs.is_empty() {
@@ -291,10 +314,8 @@ impl Batch {
                     }
                     change["id"] = json!(id);
                 }
-                for (n, &h) in outputs.iter().enumerate() {
-                    if change.get("new_handle_hex").is_none() && n == 0 {
-                        continue;
-                    }
+                // Retained handles come first. Never report an in-place edit as a creation.
+                for (n, &h) in outputs.iter().enumerate().skip(existing) {
                     let kind = doc
                         .get_entity(h)
                         .ok_or("missing command result")?

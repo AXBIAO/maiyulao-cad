@@ -92,8 +92,62 @@ not editable targets.
 | `offset` | LINE, positive `distance`, `side` left/right relative to drawing direction |
 | `trim` | LINE, `against` finite cutting lines and `pick` inside the interval to remove. First survivor retains the source handle. For a split, `result_handles` and aliases `id.0`, `id.1` follow source direction. |
 | `extend` | LINE to finite boundary LINE `to`; optional `end` start/end |
+| `break` | Project `at` (alias `from`) onto a LINE to split it, or remove the interval between `at` and `to`. Both projections must be interior. Same survivor convention as `trim`. |
+| `fillet` | Two LINE `refs` or `handles`, `radius` in model units. A positive radius inserts a native tangent ARC. Zero trims/extends to a sharp corner, retaining both handles. |
+| `chamfer` | Two LINE `refs` or `handles`, positive setbacks `distance` and optional `distance2` (defaults to the first). Creates a LINE. |
+| `mirror` | `refs` or `handles`, `axis` of two XY points. `keep_source` defaults to true. False updates in place, without new handles. |
+| `array` | One `ref` or `handle_hex`, `rows`, `cols`, signed Model XY `spacing:[dx,dy]`. Row-major, original included as cell zero. Independent copies, not an associative array. |
 | `join` | `refs` or `handles` in chain order, optional endpoint `tolerance` in drawing units. Compatible lines become one LWPOLYLINE, replacing the inputs. |
-| `set` | Layer, color, lineweight, linetype; LINE from/to; TEXT value. For a private, regenerable XY linear dimension: text_override, offset, from/to. Shared or nonstandard dimension graphics are refused. |
+| `set` | Layer, color, lineweight, linetype; LINE from/to; TEXT value. For a private, regenerable XY linear dimension: text_override, offset, from/to. Shared or nonstandard dimension graphics are refused. For an attributed INSERT, supply only `attributes`. |
+
+For crossing lines use `picks` to select the two **retained** sides in input
+order. Without picks the intersection must be at or beyond both segments'
+endpoints. A connector takes its properties from the first line; both must
+be on the same layer without extrusion. Its `id` names the connector, not
+the two modified inputs (see `source_handles`). For a sharp corner `id.0`
+and `id.1` refer to the two input lines. Mirror and array accept LINE, ARC,
+CIRCLE, LWPOLYLINE or independent static INSERT. One output uses `id`;
+multiple results use `id.0`, `id.1`, etc. Arrays are limited by the batch's
+50,000 generated Model entities and expanded geometry budget.
+
+```json
+{"op":"fillet","refs":["horizontal","vertical"],"radius":80,
+ "picks":[[-200,0],[0,200]],"id":"round"}
+```
+
+## Number six doors independently
+
+```sh
+maiyulao-cad annotate --create examples/door-array.json -o doors.dwg --json
+maiyulao-cad query doors.dwg --type INSERT --layout Model --no-rotate --json
+```
+
+The [array example](door-array.json) declares `attdef` objects in a single
+block definition, assigns `attributes` to the seed INSERT and makes five
+more placements. Every placement owns its own ATTRIB handles. Tags are
+case-insensitive and must be unique, without spaces. Omitted values inherit
+`default`; unknown tags are errors. `at`, `height` and optional `rotation_deg`
+on the definition use block-local coordinates. Optional `prompt` and
+`invisible` are supported. Query returns values under `attribs`.
+
+```python
+from pathlib import Path
+import json
+from cadpeek import create_drawing, edit_drawing
+
+r = create_drawing(json.loads(Path("examples/door-array.json").read_text()), "six.dxf")
+fifth = r["changes"][0]["result_handles"][4]
+edit_drawing("six.dxf", {
+    "snapshot_version": r["snapshot_version"],
+    "operations": [{"op": "set", "handle_hex": fifth, "attributes": {"NUMBER": "D-15"}}]
+}, "renumbered.dxf")
+```
+
+This updates just that existing tag. It does not rewrite the definition,
+other tags or other placements. Attribute edits target unlocked, independent
+single-line attributes on a top-level static INSERT, not a nested child.
+The writer may normalize the DXF inline attribute owner from the containing
+layout to the same parent INSERT.
 
 Model points accept `[x,y]` or `{"snap":"midpoint","of":"edge"}` with optional
 XY `offset`. Use `endpoint` with `end` start/end or `near`; LINE/ARC `midpoint`;
@@ -200,6 +254,6 @@ Set `units` to `mm`, `cm`, `m`, `in` or `ft`. Points use Model XY coordinates in
 | mtext | at, value, height, width | Plain text with JSON newline escapes, optional rotation_deg |
 | dimension | from, to, axis, offset | For x, dimension line y = from.y + offset. For y, line x = from.x + offset |
 
-Define reusable blocks in `blocks` with `name` and a nonempty `entities` list relative to [0,0]. Put inserts and dimensions directly in the top-level `entities`. Dimensions are editable linear entities with cached display geometry. They have no associative constraint to other entities. Set `dimension_height` in drawing units to control the label size.
+Define reusable blocks in `blocks` with `name` and a nonempty `entities` list relative to [0,0]. Local entities may include linear dimensions, `attdef` and nested INSERTs of **earlier** definitions. Self-references and forward references fail. Use literal local coordinates, not Model aliases. Dimensions have cached display geometry and no associative constraint to other entities. Set `dimension_height` in drawing units to control the label size.
 
 The CLI accepts up to 16 MiB of JSON. A plan may contain up to 50,000 input entities including definitions, 1,024 layers, 1,024 blocks and 1,024 dimensions. Repeated inserts count toward the expansion limit. Creation checks the saved file before publishing it. `readback_verified` reports that check. Inspect and render the file to verify the intended geometry and label placement.

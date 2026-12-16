@@ -905,7 +905,14 @@ macro_rules! operations_schema {
         "type":"object","required":["op"],
         "description":"Ordered XY Model commands. Address a source by handle_hex (edit) or ref (earlier id). add takes entity fields; set takes layer/color/lineweight/linetype, TEXT value, LINE from/to or linear dimension text_override/offset/from/to. Line commands: offset distance/side, trim against and pick, extend to a finite LINE, join ordered handles. Use id to name results (id.0/id.1 after a split). Existing transforms require etype and exact block for INSERT. Snap point: {snap,of,end?,near?,index?,base?,offset?}; endpoint start/end, midpoint, center, vertex/quadrant index, perpendicular, nearest, intersection of two line refs.",
         "properties":{
-            "op":{"enum":["add","set","offset","trim","extend","join","move_insert","move","copy","rotate","scale","delete"]},
+            "op":{"enum":["add","set","offset","trim","extend","join","break","fillet","chamfer","mirror","array","move_insert","move","copy","rotate","scale","delete"]},
+            "attributes":{"type":"object","additionalProperties":{"type":"string"},"description":"INSERT tag values by ATTDEF name. Use set with attributes only for an existing instance."},
+            "keep_source":{"type":"boolean","default":true},
+            "rows":{"type":"integer","minimum":1},"cols":{"type":"integer","minimum":1},
+            "spacing":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"},"description":"Signed [dx,dy] in Model XY. Counts include original, id.0; results are row-major."},
+            "radius":{"type":"number","minimum":0,"description":"FILLET on two lines; 0 makes a sharp corner."},
+            "distance2":{"type":"number","exclusiveMinimum":0,"description":"Second chamfer setback; defaults to distance."},
+            "picks":{"type":"array","minItems":2,"maxItems":2,"description":"One point on each retained side of crossing lines."},
             "id":{"type":"string"},"ref":{"type":"string"},"handle_hex":{"type":"string","pattern":"^[a-fA-F0-9]{1,16}$"},
             "type":{"type":"string"},"etype":{"type":"string"},"block":{"type":"string"},
             "layer":{"type":"string"},"color":{"type":"integer"},"linetype":{"type":"string"},
@@ -918,8 +925,14 @@ macro_rules! operations_schema {
         },
         "oneOf":[
             {"properties":{"op":{"const":"add"}},"required":["type"]},
-            {"properties":{"op":{"const":"join"}},"oneOf":[{"required":["handles"]},{"required":["refs"]}]},
-            {"properties":{"op":{"enum":["move_insert","move","copy","rotate","scale","delete","offset","set","trim","extend"]}},
+            {"properties":{"op":{"enum":["join","mirror","fillet","chamfer"]}},"oneOf":[{"required":["handles"]},{"required":["refs"]}],
+             "anyOf":[
+                {"properties":{"op":{"const":"join"}}},
+                {"properties":{"op":{"const":"mirror"},"axis":{"type":"array","minItems":2,"maxItems":2,"description":"Two distinct XY points."}},"required":["axis"]},
+                {"properties":{"op":{"const":"fillet"}},"required":["radius"]},
+                {"properties":{"op":{"const":"chamfer"}},"required":["distance"]}
+             ]},
+            {"properties":{"op":{"enum":["move_insert","move","copy","rotate","scale","delete","offset","set","trim","extend","array","break"]}},
              "oneOf":[{"required":["ref"]},{"required":["handle_hex"]}],
              "anyOf":[
                 {"properties":{"op":{"const":"move_insert"}},"required":["block","delta"]},
@@ -930,6 +943,8 @@ macro_rules! operations_schema {
                 {"properties":{"op":{"const":"set"}}},
                 {"properties":{"op":{"const":"trim"}},"required":["against","pick"]},
                 {"properties":{"op":{"const":"extend"}},"required":["to"]},
+                {"properties":{"op":{"const":"array"}},"required":["rows","cols","spacing"]},
+                {"properties":{"op":{"const":"break"}},"description":"Project at (or from) and optional to onto the interior of a LINE.","oneOf":[{"required":["at"]},{"required":["from"]}]},
                 {"properties":{"op":{"const":"offset"}},"required":["distance","side"]}
              ]}
         ]
@@ -947,10 +962,10 @@ const DRAWING_SCHEMA: &str = concat!(r#"{
         "operations":"#,operations_schema!(),r#",
         "linetypes":{"type":"array","items":{"type":"object","required":["name","pattern"],"description":"pattern: up to 12 signed lengths (dash +, gap -, dot 0)"}},
         "layers":{"type":"array","items":{"type":"object","required":["name","color"],"properties":{"name":{"type":"string"},"color":{"type":"integer","minimum":1,"maximum":255},"lineweight":{"type":["integer","string"],"description":"50 or 0.50mm"},"linetype":{"type":"string"},"plot":{"type":"boolean"}}}},
-        "blocks":{"type":"array","items":{"type":"object","required":["name","entities"],"properties":{"name":{"type":"string"},"entities":{"type":"array","minItems":1,"items":{"type":"object"},"description":"Local primitives relative to [0,0]. No inserts or dimensions."}}}},
+        "blocks":{"type":"array","items":{"type":"object","required":["name","entities"],"properties":{"name":{"type":"string"},"entities":{"type":"array","minItems":1,"items":{"type":"object"},"description":"Local primitives relative to [0,0], dimensions, inserts of earlier static definitions and attdef: tag,at,height,default?,prompt?,rotation_deg?,invisible?."}}}},
         "entities":{"type":"array","minItems":1,"items":{
             "type":"object","required":["type"],
-            "properties":{"type":{"enum":["line","rect","polyline","circle","arc","text","insert","dimension","ellipse","spline","mtext","hatch"]},"layer":{"type":"string","default":"0"}},
+            "properties":{"type":{"enum":["line","rect","polyline","circle","arc","text","insert","dimension","ellipse","spline","mtext","hatch"]},"layer":{"type":"string","default":"0"},"attributes":{"type":"object","additionalProperties":{"type":"string"},"description":"INSERT only: values keyed by declared ATTDEF tags."}},
             "description":"Optional id, layer, color, lineweight, linetype. Model points [x,y] or {snap,of,...} referencing earlier ids. line/rect: from,to. polyline: points,closed?,bulges?. circle: center,radius. arc: center,radius,start_deg,end_deg (CCW). text: at,value,height,rotation_deg?,justify? (MC etc). insert: at,block,scale?,rotation_deg?. dimension: from,to,axis (x or y),offset,style?,text_override?; chain:true with axis or continue_from index inherits start. ellipse: center,major_axis,ratio. spline: degree,control_points. mtext: at,value,height,width,rotation_deg?. hatch: points,holes?,pattern (SOLID or ANSI31),pattern_scale?,pattern_angle?,origin?."
         }}
     }

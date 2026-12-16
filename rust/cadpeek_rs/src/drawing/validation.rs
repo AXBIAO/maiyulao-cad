@@ -6,13 +6,15 @@ fn same_geometry(doc: &CadDocument, read: &CadDocument, a: &EntityType, b: &Enti
     let near = |x: f64, y: f64| (x - y).abs() <= 1e-10 * x.abs().max(y.abs()).max(1.);
     let pt = |x: Vector3, y: Vector3| near(x.x, y.x) && near(x.y, y.y);
     if let (Some(x), Some(y)) = (as_insert(a), as_insert(b)) {
-        return x.block_name == y.block_name
+        return crate::writeback::same_attributes(a, b)
+            && x.block_name == y.block_name
             && pt(x.insert_point, y.insert_point)
             && near(x.rotation, y.rotation)
             && near(x.x_scale(), y.x_scale())
             && near(x.y_scale(), y.y_scale());
     }
     match (a, b) {
+        (AttributeDefinition(_), AttributeDefinition(_)) => crate::writeback::same_attributes(a, b),
         (Ellipse(_), Ellipse(_)) | (Hatch(_), Hatch(_)) | (Spline(_), Spline(_)) => {
             crate::writeback::same_geometry_payload(a, b)
         }

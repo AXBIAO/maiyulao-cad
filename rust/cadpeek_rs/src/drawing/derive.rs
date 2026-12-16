@@ -13,9 +13,42 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
+mod construction;
+
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
+    Break {
+        handle_hex: String,
+        #[serde(alias = "from")]
+        at: Point,
+        to: Option<Point>,
+    },
+    Fillet {
+        #[serde(alias = "refs")]
+        handles: [String; 2],
+        radius: f64,
+        picks: Option<[Point; 2]>,
+    },
+    Chamfer {
+        #[serde(alias = "refs")]
+        handles: [String; 2],
+        distance: f64,
+        distance2: Option<f64>,
+        picks: Option<[Point; 2]>,
+    },
+    Mirror {
+        #[serde(alias = "refs")]
+        handles: Vec<String>,
+        axis: [Point; 2],
+        keep_source: Option<bool>,
+    },
+    Array {
+        handle_hex: String,
+        rows: usize,
+        cols: usize,
+        spacing: Point,
+    },
     Offset {
         handle_hex: String,
         distance: f64,
@@ -39,6 +72,7 @@ enum Command {
     },
     Set {
         handle_hex: String,
+        attributes: Option<super::attributes::Values>,
         layer: Option<String>,
         lineweight: Option<Weight>,
         color: Option<u8>,
@@ -72,7 +106,7 @@ fn replace(doc: &mut CadDocument, h: Handle, mut e: EntityType) -> Result<(), St
 }
 
 fn segment(source: &EntityType, l: Line) -> Result<EntityType, String> {
-    if !l.is_finite() || l.length() == 0. {
+    if !l.is_finite() || !l.length().is_finite() || l.length() == 0. {
         return Err("invalid derived line".into());
     }
     let mut e = source.clone();
@@ -85,29 +119,135 @@ fn segment(source: &EntityType, l: Line) -> Result<EntityType, String> {
 }
 
 fn insert(doc: &mut CadDocument, mut e: EntityType) -> Result<Handle, String> {
+    if crate::text_decode::entity_has_invalid_coords(&e) {
+        return Err("invalid generated coordinates".into());
+    }
     if !e.common().extended_data.is_empty() {
         return Err("cannot duplicate source XDATA".into());
     }
-    e.common_mut().handle = Handle::NULL;
+    if let Some(ins) = crate::expander::as_insert_mut(&mut e) {
+        super::attributes::fresh_identity(doc, ins);
+    } else {
+        e.common_mut().handle = Handle::NULL;
+    }
     doc.add_entity(e).map_err(|e| e.to_string())
+}
+
+fn split(
+    doc: &mut CadDocument,
+    batch: &mut Batch,
+    h: Handle,
+    a: f64,
+    b: f64,
+    result: &mut Value,
+) -> Result<Vec<Handle>, String> {
+    let source = target(doc, h)?;
+    let l = line(source)?;
+    if !(0.0..=1.0).contains(&a) || !(a..=1.0).contains(&b) || (a == 0. && b == 1.) {
+        return Err("invalid split interval".into());
+    }
+    let first = segment(
+        source,
+        if a > 0. {
+            l.subsegment(0.0..a)
+        } else {
+            l.subsegment(b..1.0)
+        },
+    )?;
+    let mut out = vec![h];
+    if a > 0. && b < 1. {
+        batch.reserve(1, 1)?;
+        out.push(insert(doc, segment(source, l.subsegment(b..1.0))?)?);
+    }
+    replace(doc, h, first)?;
+    batch.modified.insert(h);
+    result["removed_length"] = json!((b - a) * l.length());
+    Ok(out)
 }
 
 pub(super) fn apply(
     doc: &mut CadDocument,
     batch: &mut Batch,
     raw: Value,
-) -> Result<(Value, Vec<Handle>), String> {
+) -> Result<(Value, Vec<Handle>, usize), String> {
     let mut result = json!({"op":raw["op"]});
     if let Some(v) = raw.get("handle_hex") {
         result["handle_hex"] = v.clone();
     }
     let cmd: Command = serde_json::from_value(raw).map_err(|e| e.to_string())?;
+    let bevel = match &cmd {
+        Command::Chamfer {
+            distance,
+            distance2,
+            ..
+        } => Some(distance2.unwrap_or(*distance)),
+        _ => None,
+    };
+    let mut existing = 1;
     let handles = match cmd {
+        Command::Array {
+            handle_hex,
+            rows,
+            cols,
+            spacing,
+        } => construction::array(doc, batch, handle(&handle_hex)?, rows, cols, spacing)?,
+        Command::Mirror {
+            handles,
+            axis,
+            keep_source,
+        } => {
+            let keep = keep_source.unwrap_or(true);
+            existing = if keep { 0 } else { handles.len() };
+            let ids = handles
+                .iter()
+                .map(|s| batch.reference(s))
+                .collect::<Result<Vec<_>, _>>()?;
+            result["source_handles"] = json!(ids.iter().copied().map(hex).collect::<Vec<_>>());
+            construction::mirror(doc, batch, ids, axis, keep)?
+        }
+        Command::Break { handle_hex, at, to } => {
+            let h = handle(&handle_hex)?;
+            let l = line(target(doc, h)?)?;
+            let param = |[x, y]: Point| l.nearest(P::new(x, y), 0.).t;
+            let a = param(at);
+            let b = to.map(param).unwrap_or(a);
+            if a <= 0. || a >= 1. || b <= 0. || b >= 1. || (to.is_some() && a == b) {
+                return Err(
+                    "break requires distinct interior projections; omit to for a single cut".into(),
+                );
+            }
+            split(doc, batch, h, a.min(b), a.max(b), &mut result)?
+        }
+        Command::Fillet {
+            handles,
+            radius,
+            picks,
+        }
+        | Command::Chamfer {
+            handles,
+            distance: radius,
+            distance2: _,
+            picks,
+        } => {
+            let ids = [batch.reference(&handles[0])?, batch.reference(&handles[1])?];
+            result["source_handles"] = json!(ids.map(hex));
+            let connector = construction::corner(doc, batch, ids, picks, radius, bevel)?;
+            if let Some(h) = connector {
+                existing = 0;
+                result["new_handle_hex"] = json!(hex(h));
+                vec![h]
+            } else {
+                existing = 2;
+                ids.to_vec()
+            }
+        }
         Command::Offset {
             handle_hex,
             distance,
             side,
         } => {
+            existing = 0;
+            batch.reserve(1, 1)?;
             let source = target(doc, handle(&handle_hex)?)?;
             let l = line(source)?;
             let sign = match side.as_str() {
@@ -150,21 +290,7 @@ pub(super) fn apply(
             }
             let i = cuts.partition_point(|v| *v < t);
             let (a, b) = (cuts[i - 1], cuts[i]);
-            let mut parts = Vec::new();
-            if a > 0. {
-                parts.push(segment(source, l.subsegment(0.0..a))?);
-            }
-            if b < 1. {
-                parts.push(segment(source, l.subsegment(b..1.0))?);
-            }
-            replace(doc, h, parts.remove(0))?;
-            batch.modified.insert(h);
-            let mut out = vec![h];
-            if let Some(second) = parts.pop() {
-                out.push(insert(doc, second)?);
-            }
-            result["removed_length"] = json!((b - a) * l.length());
-            out
+            split(doc, batch, h, a, b, &mut result)?
         }
         Command::Extend {
             handle_hex,
@@ -194,6 +320,8 @@ pub(super) fn apply(
             vec![h]
         }
         Command::Join { handles, tolerance } => {
+            existing = 0;
+            batch.reserve(1, handles.len())?;
             if !(2..=1024).contains(&handles.len()) || tolerance < 0. {
                 return Err("join needs 2..1024 ordered lines and nonnegative tolerance".into());
             }
@@ -279,6 +407,7 @@ pub(super) fn apply(
         }
         Command::Set {
             handle_hex,
+            attributes,
             layer,
             lineweight,
             color,
@@ -290,7 +419,22 @@ pub(super) fn apply(
             to,
         } => {
             let h = handle(&handle_hex)?;
-            if matches!(doc.get_entity(h), Some(EntityType::Dimension(_))) {
+            if let Some(attributes) = attributes {
+                if layer.is_some()
+                    || lineweight.is_some()
+                    || color.is_some()
+                    || linetype.is_some()
+                    || value.is_some()
+                    || text_override.is_some()
+                    || offset.is_some()
+                    || from.is_some()
+                    || to.is_some()
+                {
+                    return Err("set attributes separately from other properties".into());
+                }
+                let next = super::attributes::updated(doc, h, attributes)?;
+                replace(doc, h, next)?;
+            } else if matches!(doc.get_entity(h), Some(EntityType::Dimension(_))) {
                 if layer.is_some()
                     || lineweight.is_some()
                     || color.is_some()
@@ -343,5 +487,5 @@ pub(super) fn apply(
         }
     };
     result["result_handles"] = json!(handles.iter().copied().map(hex).collect::<Vec<_>>());
-    Ok((result, handles))
+    Ok((result, handles, existing))
 }

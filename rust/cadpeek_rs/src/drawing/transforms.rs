@@ -129,6 +129,19 @@ pub(super) fn validate(
     etype: &str,
     block: Option<&str>,
 ) -> Result<(), String> {
+    if cad_kernel::as_insert(e).is_some_and(|ins| ins.has_attributes()) {
+        return Err(
+            "expected a static XY INSERT with exact block name and no attributes or array".into(),
+        );
+    }
+    validate_placement(doc, e, etype, block)
+}
+pub(super) fn validate_placement(
+    doc: &CadDocument,
+    e: &EntityType,
+    etype: &str,
+    block: Option<&str>,
+) -> Result<(), String> {
     let c = e.common();
     if c.owner_handle
         != doc
@@ -150,7 +163,6 @@ pub(super) fn validate(
             || crate::fidelity_ext::is_xref_block(br)
             || doc.is_dynamic_block(br.handle)
             || ins.is_minsert()
-            || ins.has_attributes()
             || ins.normal != Vector3::UNIT_Z
         {
             return Err(

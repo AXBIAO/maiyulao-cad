@@ -169,9 +169,27 @@ fn same_attribute(a: &AttributeEntity, b: &AttributeEntity) -> bool {
         && same_embedded(a.embedded_mtext.as_deref(), b.embedded_mtext.as_deref())
 }
 
-pub(super) fn same_attributes(a: &EntityType, b: &EntityType) -> bool {
+pub(crate) fn same_attributes(a: &EntityType, b: &EntityType) -> bool {
     if let (Some(x), Some(y)) = (cad_kernel::as_insert(a), cad_kernel::as_insert(b)) {
-        return paired(&x.attributes, &y.attributes, same_attribute);
+        // Some DXF producers (including ezdxf) put the layout's handle in
+        // inline ATTRIB code 330. The writer uses the containing INSERT.
+        // Allow only this one-way normalization within the same sequence.
+        return paired(&x.attributes, &y.attributes, |before, after| {
+            if before.common.owner_handle != after.common.owner_handle
+                && !before.common.handle.is_null()
+                && !x.common.owner_handle.is_null()
+                && x.common.handle == y.common.handle
+                && x.common.owner_handle == y.common.owner_handle
+                && before.common.owner_handle == x.common.owner_handle
+                && after.common.owner_handle == x.common.handle
+                && x.seqend_handle == y.seqend_handle
+            {
+                let mut normalized = before.clone();
+                normalized.common.owner_handle = x.common.handle;
+                return same_attribute(&normalized, after);
+            }
+            same_attribute(before, after)
+        });
     }
     match (a, b) {
         (EntityType::AttributeEntity(x), EntityType::AttributeEntity(y)) => same_attribute(x, y),
@@ -516,6 +534,25 @@ mod tests {
         let mut saved = doc.clone();
         saved.get_entity_mut(h).unwrap().common_mut().color = Color::RED;
         check(&doc, &saved, "entity_properties(");
+    }
+
+    #[test]
+    fn inline_attribute_normalization_does_not_allow_reparenting() {
+        let mut ins = Insert::new("Door", Vector3::ZERO);
+        ins.common.handle = Handle::new(20);
+        ins.common.owner_handle = Handle::new(10);
+        ins.seqend_handle = Some(Handle::new(22));
+        let mut attr = AttributeEntity::new("NUMBER".into(), "D1".into());
+        attr.common.handle = Handle::new(21);
+        attr.common.owner_handle = ins.common.owner_handle;
+        ins.attributes.push(attr);
+        let source = EntityType::Insert(ins.clone());
+        ins.attributes[0].common.owner_handle = ins.common.handle;
+        let normalized = EntityType::Insert(ins.clone());
+        assert!(same_attributes(&source, &normalized));
+        assert!(!same_attributes(&normalized, &source));
+        ins.attributes[0].common.owner_handle = Handle::new(23);
+        assert!(!same_attributes(&source, &EntityType::Insert(ins)));
     }
 
     #[test]

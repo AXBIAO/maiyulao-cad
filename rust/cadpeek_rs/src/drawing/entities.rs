@@ -151,25 +151,53 @@ pub(super) fn add_item(
             }
             EntityType::Text(t)
         }
+        Attdef {
+            tag,
+            at,
+            height,
+            default,
+            prompt,
+            rotation_deg,
+            invisible,
+        } => {
+            if owner.is_none() || !valid_name(&tag) || tag.contains(char::is_whitespace) {
+                return Err("attdef requires a block and a nonempty tag without spaces".into());
+            }
+            let prompt = prompt.unwrap_or_else(|| tag.clone());
+            super::properties::check_text(&prompt)?;
+            if !default.is_empty() {
+                super::properties::check_text(&default)?;
+            }
+            let mut def = acadrust::entities::AttributeDefinition::new(tag, prompt, default)
+                .with_position(point(at))
+                .with_height(positive(height, "height")?)
+                .with_rotation_degrees(rotation_deg.rem_euclid(360.));
+            def.set_invisible(invisible);
+            // A left/baseline ATTDEF has only an insertion point (DXF 72=74=0).
+            def.alignment_point = Vector3::ZERO;
+            EntityType::AttributeDefinition(def)
+        }
         Insert {
             block,
+            attributes,
             at,
             rotation_deg,
             scale,
         } => {
-            if owner.is_some() || !valid_name(&block) {
-                return Err(format!("unknown or nested block {block}"));
+            if !valid_name(&block) {
+                return Err(format!("invalid block {block}"));
             }
             let name = &resolve_block_record(doc, &block)
                 .ok_or("unknown block")?
                 .name;
             let scale = positive(scale.unwrap_or(1.), "scale")?;
-            let reference = acadrust::entities::Insert::new(name, point(at))
+            let mut reference = acadrust::entities::Insert::new(name, point(at))
                 .with_uniform_scale(scale)
                 .with_rotation(rotation_deg.rem_euclid(360.).to_radians());
             if reference.x_scale() != scale {
                 return Err("scale is below the CAD writer minimum".into());
             }
+            super::attributes::attach(doc, &mut reference, attributes)?;
             insert_entity(reference)
         }
         Ellipse {
@@ -233,22 +261,17 @@ pub(super) fn add_item(
             to,
             axis,
             offset,
-        } => {
-            if owner.is_some() {
-                return Err("dimensions must be in Model".into());
-            }
-            dimension(
-                doc,
-                from,
-                to,
-                axis,
-                offset,
-                index,
-                &layer,
-                style.as_deref().unwrap_or("Standard"),
-                text_override,
-            )?
-        }
+        } => dimension(
+            doc,
+            from,
+            to,
+            axis,
+            offset,
+            index,
+            &layer,
+            style.as_deref().unwrap_or("Standard"),
+            text_override,
+        )?,
     };
     super::properties::apply(doc, &mut e, item.lineweight, item.color, item.linetype)?;
     e.common_mut().layer = layer;

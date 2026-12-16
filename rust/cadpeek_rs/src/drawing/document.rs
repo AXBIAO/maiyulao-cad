@@ -4,6 +4,7 @@ use super::{
     schema::{Drawing, Item, Shape},
 };
 use acadrust::{CadDocument, Color, DxfVersion, Layer, Vector2};
+use std::collections::{HashMap, HashSet};
 
 pub(super) fn build(d: Drawing) -> Result<(CadDocument, Batch), String> {
     let mut doc = CadDocument::with_version(DxfVersion::AC1027);
@@ -85,6 +86,7 @@ pub(super) fn build(d: Drawing) -> Result<(CadDocument, Batch), String> {
         l.handle = doc.allocate_handle();
         doc.layers.add(l).map_err(|e| e.to_string())?;
     }
+    let mut depths = HashMap::<String, usize>::new();
     for block in d.blocks {
         if !valid_name(&block.name)
             || doc.block_records.contains(&block.name)
@@ -93,14 +95,50 @@ pub(super) fn build(d: Drawing) -> Result<(CadDocument, Batch), String> {
             return Err(format!("invalid, empty or duplicate block {}", block.name));
         }
         let owner = block_record(&mut doc, &block.name, false)?;
-        batch.costs.insert(
-            block.name.to_lowercase(),
-            block.entities.iter().map(weight).sum(),
-        );
+        let mut tags = HashSet::new();
+        let mut depth = 1;
+        let mut cost = 0usize;
+        for item in &block.entities {
+            if let Shape::Attdef { tag, .. } = &item.shape {
+                if !tags.insert(tag.to_uppercase()) {
+                    return Err(format!("duplicate attribute tag {tag}"));
+                }
+            }
+            // Only finished definitions may be referenced. This bounds the
+            // expansion before publication and makes cycles impossible.
+            let units = if let Shape::Insert { block: child, .. } = &item.shape {
+                let key = child.to_lowercase();
+                let child_depth = depths
+                    .get(&key)
+                    .ok_or_else(|| format!("expected earlier block definition {child}"))?;
+                depth = depth.max(1 + child_depth);
+                batch.costs[&key].saturating_add(1)
+            } else {
+                weight(item)
+            };
+            cost = cost.saturating_add(units);
+            if cost > 500_000 || depth > crate::MAX_BLOCK_DEPTH {
+                return Err("nested block exceeds geometry budget or depth".into());
+            }
+        }
+        if !tags.is_empty() {
+            doc.block_records
+                .get_mut(&block.name)
+                .ok_or("missing block")?
+                .flags
+                .has_attributes = true;
+        }
         for (i, item) in block.entities.into_iter().enumerate() {
-            add_item(&mut doc, item, Some(owner), i)
+            let dim = if matches!(item.shape, Shape::Dimension { .. }) {
+                batch.dimension_index(&doc)?
+            } else {
+                0
+            };
+            add_item(&mut doc, item, Some(owner), dim)
                 .map_err(|e| format!("block {} entities[{i}]: {e}", block.name))?;
         }
+        depths.insert(block.name.to_lowercase(), depth);
+        batch.costs.insert(block.name.to_lowercase(), cost);
     }
     for (i, item) in d.entities.into_iter().enumerate() {
         crate::cache_version::check_cancelled()?;

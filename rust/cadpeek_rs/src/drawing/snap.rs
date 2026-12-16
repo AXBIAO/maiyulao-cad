@@ -176,7 +176,7 @@ pub(super) fn points(doc: &CadDocument, batch: &Batch, item: &mut Value) -> Resu
             }
         }
     }
-    for key in ["points", "control_points"] {
+    for key in ["points", "control_points", "axis", "picks"] {
         if let Some(list) = item.get_mut(key).and_then(Value::as_array_mut) {
             for v in list {
                 visit(v, None)?;

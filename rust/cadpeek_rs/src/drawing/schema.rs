@@ -95,8 +95,22 @@ pub(super) enum Shape {
         #[serde(alias = "align")]
         justify: Option<String>,
     },
+    Attdef {
+        tag: String,
+        at: Point,
+        height: f64,
+        #[serde(default, alias = "default_value")]
+        default: String,
+        prompt: Option<String>,
+        #[serde(default)]
+        rotation_deg: f64,
+        #[serde(default)]
+        invisible: bool,
+    },
     Insert {
         block: String,
+        #[serde(default)]
+        attributes: super::attributes::Values,
         at: Point,
         #[serde(default)]
         rotation_deg: f64,
