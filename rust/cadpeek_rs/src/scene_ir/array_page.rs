@@ -43,7 +43,7 @@ fn grid<'a>(ctx: &BuildCtx<'_>, e: &'a EntityType) -> Option<Grid<'a>> {
         return None;
     };
     let child = ctx.doc.get_entity(*id)?;
-    if ins.normal != acadrust::Vector3::UNIT_Z
+    if !cad_kernel::is_ocs_normal_standard_z(ins.normal)
         || ins.block_name.is_empty()
         || ins.common.xdictionary_handle.is_some()
         || ins.common.invisible
@@ -57,8 +57,9 @@ fn grid<'a>(ctx: &BuildCtx<'_>, e: &'a EntityType) -> Option<Grid<'a>> {
         return None;
     }
     let points = ctx.grid_points(ins, br)?;
+    let base_pt = cad_kernel::block_base_point(ctx.doc, &ins.block_name);
     let (corners, clipped) =
-        cad_kernel::expand_insert_corner_cells_se3(ins, br.base_point, None, MAX_MINSERT_DIM);
+        cad_kernel::expand_insert_corner_cells_se3(ins, base_pt, None, MAX_MINSERT_DIM);
     if clipped
         || corners.iter().any(|cell| {
             !cell.mat4.0.iter().all(|v| v.is_finite())
@@ -72,10 +73,10 @@ fn grid<'a>(ctx: &BuildCtx<'_>, e: &'a EntityType) -> Option<Grid<'a>> {
     }
     Some(Grid {
         ins,
-        base: br.base_point,
+        base: base_pt,
         anchor: *points.first()?,
         handle: format!("{:X}", id.value()),
-        count: grid_cells(ins, br.base_point)?.len(),
+        count: grid_cells(ins, base_pt)?.len(),
     })
 }
 

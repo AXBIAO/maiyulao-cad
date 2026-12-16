@@ -331,7 +331,7 @@ pub fn placed_window_cells(
     parent: Mat4,
 ) -> Option<Vec<InsertCellSe3>> {
     let (rows, cols, truncated) = minsert_grid_dims(ins, MAX_MINSERT_DIM);
-    if truncated || ins.normal != Vector3::UNIT_Z || points.is_empty()
+    if truncated || !crate::transform::is_ocs_normal_standard_z(ins.normal) || points.is_empty()
         || parent.0[2] != 0. || parent.0[6] != 0. || !parent.0.iter().all(|v| v.is_finite()) {
         return None;
     }

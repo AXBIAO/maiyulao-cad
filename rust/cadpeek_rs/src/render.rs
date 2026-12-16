@@ -733,11 +733,11 @@ impl PaletteLut {
     }
 }
 
-/// Transform a local CAD text rotation angle by entity OCS mirror (`normal.z < -0.999`)
+/// Transform a local CAD text rotation angle by entity OCS mirror (`normal_z < -1e-12`)
 /// and parent `Mat2D` rotation/reflection.
 #[inline]
 pub(crate) fn effective_text_rot(local_rot: f64, entity_normal_z: f64, mat: &Mat2D) -> f64 {
-    let ocs_rot = if entity_normal_z < -0.999 {
+    let ocs_rot = if entity_normal_z.is_finite() && entity_normal_z < -1e-12 {
         -local_rot
     } else {
         local_rot

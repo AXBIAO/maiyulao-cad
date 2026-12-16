@@ -50,7 +50,7 @@ pub(crate) fn dist_pt_seg(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
 }
 
 pub fn ocs_xy(normal_z: f64, x: f64, y: f64) -> (f64, f64) {
-    if normal_z < -0.999 {
+    if normal_z.is_finite() && normal_z < -1e-12 {
         (-x, y)
     } else {
         (x, y)
@@ -703,7 +703,7 @@ pub fn detect_ucs_deg(
         }
         match e {
             EntityType::Text(t) => {
-                let t_mir = if t.normal.z < -0.999 { -1.0 } else { 1.0 };
+                let t_mir = if cad_kernel::normalized_ocs_z(t.normal) < -0.999 { -1.0 } else { 1.0 };
                 vis_rots.push(
                     (parent_rot_rad + parent_mirror * t_mir * t.rotation)
                         .to_degrees()
@@ -712,7 +712,7 @@ pub fn detect_ucs_deg(
                 );
             }
             EntityType::MText(m) => {
-                let m_mir = if m.normal.z < -0.999 { -1.0 } else { 1.0 };
+                let m_mir = if cad_kernel::normalized_ocs_z(m.normal) < -0.999 { -1.0 } else { 1.0 };
                 vis_rots.push(
                     (parent_rot_rad + parent_mirror * m_mir * m.rotation)
                         .to_degrees()
@@ -721,7 +721,7 @@ pub fn detect_ucs_deg(
                 );
             }
             EntityType::AttributeEntity(a) if !a.flags.invisible => {
-                let a_mir = if a.normal.z < -0.999 { -1.0 } else { 1.0 };
+                let a_mir = if cad_kernel::normalized_ocs_z(a.normal) < -0.999 { -1.0 } else { 1.0 };
                 vis_rots.push(
                     (parent_rot_rad + parent_mirror * a_mir * a.rotation)
                         .to_degrees()
@@ -731,13 +731,13 @@ pub fn detect_ucs_deg(
             }
             other if cad_kernel::is_insert(other) => {
                 let ins = cad_kernel::as_insert(other).unwrap();
-                let ins_mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
+                let ins_mir = if cad_kernel::normalized_ocs_z(ins.normal) < -0.999 { -1.0 } else { 1.0 };
                 let scale_mir = if ins.x_scale() * ins.y_scale() < 0.0 { -1.0 } else { 1.0 };
                 let eff_rot = parent_rot_rad + parent_mirror * ins_mir * ins.rotation;
                 let child_mirror = parent_mirror * ins_mir * scale_mir;
                 for att in &ins.attributes {
                     if !att.flags.invisible {
-                        let a_mir = if att.normal.z < -0.999 { -1.0 } else { 1.0 };
+                        let a_mir = if cad_kernel::normalized_ocs_z(att.normal) < -0.999 { -1.0 } else { 1.0 };
                         vis_rots.push(
                             (parent_rot_rad + parent_mirror * a_mir * att.rotation)
                                 .to_degrees()
@@ -1237,8 +1237,9 @@ pub(crate) fn dimension_bbox_points_2d(
     let bname = base.block_name.trim();
     if !bname.is_empty() {
         if let Some(dbr) = doc.block_records.get(bname) {
-            let ox = base.insertion_point.x - dbr.base_point.x;
-            let oy = base.insertion_point.y - dbr.base_point.y;
+            let dbp = cad_kernel::block_base_point(doc, bname);
+            let ox = base.insertion_point.x - dbp.x;
+            let oy = base.insertion_point.y - dbp.y;
             let shift_x = if ox.is_finite() { ox } else { 0.0 };
             let shift_y = if oy.is_finite() { oy } else { 0.0 };
             for &bh in dbr.entity_handles.iter().take(256) {
@@ -1605,8 +1606,9 @@ pub(crate) fn expand_insert_boxes_rec(
     let Some(br) = cad_kernel::resolve_insert_block(doc, ins) else {
         return;
     };
+    let base_pt = cad_kernel::block_base_point(doc, &ins.block_name);
     let local_mat =
-        crate::transform::Mat4::from_insert_cell(ins, br.base_point, 0, 0, None).to_affine2d();
+        crate::transform::Mat4::from_insert_cell(ins, base_pt, 0, 0, None).to_affine2d();
     let [pa, pb, pc, pd, ptx, pty] = parent_mat;
     let cur = cad_kernel::compose_mat2d(parent_mat, local_mat);
     let xform = |lx: f64, ly: f64| -> (f64, f64) {
@@ -2416,8 +2418,9 @@ pub(crate) fn exact_insert_bbox_mat4(
         }};
     }
 
+    let base_pt = cad_kernel::block_base_point(doc, &ins.block_name);
     let (cells, _) =
-        cad_kernel::expand_insert_cells_se3(ins, br.base_point, None, cad_kernel::MAX_MINSERT_DIM);
+        cad_kernel::expand_insert_cells_se3(ins, base_pt, None, cad_kernel::MAX_MINSERT_DIM);
     for cell in cells {
         let cell_m = parent_mat.mul(&cell.mat4);
         for h in &br.entity_handles {

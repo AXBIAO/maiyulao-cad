@@ -109,17 +109,18 @@ impl Envelope {
             }
             if let Some(ins) = cad_kernel::as_insert(e) {
                 let child = cad_kernel::resolve_insert_block(doc, ins)?;
+                let child_base = cad_kernel::block_base_point(doc, &ins.block_name);
                 let (cells, clamped) = cad_kernel::expand_insert_corner_cells_se3(
                     ins,
-                    child.base_point,
+                    child_base,
                     None,
                     super::MAX_MINSERT_DIM,
                 );
-                if clamped || ins.normal != Vector3::UNIT_Z || ins.block_name.is_empty() {
+                if clamped || !cad_kernel::is_ocs_normal_standard_z(ins.normal) || ins.block_name.is_empty() {
                     return None;
                 }
                 let mut inner = Self::new();
-                inner.add(child.base_point.x, child.base_point.y)?;
+                inner.add(child_base.x, child_base.y)?;
                 inner.block(doc, decode, child, depth + 1, left)?;
                 for cell in cells {
                     let m = cell.mat4;
@@ -176,7 +177,7 @@ impl Envelope {
                     self.add(x, y)?;
                     self.add(u, v)?;
                 }
-                EntityType::LwPolyline(p) if p.normal == Vector3::UNIT_Z => {
+                EntityType::LwPolyline(p) if cad_kernel::is_ocs_normal_standard_z(p.normal) => {
                     *left = left.checked_sub(p.vertices.len())?;
                     for v in &p.vertices {
                         if v.bulge != 0. {
@@ -185,7 +186,7 @@ impl Envelope {
                         self.add(v.location.x, v.location.y)?;
                     }
                 }
-                EntityType::Hatch(h) if h.normal == Vector3::UNIT_Z => {
+                EntityType::Hatch(h) if cad_kernel::is_ocs_normal_standard_z(h.normal) => {
                     for path in &h.paths {
                         *left = left.checked_sub(path.edges.len())?;
                         for edge in &path.edges {
@@ -221,7 +222,7 @@ pub(super) fn points(
     br: &BlockRecord,
     parent: Mat4,
 ) -> Option<Vec<Vector3>> {
-    if ctx.xclip.get(ins).is_some() || ins.normal != Vector3::UNIT_Z {
+    if ctx.xclip.get(ins).is_some() || !cad_kernel::is_ocs_normal_standard_z(ins.normal) {
         return None;
     }
     let mut env = Envelope::new();

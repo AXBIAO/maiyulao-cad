@@ -861,7 +861,7 @@ fn exact_bulge_poly_bbox_world(
     if n == 0 {
         return None;
     }
-    let ocs_mir = normal_z < -0.999;
+    let ocs_mir = normal_z.is_finite() && normal_z < -1e-12;
     let mut xmin = f64::INFINITY;
     let mut ymin = f64::INFINITY;
     let mut xmax = f64::NEG_INFINITY;
@@ -1017,7 +1017,7 @@ fn tessellate_poly_world_with_curvatures(
             .collect();
         return (pts, 0.0, 0.0, Vec::new());
     }
-    let ocs_mir = normal_z < -0.999;
+    let ocs_mir = normal_z.is_finite() && normal_z < -1e-12;
     let segs = if closed { n } else { n - 1 };
     let want_curv = !closed && raw_pts.iter().take(segs).any(|&(_, b)| b != 0.);
     let mut seg_curvatures: Vec<(f64, f64)> = if want_curv {
@@ -3845,10 +3845,11 @@ impl<'a> BuildCtx<'a> {
                     .decode_ctx
                     .extract_attdef_text(self.doc, attdef, font, raw_val);
                 if !txt.is_empty() {
-                    let (ox, oy) = ocs_xy(
-                        attdef.normal.z,
+                    let (ox, oy) = crate::ocs_to_wcs_xy(
+                        attdef.normal,
                         attdef.insertion_point.x,
                         attdef.insertion_point.y,
+                        attdef.insertion_point.z,
                     );
                     let (wx, wy) = mat.apply(ox, oy);
                     let h = attdef.height.abs() * mat.scale_est().max(1e-6);
@@ -3870,7 +3871,7 @@ impl<'a> BuildCtx<'a> {
                             area: 0.0,
                             closed: false,
                             height: h,
-                            rotation_deg: effective_text_rotation_rad(&mat, attdef.normal.z, attdef.rotation).to_degrees(),
+                            rotation_deg: effective_text_rotation_rad(&mat, cad_kernel::normalized_ocs_z(attdef.normal), attdef.rotation).to_degrees(),
                             ..Default::default()
                         },
                         clips,
@@ -3939,7 +3940,12 @@ impl<'a> BuildCtx<'a> {
                 return Some(bbox);
             }
             EntityType::Shape(shp) => {
-                let (ox, oy) = ocs_xy(shp.normal.z, shp.insertion_point.x, shp.insertion_point.y);
+                let (ox, oy) = crate::ocs_to_wcs_xy(
+                    shp.normal,
+                    shp.insertion_point.x,
+                    shp.insertion_point.y,
+                    shp.insertion_point.z,
+                );
                 let (wx, wy) = mat.apply(ox, oy);
                 let sz = shp.size.abs() * mat.scale_est().max(1e-6);
                 let r = (sz * 0.5).max(1e-4);
@@ -4668,7 +4674,7 @@ impl<'a> BuildCtx<'a> {
         if !wx.is_finite() || !wy.is_finite() {
             return None;
         }
-        let rot_rad = effective_text_rotation_rad(mat, t.normal.z, t.rotation);
+        let rot_rad = effective_text_rotation_rad(mat, cad_kernel::normalized_ocs_z(t.normal), t.rotation);
         let h = (t.height.abs() * mat.scale_est()).max(0.0);
         let bbox = crate::text_visual_corners_2d(t, &self.decode_ctx)
             .and_then(|corners| {
@@ -4734,7 +4740,7 @@ impl<'a> BuildCtx<'a> {
         if !wx.is_finite() || !wy.is_finite() {
             return None;
         }
-        let rot_rad = effective_text_rotation_rad(mat, m.normal.z, m.rotation);
+        let rot_rad = effective_text_rotation_rad(mat, cad_kernel::normalized_ocs_z(m.normal), m.rotation);
         let h = (m.height.abs() * mat.scale_est()).max(0.0);
         let _ = AttachmentPoint::MiddleCenter;
         let bbox = crate::mtext_visual_corners_2d(m, &self.decode_ctx)
@@ -4799,7 +4805,7 @@ impl<'a> BuildCtx<'a> {
         if !wx.is_finite() || !wy.is_finite() {
             return None;
         }
-        let rot_rad = effective_text_rotation_rad(mat, att.normal.z, att.rotation);
+        let rot_rad = effective_text_rotation_rad(mat, cad_kernel::normalized_ocs_z(att.normal), att.rotation);
         let h = (att.height.abs() * mat.scale_est()).max(0.0);
         let bbox = crate::attrib_visual_corners_2d(att, &self.decode_ctx)
             .and_then(|corners| {
@@ -4867,7 +4873,7 @@ impl<'a> BuildCtx<'a> {
         if let Some(sample) = crate::extract_dim_scale_sample(self.doc, d, bbox, mat.scale_est()) {
             self.dim_samples.push(sample);
         }
-        let rot_rad = effective_text_rotation_rad(mat, base.normal.z, base.text_rotation);
+        let rot_rad = effective_text_rotation_rad(mat, cad_kernel::normalized_ocs_z(base.normal), base.text_rotation);
         self.push_entity(
             SceneEntity {
                 representation: Representation::Dimension,
@@ -4904,7 +4910,8 @@ impl<'a> BuildCtx<'a> {
         // Use actual local extrema, never display samples. Do not omit
         // a cell that could contribute a drawing-wide diagnostic.
         let mut points = Vec::new();
-        let first = Mat4::from_insert_cell(ins, br.base_point, 0, 0, None);
+        let base_pt = cad_kernel::block_base_point(self.doc, &ins.block_name);
+        let first = Mat4::from_insert_cell(ins, base_pt, 0, 0, None);
         for &id in &br.entity_handles {
             let child = self.doc.get_entity(id)?;
             if child.common().xdictionary_handle.is_some() {
@@ -4945,13 +4952,14 @@ impl<'a> BuildCtx<'a> {
         let points = if parent == Mat4::IDENTITY {
             self.grid_points(ins, br)
         } else { None }.or_else(|| array_bounds::points(self, ins, br, parent))?;
+        let base_pt = cad_kernel::block_base_point(self.doc, &ins.block_name);
         let mut cells = cad_kernel::expander::placed_window_cells(
-            ins, br.base_point, &points, bounds, crate::MAX_SAFE_COORD, parent,
+            ins, base_pt, &points, bounds, crate::MAX_SAFE_COORD, parent,
         )?;
         // Attached attributes live in the parent's coordinates, and are
         // emitted only by cell (0,0), not translated with every copy.
         if !ins.attributes.is_empty() && cells.first().is_none_or(|c| (c.row,c.col) != (0,0)) {
-            cells.insert(0, cad_kernel::InsertCellSe3::new(ins, br.base_point, None, 0, 0));
+            cells.insert(0, cad_kernel::InsertCellSe3::new(ins, base_pt, None, 0, 0));
         }
         if (cells.len() as u64) < total {
             window.pruned.set(true);
@@ -4996,6 +5004,7 @@ impl<'a> BuildCtx<'a> {
             self.skipped(ins.common.handle.value(), "INSERT", space, "unresolved_block");
             return None;
         };
+        let base_pt = cad_kernel::block_base_point(self.doc, &ins.block_name);
         let parent_mat = SceneMat2D::projected(parent);
         let name = ins.block_name.to_ascii_lowercase();
         let matched_xref = self.xrefs.get(&name).copied();
@@ -5003,7 +5012,7 @@ impl<'a> BuildCtx<'a> {
             self.query_cells(ins, br, parent, depth)
         } else { None };
         let (se3_cells, grid_truncated) = selected.map(|v| (v, false)).unwrap_or_else(||
-            cad_kernel::expand_insert_cells_se3(ins, br.base_point, None, MAX_MINSERT_DIM));
+            cad_kernel::expand_insert_cells_se3(ins, base_pt, None, MAX_MINSERT_DIM));
         self.truncated |= grid_truncated;
         if grid_truncated {
             self.skipped(ins.common.handle.value(), "INSERT", space, "array_limit");
@@ -5109,7 +5118,7 @@ impl<'a> BuildCtx<'a> {
                 }
                 next_clips.push(placed);
             }
-            let origin = child_world.transform_point(br.base_point);
+            let origin = child_world.transform_point(base_pt);
             let (wx, wy) = (origin.x, origin.y);
             let mut inst_bb: Option<[f64; 4]> = None;
 

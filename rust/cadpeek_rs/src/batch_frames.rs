@@ -14,7 +14,7 @@ use crate::render::{load_cached_doc, render_file_with_options};
 use crate::{
     build_layer_states, compute_block_bboxes, detect_ucs_deg, entity_is_visible,
     extract_design_notes_rs, extract_title_block_layered_rs, inspect_doc_rs, inspect_impl,
-    load_cad_doc, maybe_trim_heap, ocs_xy, resolve_active_layout, rot_xy, search_file_rs,
+    load_cad_doc, maybe_trim_heap, resolve_active_layout, rot_xy, search_file_rs,
     BBoxDict, DesignNoteBlock, DimItem, GridTableItem, InspectOutput, LayerState, NativeTableItem,
     TextItem, TitleBlockInfo,
 };
@@ -531,7 +531,7 @@ fn block_looks_like_border(
                 let pts: Vec<(f64, f64)> = lp
                     .vertices
                     .iter()
-                    .map(|v| ocs_xy(lp.normal.z, v.location.x, v.location.y))
+                    .map(|v| crate::ocs_to_wcs_xy(lp.normal, v.location.x, v.location.y, lp.elevation))
                     .collect();
                 let mut xmin = f64::INFINITY;
                 let mut ymin = f64::INFINITY;
@@ -1146,7 +1146,7 @@ fn collect_raw_frame_candidates(
                     .vertices
                     .iter()
                     .map(|v| {
-                        let (ox, oy) = ocs_xy(lp.normal.z, v.location.x, v.location.y);
+                        let (ox, oy) = crate::ocs_to_wcs_xy(lp.normal, v.location.x, v.location.y, lp.elevation);
                         apply_r(ox, oy)
                     })
                     .collect();
@@ -1189,7 +1189,7 @@ fn collect_raw_frame_candidates(
                     .vertices
                     .iter()
                     .map(|v| {
-                        let (ox, oy) = ocs_xy(p2.normal.z, v.location.x, v.location.y);
+                        let (ox, oy) = crate::ocs_to_wcs_xy(p2.normal, v.location.x, v.location.y, p2.elevation);
                         apply_r(ox, oy)
                     })
                     .collect();
@@ -1266,11 +1266,7 @@ fn collect_raw_frame_candidates(
                 if !block_looks_like_border(doc, &ins.block_name, local_bb, layer_states, 0) {
                     continue;
                 }
-                let base_pt = doc
-                    .block_records
-                    .get(&ins.block_name)
-                    .map(|br| br.base_point)
-                    .unwrap_or(acadrust::types::Vector3::ZERO);
+                let base_pt = cad_kernel::block_base_point(doc, &ins.block_name);
                 let ins_mat = crate::transform::Mat4::from_insert_cell(ins, base_pt, 0, 0, None);
                 let corners_local = [
                     (local_bb.0, local_bb.1),

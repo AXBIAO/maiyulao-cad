@@ -1643,7 +1643,7 @@ impl<'a> RichBuildCtx<'a> {
             crate::BlockExpandGuard::EmptyName => return skip_block("empty_block_name"),
         }
         let br_opt = self.doc.block_records.get(bname);
-        let base = br_opt.map_or(acadrust::Vector3::ZERO, |br| br.base_point);
+        let base = cad_kernel::block_base_point(self.doc, bname);
         let eff_mat = mat.mul(&Mat4::translation(-base.x, -base.y, -base.z));
         let is_xref_or_empty = br_opt
             .map(|br| br.flags.is_xref || br.flags.is_xref_overlay || br.entity_handles.is_empty())
@@ -2661,7 +2661,7 @@ impl<'a> RichBuildCtx<'a> {
                         if !shown.is_empty() {
                             if let Some((mw_x, mw_y)) = crate::dimension_text_middle_wcs(base) {
                                 let (wx, wy) = mat.apply(mw_x, mw_y);
-                                let trot = effective_text_rot(base.text_rotation, base.normal.z, &mat);
+                                let trot = effective_text_rot(base.text_rotation, cad_kernel::normalized_ocs_z(base.normal), &mat);
                                 let dim_h = if self.doc.header.text_height.is_finite()
                                     && self.doc.header.text_height > 1e-12
                                 {
@@ -2757,7 +2757,7 @@ impl<'a> RichBuildCtx<'a> {
                         }
                     }
                     let base_ch = layout.base_text_height(tb);
-                    let tb_rot = effective_text_rot(layout.rotation_rad, tb.normal.z, &mat);
+                    let tb_rot = effective_text_rot(layout.rotation_rad, cad_kernel::normalized_ocs_z(tb.normal), &mat);
                     for (ri, row) in tb.rows.iter().enumerate() {
                         for (ci, cell) in row.cells.iter().enumerate() {
                             let Some((rx0, ry_top, rx1, ry_bot)) = layout.anchor_rect(ri, ci) else {
@@ -2879,7 +2879,7 @@ impl<'a> RichBuildCtx<'a> {
                     };
                     let (ox, oy) = text_anchor_ocs(t);
                     let (wx, wy) = mat.apply(ox, oy);
-                    let trot = effective_text_rot(t.rotation, t.normal.z, &mat);
+                    let trot = effective_text_rot(t.rotation, cad_kernel::normalized_ocs_z(t.normal), &mat);
                     let (pf, bf) = self.style_font_pair(&t.style);
                     self.primitives.push(RichPrimitive::PositionedText(Box::new(crate::rich_ir::PositionedTextData {
                         text: txt,
@@ -2923,7 +2923,7 @@ impl<'a> RichBuildCtx<'a> {
                     .filter(|dir| dir.x.abs() + dir.y.abs() > 1e-12)
                     .map_or(m.rotation, |dir| dir.y.atan2(dir.x));
                 let (sr, cr) = rotation.sin_cos();
-                let mrot = effective_text_rot(rotation, m.normal.z, &mat);
+                let mrot = effective_text_rot(rotation, cad_kernel::normalized_ocs_z(m.normal), &mat);
                 let (pf, bf) = self.style_font_pair(&m.style);
                 let grp = (layout.runs.len() > 1).then(|| {
                     self.next_label_group = self.next_label_group.wrapping_add(1);
@@ -3009,7 +3009,7 @@ impl<'a> RichBuildCtx<'a> {
                     };
                     let (ox, oy) = crate::ocs_to_wcs_xy(att.normal, pt.x, pt.y, pt.z);
                     let (wx, wy) = mat.apply(ox, oy);
-                    let arot = effective_text_rot(att.rotation, att.normal.z, &mat);
+                    let arot = effective_text_rot(att.rotation, cad_kernel::normalized_ocs_z(att.normal), &mat);
                     let (pf, bf) = self.style_font_pair(&att.text_style);
                     self.primitives.push(RichPrimitive::PositionedText(Box::new(crate::rich_ir::PositionedTextData {
                         text: txt,
@@ -3094,7 +3094,7 @@ impl<'a> RichBuildCtx<'a> {
                     };
                     let (ox, oy) = crate::ocs_to_wcs_xy(attdef.normal, pt.x, pt.y, pt.z);
                     let (wx, wy) = mat.apply(ox, oy);
-                    let arot = effective_text_rot(attdef.rotation, attdef.normal.z, &mat);
+                    let arot = effective_text_rot(attdef.rotation, cad_kernel::normalized_ocs_z(attdef.normal), &mat);
                     let (pf, bf) = self.style_font_pair(&attdef.text_style);
                     self.primitives.push(RichPrimitive::PositionedText(Box::new(crate::rich_ir::PositionedTextData {
                         text: txt,
@@ -3653,7 +3653,7 @@ impl<'a> RichBuildCtx<'a> {
                             linetype_scale_x1000: 1000,
                         });
                         let (wx, wy) = mat.apply(ox, oy);
-                        let arot = effective_text_rot(att.rotation, att.normal.z, &mat);
+                        let arot = effective_text_rot(att.rotation, cad_kernel::normalized_ocs_z(att.normal), &mat);
                         let (pf, bf) = self.style_font_pair(&att.text_style);
                         let a_handle = if att.common.handle.is_null() {
                             None
@@ -3906,7 +3906,7 @@ impl<'a> RichBuildCtx<'a> {
                             anchor_world: [wx, wy],
                             height_world: (sz * mat_scale * 0.7).max(1e-9),
                             width_factor: 0.85,
-                            rotation_rad: effective_text_rot(shp.rotation, shp.normal.z, &mat),
+                            rotation_rad: effective_text_rot(shp.rotation, cad_kernel::normalized_ocs_z(shp.normal), &mat),
                             align_x: 0.5,
                             align_y: 0.5,
                             underlined: false,

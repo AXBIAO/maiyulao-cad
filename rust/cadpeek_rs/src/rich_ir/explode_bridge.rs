@@ -821,15 +821,11 @@ pub fn project_exploded_entity_2d(
             out
         }
         EntityType::Solid(so) => {
-            let to_wcs = if so.normal.length_squared() > 1e-20 {
-                Matrix3::arbitrary_axis(so.normal)
-            } else {
-                Matrix3::identity()
-            };
+            let to_wcs = crate::transform::Mat4::from_ocs_arbitrary_axis(so.normal);
             let corners = so.boundary_corners();
             let pts: Vec<[f64; 2]> = corners
                 .into_iter()
-                .filter_map(|c| project_vec3(cam, to_wcs * c))
+                .filter_map(|c| project_vec3(cam, to_wcs.transform_point(c)))
                 .collect();
             if pts.len() >= 3 {
                 vec![(pts, true)]
