@@ -685,17 +685,26 @@ pub(crate) fn audit_doc_filtered_with_source(
     let mut stack_mats: Vec<(&EntityType, [f64; 6], f64, usize, Option<String>, Vec<String>)> =
         ents.iter().map(|&e| (e, id_mat, 1.0, 0, None, Vec::new())).collect();
     while let Some((e, mat, sc_avg, depth, parent_ly, ancestors)) = stack_mats.pop() {
-        if !entity_is_visible(e, &layer_states) {
+        if e.common().invisible {
             continue;
         }
-        let ly = if e.common().layer == "0" {
-            parent_ly
-                .as_deref()
-                .unwrap_or(&e.common().layer)
-                .to_string()
+        let raw_ly = cad_kernel::effective_child_layer(
+            &e.common().layer,
+            parent_ly.as_deref().unwrap_or(""),
+            depth,
+        );
+        let ly = if raw_ly.is_empty() {
+            "0".to_string()
         } else {
-            e.common().layer.clone()
+            raw_ly.to_string()
         };
+        if !layer_states
+            .get(&ly.to_ascii_lowercase())
+            .map(|ls| ls.visible)
+            .unwrap_or(true)
+        {
+            continue;
+        }
         match e {
             other if cad_kernel::is_insert(other) => {
                 let ins = cad_kernel::as_insert(other).unwrap();
@@ -2239,6 +2248,8 @@ fn hash_insert_attributes(
     doc: &CadDocument,
     decode_ctx: &crate::decode_ctx::DocDecodeCtx,
     ins: &acadrust::entities::Insert,
+    ins_eff_layer: &str,
+    layer_states: &HashMap<String, crate::LayerState>,
     q: impl Fn(f64) -> i64,
 ) -> (String, u64) {
     if ins.attributes.is_empty() {
@@ -2247,12 +2258,23 @@ fn hash_insert_attributes(
     let mut rows: Vec<(String, String, String, i64, i64)> = ins
         .attributes
         .iter()
-        .filter(|a| !a.flags.invisible)
-        .map(|a| {
+        .filter_map(|a| {
+            if a.flags.invisible || a.common.invisible {
+                return None;
+            }
+            let raw_ly = cad_kernel::effective_child_layer(&a.common.layer, ins_eff_layer, 1);
+            let eff_ly = if raw_ly.is_empty() { "0" } else { raw_ly };
+            if !layer_states
+                .get(&eff_ly.to_ascii_lowercase())
+                .map(|ls| ls.visible)
+                .unwrap_or(true)
+            {
+                return None;
+            }
             let tag = decode_ctx.decode_text(&a.tag, "").trim().to_string();
             let val = decode_ctx.extract_attrib_text(doc, a, "").trim().to_string();
             let [ox, oy] = crate::wcs_view::attrib_anchor_wcs_2d(a);
-            (tag, val, a.common.layer.clone(), q(ox), q(oy))
+            Some((tag, val, eff_ly.to_string(), q(ox), q(oy)))
         })
         .collect();
     rows.sort();
@@ -2474,10 +2496,34 @@ fn hash_curve_samples_canonical(
     hash_polyline_canonical_dn(&qpts, closed).1
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy)]
+struct CachedBlockDigest {
+    digest: u64,
+    subtree_inserts: usize,
+}
+
 struct BlockDigests {
-    hashes: HashMap<String, u64>,
+    hashes: HashMap<(String, String), CachedBlockDigest>,
     unresolved_curves: usize,
+    step_budget: usize,
+}
+
+impl Default for BlockDigests {
+    fn default() -> Self {
+        Self {
+            hashes: HashMap::new(),
+            unresolved_curves: 0,
+            step_budget: 65_536,
+        }
+    }
+}
+
+impl BlockDigests {
+    #[inline]
+    fn key(block_name: &str, parent_layer: &str) -> (String, String) {
+        let p = if parent_layer.is_empty() { "0" } else { parent_layer };
+        (block_name.to_ascii_lowercase(), p.to_ascii_lowercase())
+    }
 }
 
 // Compare every normalized Bezier control, not a fixed set of display
@@ -2502,19 +2548,23 @@ fn spline_digest(controls: &crate::curves::SplineControls, q: impl Fn(f64) -> i6
     directed(false).min(directed(true))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn hash_entity_local_content(
     doc: &CadDocument,
     decode_ctx: &crate::decode_ctx::DocDecodeCtx,
     e: &EntityType,
+    eff_layer: &str,
     layer_states: &HashMap<String, crate::LayerState>,
     cache: &mut BlockDigests,
     stack: &mut Vec<String>,
     q_step: f64,
+    max_sub_inserts: &mut usize,
+    incomplete: &mut bool,
 ) -> u64 {
     let q = |v: f64| (v * q_step).round() as i64;
     let mut h = xxhash_rust::xxh3::Xxh3::new();
     hash_str(&mut h, dxftype_name(e));
-    hash_str(&mut h, &e.common().layer);
+    hash_str(&mut h, eff_layer);
     let color = e.common().color;
     let code = color.index().map(i64::from)
         .unwrap_or_else(|| 0x1000000 + i64::from(color.to_true_color_value().unwrap_or_default()));
@@ -2646,16 +2696,20 @@ fn hash_entity_local_content(
         }
         other if cad_kernel::is_insert(other) => {
             let ins = cad_kernel::as_insert(other).unwrap();
-            let sub_h = compute_block_hash_rec(
+            let (sub_h, sub_depth, sub_inc) = compute_block_hash_rec(
                 doc,
                 decode_ctx,
                 &ins.block_name,
+                eff_layer,
                 layer_states,
                 cache,
                 stack,
                 q_step,
             );
-            let (_att_sum, att_h) = hash_insert_attributes(doc, decode_ctx, ins, q);
+            *max_sub_inserts = (*max_sub_inserts).max(1 + sub_depth);
+            *incomplete |= sub_inc;
+            let (_att_sum, att_h) =
+                hash_insert_attributes(doc, decode_ctx, ins, eff_layer, layer_states, q);
             let (eff_block, _) = crate::resolve_effective_block_name_rs(doc, ins);
             let (ox, oy, mir, eff_rot) = insert_ocs_wcs_placement(ins);
             hash_str(&mut h, &decode_ctx.decode_text(&eff_block, ""));
@@ -2803,33 +2857,62 @@ fn compute_block_hash_rec(
     doc: &CadDocument,
     decode_ctx: &crate::decode_ctx::DocDecodeCtx,
     block_name: &str,
+    parent_layer: &str,
     layer_states: &HashMap<String, crate::LayerState>,
     cache: &mut BlockDigests,
     stack: &mut Vec<String>,
     q_step: f64,
-) -> u64 {
-    if let Some(&cached) = cache.hashes.get(block_name) {
-        return cached;
+) -> (u64, usize, bool) {
+    let depth = stack.len();
+    if cad_kernel::check_block_expand(depth, block_name, stack)
+        != cad_kernel::BlockExpandGuard::Allow
+    {
+        return (xxhash_rust::xxh3::Xxh3::new().digest(), 0, true);
     }
-    if stack.len() >= crate::MAX_BLOCK_DEPTH || stack.iter().any(|s| s == block_name) {
-        return xxhash_rust::xxh3::Xxh3::new().digest();
+    let cache_key = BlockDigests::key(block_name, parent_layer);
+    if let Some(&cached) = cache.hashes.get(&cache_key) {
+        if depth.saturating_add(cached.subtree_inserts) < crate::MAX_BLOCK_DEPTH {
+            return (cached.digest, cached.subtree_inserts, false);
+        }
     }
-    let Some(br) = doc.block_records.get(block_name) else {
-        return 0;
+    if cache.step_budget == 0 {
+        return (xxhash_rust::xxh3::Xxh3::new().digest(), 0, true);
+    }
+    cache.step_budget -= 1;
+
+    let Some(br) = cad_kernel::resolve_block_record(doc, block_name) else {
+        return (0, 0, false);
     };
+    let eff_parent = if parent_layer.is_empty() { "0" } else { parent_layer };
     stack.push(block_name.to_string());
+    let child_depth = stack.len();
     let mut item_hashes: Vec<u64> = Vec::with_capacity(br.entity_handles.len());
+    let mut max_sub_inserts = 0usize;
+    let mut incomplete = false;
     for &bh in &br.entity_handles {
         if let Some(be) = doc.get_entity(bh) {
-            if entity_is_visible(be, layer_states) {
+            if be.common().invisible {
+                continue;
+            }
+            let raw_ly =
+                cad_kernel::effective_child_layer(&be.common().layer, eff_parent, child_depth);
+            let eff_ly = if raw_ly.is_empty() { "0" } else { raw_ly };
+            let vis = layer_states
+                .get(&eff_ly.to_ascii_lowercase())
+                .map(|ls| ls.visible)
+                .unwrap_or(true);
+            if vis {
                 item_hashes.push(hash_entity_local_content(
                     doc,
                     decode_ctx,
                     be,
+                    eff_ly,
                     layer_states,
                     cache,
                     stack,
                     q_step,
+                    &mut max_sub_inserts,
+                    &mut incomplete,
                 ));
             }
         }
@@ -2846,8 +2929,16 @@ fn compute_block_hash_rec(
         hash_bytes(&mut h, &ih.to_le_bytes());
     }
     let digest = h.digest();
-    cache.hashes.insert(block_name.to_string(), digest);
-    digest
+    if !incomplete {
+        cache.hashes.insert(
+            cache_key,
+            CachedBlockDigest {
+                digest,
+                subtree_inserts: max_sub_inserts,
+            },
+        );
+    }
+    (digest, max_sub_inserts, incomplete)
 }
 
 fn compute_block_content_hashes_for_ents(
@@ -2862,10 +2953,13 @@ fn compute_block_content_hashes_for_ents(
     for &e in ents {
         if let Some(ins) = cad_kernel::as_insert(e) {
             if entity_is_visible(e, layer_states) {
+                let raw_ly = cad_kernel::effective_child_layer(&ins.common.layer, "", 0);
+                let eff_ly = if raw_ly.is_empty() { "0" } else { raw_ly };
                 compute_block_hash_rec(
                     doc,
                     decode_ctx,
                     &ins.block_name,
+                    eff_ly,
                     layer_states,
                     &mut cache,
                     &mut stack,
@@ -2936,7 +3030,12 @@ fn extract_diff_entities_aligned(
             None => raw_bb,
         };
         let dt = dxftype_name(e);
-        let ly = e.common().layer.clone();
+        let raw_ly = cad_kernel::effective_child_layer(&e.common().layer, "", 0);
+        let ly = if raw_ly.is_empty() {
+            "0".to_string()
+        } else {
+            raw_ly.to_string()
+        };
         let h_hex = format!("{:X}", e.common().handle.value());
         let mut table_hash_opt: Option<u64> = None;
         let txt = match e {
@@ -2946,7 +3045,8 @@ fn extract_diff_entities_aligned(
             other if cad_kernel::is_insert(other) => {
                 let ins = cad_kernel::as_insert(other).unwrap();
                 let bname = decode_ctx.decode_text(&ins.block_name, "");
-                let (att_s, _) = hash_insert_attributes(doc, &decode_ctx, ins, &q);
+                let (att_s, _) =
+                    hash_insert_attributes(doc, &decode_ctx, ins, &ly, &layer_states, &q);
                 if att_s.is_empty() {
                     bname
                 } else {
@@ -3157,8 +3257,13 @@ fn extract_diff_entities_aligned(
                 let ins = cad_kernel::as_insert(other).unwrap();
                 let (ox, oy, mir, eff_rot) = insert_ocs_wcs_placement(ins);
                 let (rx, ry) = apply_r(ox, oy);
-                let blk_h = blk_hashes.hashes.get(&ins.block_name).copied().unwrap_or(0);
-                let (_att_s, att_h) = hash_insert_attributes(doc, &decode_ctx, ins, q);
+                let blk_h = blk_hashes
+                    .hashes
+                    .get(&BlockDigests::key(&ins.block_name, &ly))
+                    .map(|c| c.digest)
+                    .unwrap_or(0);
+                let (_att_s, att_h) =
+                    hash_insert_attributes(doc, &decode_ctx, ins, &ly, &layer_states, q);
                 let (eff_block, _) = crate::resolve_effective_block_name_rs(doc, ins);
                 let eff_name = decode_ctx.decode_text(&eff_block, "");
                 let rot_deg = (eff_rot + align_rot).to_degrees().rem_euclid(360.0);

@@ -878,7 +878,7 @@ fn collect_prepared_xref_insert_boxes(
                 } => {
                     if !next_clips.is_empty() || node.xclip_index.get(sub_ins).is_some() {
                         let mut budget = 2048usize;
-                        let mut visiting = HashSet::new();
+                        let mut stack = Vec::new();
                         match crate::geometry_core::exact_insert_bbox_mat4_with_clips(
                             &node.xref.doc,
                             sub_ins,
@@ -886,7 +886,7 @@ fn collect_prepared_xref_insert_boxes(
                             Some(&node.eff_layer_states),
                             Some(&node.xclip_index),
                             &next_clips,
-                            &mut visiting,
+                            &mut stack,
                             &mut budget,
                             depth + 1,
                         ) {
@@ -2003,7 +2003,7 @@ impl<'a> RichBuildCtx<'a> {
             }
             crate::BlockExpandGuard::EmptyName => return skip_block("empty_block_name"),
         }
-        let br_opt = self.doc.block_records.get(bname);
+        let br_opt = cad_kernel::resolve_block_record(self.doc, bname);
         let base = cad_kernel::block_base_point(self.doc, bname);
         let eff_mat = mat.mul(&Mat4::translation(-base.x, -base.y, -base.z));
         let is_xref_or_empty = br_opt
@@ -2170,10 +2170,6 @@ impl<'a> RichBuildCtx<'a> {
         depth: usize,
         stack: &mut Vec<String>,
     ) {
-        if depth > crate::MAX_BLOCK_DEPTH {
-            self.depth_truncated_count += 1;
-            return self.skip_entity(e, "block_depth");
-        }
         let c = e.common();
         if c.invisible {
             return self.skip_entity(e, "entity_hidden");
@@ -3001,7 +2997,7 @@ impl<'a> RichBuildCtx<'a> {
                                 &lt_name,
                                 eff_layer,
                                 clip_id,
-                                depth + 1,
+                                depth,
                                 stack,
                             );
                         }

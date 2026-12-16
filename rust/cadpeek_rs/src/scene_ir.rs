@@ -486,20 +486,31 @@ pub fn build_normalized_layer_table(doc: &CadDocument) -> LayerTable {
     LayerTable::from_doc(doc)
 }
 
-/// Resolve an entity's effective layer: entities on layer `"0"` (or empty) inherit `parent_layer`.
-pub fn resolve_effective_layer(ent_layer: &str, parent_layer: Option<&str>) -> String {
-    if ent_layer == "0" || ent_layer.is_empty() {
-        if let Some(parent) = parent_layer {
-            if !parent.is_empty() {
-                return parent.to_string();
-            }
-        }
-    }
-    if ent_layer.is_empty() {
+/// Resolve an entity's effective layer at explicit block recursion `depth` via canonical
+/// `cad_kernel::effective_child_layer` (falling back to `"0"` when the resolved layer name is empty).
+#[inline]
+pub fn resolve_effective_layer_at_depth(
+    ent_layer: &str,
+    parent_layer: Option<&str>,
+    depth: usize,
+) -> String {
+    let resolved = cad_kernel::effective_child_layer(
+        ent_layer,
+        parent_layer.unwrap_or(""),
+        depth,
+    );
+    if resolved.is_empty() {
         "0".to_string()
     } else {
-        ent_layer.to_string()
+        resolved.to_string()
     }
+}
+
+/// Resolve an entity's effective layer: entities on layer `"0"` (or empty) inside a block
+/// (`parent_layer.is_some()`) inherit `parent_layer` via `cad_kernel::effective_child_layer`.
+#[inline]
+pub fn resolve_effective_layer(ent_layer: &str, parent_layer: Option<&str>) -> String {
+    resolve_effective_layer_at_depth(ent_layer, parent_layer, usize::from(parent_layer.is_some()))
 }
 
 /// Build a case-insensitive (lowercased) `VPFROZEN` layer set from a `Viewport`.
@@ -3563,9 +3574,10 @@ impl<'a> BuildCtx<'a> {
         if c.invisible {
             return skip("entity_hidden");
         }
-        let inherited_parent =
-            (c.layer.is_empty() || c.layer == "0") && parent_layer.is_some_and(|p| !p.is_empty());
-        let eff_layer = resolve_effective_layer(&c.layer, parent_layer);
+        let eff_layer = resolve_effective_layer_at_depth(&c.layer, parent_layer, depth);
+        let inherited_parent = depth > 0
+            && (c.layer.is_empty() || c.layer == "0")
+            && parent_layer.is_some_and(|p| !p.is_empty());
         if !inherited_parent {
             if let Some(reason) = self.layers.hidden_reason(&eff_layer, vp_frozen) {
                 return skip(reason);
@@ -5517,7 +5529,8 @@ impl<'a> BuildCtx<'a> {
             if r == 0 && c == 0 {
                 for att in &ins.attributes {
                     let att_inherited = att.common.layer.is_empty() || att.common.layer == "0";
-                    let a_layer = resolve_effective_layer(&att.common.layer, Some(eff_layer));
+                    let a_layer =
+                        resolve_effective_layer_at_depth(&att.common.layer, Some(eff_layer), depth + 1);
                     let reason = if att.flags.invisible || att.common.invisible {
                         Some("attribute_hidden")
                     } else if att_inherited {
