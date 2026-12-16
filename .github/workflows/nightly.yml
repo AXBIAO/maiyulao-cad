@@ -25,6 +25,16 @@ jobs:
           .venv/bin/pip install --upgrade pip maturin pytest ezdxf pymupdf Pillow numpy 'shapely>=2' 'networkx>=3' scipy
           VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release
           cd rust/cadpeek_rs && cargo build --release --no-default-features --features cli --bin maiyulao-cad
+      - name: Check 1008 paired geometry cases
+        timeout-minutes: 20
+        run: .venv/bin/python scripts/eval/geometry_oracle.py --out verification/geometry
+      - name: Retain geometry measurements and failed reproducers
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: geometry-oracle
+          path: verification/geometry
+          if-no-files-found: warn
       - name: Run L1-L3 eval gates
         run: .venv/bin/python scripts/eval/ci_gate.py
       - name: Optional L4 ODA oracle on public 15 DWGs (when ODA_APPIMAGE_URL secret is configured)

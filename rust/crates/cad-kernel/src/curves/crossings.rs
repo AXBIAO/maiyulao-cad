@@ -3,7 +3,8 @@ use super::{lerp_parameter, SplineSpan};
 use crate::transform::ProjectedArc;
 use kurbo::{
     common::{GAUSS_LEGENDRE_COEFFS_16, GAUSS_LEGENDRE_COEFFS_32},
-    Affine, CubicBez, ParamCurve, ParamCurveArclen, ParamCurveArea, ParamCurveDeriv, Point,
+    Affine, CubicBez, ParamCurve, ParamCurveArclen, ParamCurveArea, ParamCurveDeriv, PathSeg,
+    Point,
 };
 use polycool::Poly;
 use std::f64::consts::{PI, TAU};
@@ -79,6 +80,75 @@ fn rational_piece(num: CubicBez, den: CubicBez, a: f64, b: f64) -> Option<(f64, 
 }
 
 impl SplineSpan {
+    /// Two interior transverse crossings bounding a convex lens. In the
+    /// affine basis of B(u) = b0 + v*u + w*u^2, A(t) has coordinates
+    /// (X(t), Y(t)); its intersections satisfy X(t)^2 - Y(t) = 0.
+    pub fn quadratic_lens(&self, other: &Self) -> Option<[([f64; 2], [f64; 2]); 2]> {
+        let (PathSeg::Quad(a), PathSeg::Quad(b)) = (self.polynomial()?, other.polynomial()?) else {
+            return None;
+        };
+        let v = (b.p1 - b.p0) * 2.;
+        let w = (b.p2 - b.p1) - (b.p1 - b.p0);
+        let det = v.cross(w);
+        let scale = v.hypot().max(w.hypot());
+        let coord = [a.p0, a.p1, a.p2, b.p0, b.p1, b.p2]
+            .iter()
+            .map(|p| p.x.abs().max(p.y.abs()))
+            .fold(scale, f64::max);
+        let eps = 128. * f64::EPSILON * coord;
+        let error = eps * scale / det.abs();
+        if !error.is_finite() || error >= 1e-7 {
+            return None;
+        }
+        let coeff = [
+            a.p0 - b.p0,
+            (a.p1 - a.p0) * 2.,
+            (a.p2 - a.p1) - (a.p1 - a.p0),
+        ];
+        let [x, y, z] = coeff.map(|p| p.cross(w) / det);
+        let [l, m, n] = coeff.map(|p| v.cross(p) / det);
+        let poly = Poly::new([
+            x * x - l,
+            2. * x * y - m,
+            y * y + 2. * x * z - n,
+            2. * y * z,
+            z * z,
+        ]);
+        let tol = 32. * f64::EPSILON;
+        if !poly.is_finite()
+            || poly
+                .deriv()
+                .roots_between(0., 1., tol)
+                .iter()
+                .any(|&t| poly.eval(t).abs() <= error)
+        {
+            return None;
+        }
+        let mut hits = Vec::new();
+        for &t in poly.roots_between(0., 1., tol).iter() {
+            let u = x + t * (y + t * z);
+            if !(0. < t && t < 1. && 0. < u && u < 1.) || poly.deriv().eval(t).abs() <= error.sqrt()
+            {
+                return None;
+            }
+            let p = a.eval(t);
+            let q = b.eval(u);
+            if !p.is_finite() || !q.is_finite() || p.distance(q) > eps {
+                return None;
+            }
+            hits.push(([t, u], [p.x, p.y]));
+        }
+        let [first, last] = hits.as_slice() else {
+            return None;
+        };
+        let start = a.eval(first.0[0]);
+        let chord = a.eval(last.0[0]) - start;
+        let side = |p: Point| chord.cross(p - start);
+        let sa = side(a.eval((first.0[0] + last.0[0]) / 2.));
+        let sb = side(b.eval((first.0[1] + last.0[1]) / 2.));
+        (sa * sb < 0. && sa.abs().min(sb.abs()) > eps * chord.hypot()).then_some([*first, *last])
+    }
+
     /// End point, signed area relative to the chord, and length. Integrate
     /// near the start point to keep large drawing offsets out of Green's sum.
     pub fn measure_piece(&self, a: f64, b: f64) -> Option<([f64; 2], f64, f64)> {

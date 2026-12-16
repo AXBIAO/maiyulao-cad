@@ -42,6 +42,8 @@ SUITES = {
         "tests/test_architecture_governance.py::test_a4_layer_jobs_match_isolated_input_and_skip_unused_work",
     ],
     "independent": [
+        "tests/test_spline_conservation.py",
+        "tests/test_spline_branches.py",
         "scripts/eval/source_loss_checks.py::test_world_projection",
         "scripts/eval/source_loss_checks.py::test_nested_planar_block",
         "scripts/eval/source_loss_checks.py::test_strict_reference_accounts_for_visibility_and_strokes",

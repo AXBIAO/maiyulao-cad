@@ -20,6 +20,10 @@ use acadrust::entities::Spline;
 use acadrust::types::Vector3;
 
 mod crossings;
+mod branches;
+pub use branches::CommonProjection;
+mod graph;
+pub use graph::SplineContact;
 mod prepared;
 pub use prepared::SplinePlans;
 mod sections;
@@ -30,6 +34,7 @@ use kurbo::{
     CubicBez, Line, ParamCurve, ParamCurveArclen, ParamCurveExtrema, ParamCurveNearest, PathEl,
     PathSeg, Point, QuadBez, Shape,
 };
+use polycool::Poly;
 
 const MAX_POINTS: usize = 131_072;
 const MAX_DEGREE: usize = 16;
@@ -288,7 +293,9 @@ impl SplineTrace {
                                 0.
                             } else {
                                 let t = piece.nearest(prev, 1e-12).t;
-                                if near_end && t == 1.0 {
+                                // Equal coordinates inside this monotone
+                                // extrema interval cannot form another chord.
+                                if near_end && (prev == p || t == 1.0) {
                                     return;
                                 }
                                 lerp_parameter(range.start, range.end, t)
@@ -355,6 +362,16 @@ impl SplineTrace {
             && polygon_xy - chord_xy <= limit.max(polygon_xy * 1e-6)
         {
             self.parts.last_mut().unwrap().length_xy += (polygon_xy + chord_xy) * 0.5;
+            // Flat enough for length does not imply containment in the
+            // endpoint box. Keep extrema in both the display and scene walk.
+            if !self.metric_only && (3..=4).contains(&controls.len())
+                && controls[1..controls.len()-1].iter().any(|p| {
+                    p.0.x < a.x.min(b.x) || p.0.x > a.x.max(b.x)
+                        || p.0.y < a.y.min(b.y) || p.0.y > a.y.max(b.y)
+                })
+            {
+                self.rational_extrema(controls, range)?;
+            }
             return self.append(b, range[1], false);
         }
         if depth == MAX_DEPTH {
@@ -373,6 +390,49 @@ impl SplineTrace {
         let mid = (range[0] + range[1]) * 0.5;
         self.rational(&left[..n], depth + 1, allowance * 0.5, [range[0], mid])?;
         self.rational(&right[..n], depth + 1, allowance * 0.5, [mid, range[1]])
+    }
+
+    fn rational_extrema(&mut self, controls: &[Weighted], [lo, hi]: [f64; 2]) -> CurveResult<()> {
+        let scale = controls.iter().map(|p| p.1).fold(0., f64::max);
+        let power = |f: fn(Vector3) -> f64| {
+            let base = f(controls[0].0);
+            let value = |i: usize| (f(controls[i].0) - base) * (controls[i].1 / scale);
+            bezier_power(controls.len(), value)
+        };
+        let w = bezier_power(controls.len(), |i| controls[i].1 / scale);
+        let mut roots = Vec::new();
+        for n in [power(|p| p.x), power(|p| p.y)] {
+            // For N/W, the numerator of the derivative is N'W - NW'.
+            // The two degree-five terms cancel identically.
+            let mut coeff = [0.; 5];
+            for i in 1..4 {
+                for j in 0..i {
+                    coeff[i+j-1] += (i-j) as f64 * (n[i]*w[j] - w[i]*n[j]);
+                }
+            }
+            let poly = Poly::new(coeff);
+            if poly.is_finite() && poly.max_abs_coefficient() > 0. {
+                roots.extend(poly.roots_between(0., 1., 16. * f64::EPSILON));
+            }
+        }
+        roots.sort_by(f64::total_cmp);
+        let mut prev = lo;
+        for t in roots {
+            let u = lerp_parameter(lo, hi, t);
+            if !(prev < u && u < hi) {
+                continue;
+            }
+            let mut net = [Weighted::default(); 4];
+            net[..controls.len()].copy_from_slice(controls);
+            for k in (1..controls.len()).rev() {
+                for i in 0..k {
+                    net[i] = net[i].blend(net[i+1], t)?;
+                }
+            }
+            self.append(net[0].0, u, false)?;
+            prev = u;
+        }
+        Ok(())
     }
 
     fn bezier(
@@ -472,6 +532,16 @@ impl SplineTrace {
             // A flat point list cannot represent pen-up moves.
             Vec::new()
         }
+    }
+}
+
+fn bezier_power(n: usize, f: impl Fn(usize) -> f64) -> [f64; 4] {
+    let (a, b, c) = (f(0), f(1), f(2));
+    let (ab, bc) = (b-a, c-b);
+    if n == 3 {
+        [a, 2.*ab, bc-ab, 0.]
+    } else {
+        [a, 3.*ab, 3.*(bc-ab), (f(3)-c) - 2.*bc + ab]
     }
 }
 

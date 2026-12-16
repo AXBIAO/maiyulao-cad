@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod bracket;
 mod line_contacts;
+mod lenses;
 pub(super) use line_contacts::{line_contacts, split_at_contacts};
 
 type Chord = [usize; 2];
@@ -141,7 +142,7 @@ impl SamplingBudget {
         let part = parts.get(vertex).ok_or("missing_polyline_slot")?;
         let arc = match *part {
             super::PolyCurveSeg::Line(..) => None,
-            super::PolyCurveSeg::Arc(a) => {
+            super::PolyCurveSeg::Arc(a) | super::PolyCurveSeg::Shallow(a, _) => {
                 let n = super::open_poly_steps(part);
                 let start = self.ends[vertex] - n;
                 Some(super::arc_sample_interval(a, chord - start, n))

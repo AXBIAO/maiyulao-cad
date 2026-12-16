@@ -4575,6 +4575,9 @@ fn run() -> Result<(), String> {
                     res.removed,
                     res.modified
                 );
+                if let Some(ref doc) = res.document_changes {
+                    println!("Document: $INSUNITS {} -> {}", doc.insunits.from, doc.insunits.to);
+                }
                 if let Some(ref al) = res.alignment {
                     println!(
                         "Alignment [{}]: applied={}, scale={:.4}, rot={:.2}deg, trans=({:.2}, {:.2}), inliers={}/{}, rms={:.4}",

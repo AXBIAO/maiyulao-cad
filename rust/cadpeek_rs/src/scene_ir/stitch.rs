@@ -5,6 +5,7 @@ use super::{
     snap_open_segments_with_tol_local, OpenSeg, PolyCurveSeg, StitchedCycleLocal,
 };
 use rayon::prelude::*;
+use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, HashSet};
 
 #[derive(Default)]
@@ -24,6 +25,26 @@ enum LayerJob {
     Whole,
     Reuse(String),
     Isolated(String),
+}
+
+// A collection of already closed walks has no dangling endpoint
+// to repair. Count ends before snapping; nearby distinct rings are common.
+fn closed_walks(segs: &[&OpenSeg], comp: &[usize]) -> bool {
+    if comp.len() < 3 || comp.iter().any(|&i| segs[i].is_approx) {
+        return false;
+    }
+    let bits = |x: f64| if x == 0. { 0 } else { x.to_bits() };
+    let mut degree = FxHashMap::default();
+    for &i in comp {
+        for (x, y) in [segs[i].a, segs[i].b] {
+            let count = degree.entry((bits(x), bits(y))).or_insert(0u8);
+            *count += 1;
+            if *count > 2 {
+                return false;
+            }
+        }
+    }
+    degree.len() == comp.len()
 }
 
 fn components(segs: &[&OpenSeg], indices: &[usize], min_margin: f64) -> Vec<Vec<usize>> {
@@ -129,6 +150,27 @@ pub(super) struct Skips {
     pub retain: bool,
 }
 
+// Select source rows before chord connectivity can lose a narrow face.
+// Only participating splines count, never a frame or text in the same box.
+fn spline_groups(scene: &super::NormalizedScene, segs: &[&OpenSeg]) -> Vec<Vec<usize>> {
+    let mut rows = segs.iter().filter(|s| s.is_approx)
+        .filter_map(|s| s.origin.map(|src| src.chord[0])).collect::<Vec<_>>();
+    rows.dedup();
+    rows.retain(|&i| scene.entities.get(i).is_some_and(|e| e.spline_map.is_some()));
+    rows.sort_unstable();
+    rows.dedup();
+    let mut groups = partition_by_bounds(rows.len(), 0., |i| scene.entities[rows[i]].bbox);
+    groups.retain(|g| g.len() > 1 || scene.entities[rows[g[0]]].spline_map.as_ref()
+        .is_some_and(|map| matches!(map.spans.as_slice(), [s] if s.cubic_loop().is_some())));
+    for group in &mut groups {
+        for i in group.iter_mut() {
+            *i = rows[*i];
+        }
+        group.sort_unstable();
+    }
+    groups
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn stitch(
     scene: &super::NormalizedScene,
@@ -150,11 +192,25 @@ pub(super) fn stitch(
                 && (s.b.0 - s.a.0).hypot(s.b.1 - s.a.1) > 0.0
         })
         .collect();
-    if finite_segs.len() < 3 {
-        return SpaceOpenStitchSummary {
-            processed: finite_segs.len(),
-            ..Default::default()
-        };
+    let groups = spline_groups(scene, &finite_segs);
+    let mut summary = SpaceOpenStitchSummary::default();
+    // An empty sampled graph does not prove disjointness or tangency.
+    // Preserve this evidence even if the solver declines the whole group.
+    summary.used_approx = !groups.is_empty();
+    if per_layer {
+        for group in &groups {
+            let mut seen = HashSet::new();
+            for &row in group {
+                let key = scene.entities[row].layer.to_ascii_lowercase();
+                if group.len() == 1 || !seen.insert(key.clone()) {
+                    summary.approximate_layers.insert(key);
+                }
+            }
+        }
+    }
+    if finite_segs.len() < 3 && groups.is_empty() {
+        summary.processed = finite_segs.len();
+        return summary;
     }
     let margin = gap_tol_opt
         .filter(|gt| gt.is_finite() && *gt > 0.0)
@@ -167,7 +223,7 @@ pub(super) fn stitch(
     let mut radial = std::collections::BTreeSet::new();
     let mut replacements = if !line_faces && skips.is_none()
         && !gap_tol_opt.is_some_and(|g| g > 0.) {
-        let mut parts = super::spline_nodes::line_contacts(scene, &finite_segs);
+        let mut parts = super::spline_nodes::line_contacts(scene, &finite_segs, &groups);
         super::curve_nodes::recover_lenses(scene, &finite_segs, &mut parts, &mut radial);
         parts
     } else {
@@ -231,7 +287,18 @@ pub(super) fn stitch(
                 layer_job,
             };
         }
-        let open_eps_len = super::local_length_tolerance(cluster_diag);
+        let drafting = super::local_length_tolerance(cluster_diag);
+        // A user-specified ceiling also applies to implicit endpoint clustering,
+        // not just the subsequent repair pass. Keep a local roundoff floor.
+        let open_eps_len = gap_tol_opt.map_or_else(|| {
+            if !line_faces && closed_walks(&finite_segs, &comp) {
+                super::local_roundoff(drafting)
+            } else {
+                drafting
+            }
+        }, |gap| {
+            drafting.min(gap * scale).max(super::local_roundoff(drafting))
+        });
         let open_eps_area = open_eps_len * open_eps_len;
         let snap_tol_space = open_eps_len;
         let min_length = if line_faces {
@@ -245,6 +312,15 @@ pub(super) fn stitch(
             .map(|&si| finite_segs[si])
             .filter(|s| {
                 let len = (s.b.0 - s.a.0).hypot(s.b.1 - s.a.1);
+                // A returning cubic can have nearly coincident X and Y
+                // extrema. Dropping that integrated chord opens the loop
+                // before the protected-node policy has a chance to run.
+                if len <= min_length && s.is_approx && s.exact_len > 0.
+                    && s.origin.is_some_and(|o| radial_keys.contains(&o.chord)
+                        && scene.entities[o.chord[0]].spline_map.is_some())
+                {
+                    return len > super::local_roundoff(drafting);
+                }
                 if len <= min_length {
                     if let (Some(log), Some(src)) = (skips, s.origin) {
                         log.log.lock().unwrap_or_else(|e| e.into_inner()).push((src, len, min_length));
@@ -304,6 +380,16 @@ pub(super) fn stitch(
         } else {
             super::FacePolicy::measurement()
         };
+        // A chain on one analytic support failed the full-turn test above.
+        // Do not let the fallback chord graph bridge that same gap implicitly.
+        if gap_tol_opt.is_none() && seg_slice.first().and_then(|s| s.src_arc).is_some_and(|a| {
+            a.crossing_frame().is_some_and(|(_, scale)| seg_slice.iter().all(|s| {
+                s.src_arc.is_some_and(|b| super::arc_overlap::same_conic(a, b, scale))
+            }))
+        }) {
+            policy.strict_cluster = true;
+            policy.strict_split = true;
+        }
         if skips.is_none() && !gap_tol_opt.is_some_and(|gap| gap > 0.) {
             match super::polygonize::source_plane(scene, seg_slice) {
                 height @ (Ok(_) | Err("different_planes" | "non_horizontal")) => {
@@ -313,21 +399,33 @@ pub(super) fn stitch(
                     "edges"=>seg_slice.len(), "reason"=>reason),
             }
         }
+        let spline_only = !replacements.is_empty() && seg_slice.iter().all(|s|
+            s.origin.is_some_and(|o| scene.entities[o.chord[0]].spline_map.is_some()));
         let precision = if replacements.is_empty() { None } else {
             let keys: std::collections::BTreeSet<_> = seg_slice.iter()
                 .filter(|s| s.is_approx && s.exact_len > 0. && s.src_arc.is_none())
                 .filter_map(|s| s.origin.map(|o| o.chord))
                 .filter(|key| previous_precision || radial_keys.contains(key)).collect();
+            // The two sides of a recovered lens already share one node.
+            // A fraction of the drawing gap can still collapse its interior.
+            let local_tol = if spline_only {
+                super::local_roundoff(drafting).min(open_eps_len)
+            } else {
+                open_eps_len * 1e-5
+            };
             (!keys.is_empty()).then(|| super::spline_nodes::Precision {
-                keys, already_noded: false, tol: (open_eps_len * 1e-5).max(
+                keys, already_noded: false, tol: local_tol.max(
                     64. * f64::EPSILON * cluster_ox.abs().max(cluster_oy.abs())),
             })
         };
         // In a radially aligned strip the separation can be smaller than
         // the snap tolerance of the entire connected component.
         let open_eps_area = if let Some(ref p) = precision {
-            if seg_slice.iter().all(|s| p.contains(s) || s.src_arc.is_some()) && seg_slice.iter().any(|s| p.contains(s) && s.origin.is_some_and(|o|
-                scene.entities[o.chord[0]].projected_arc.is_some())) {
+            let radial = seg_slice.iter().all(|s| p.contains(s) || s.src_arc.is_some()) && seg_slice.iter().any(|s| p.contains(s) && s.origin.is_some_and(|o|
+                scene.entities[o.chord[0]].projected_arc.is_some()));
+            // Verified spline crossings can delimit a lens smaller than
+            // the square of the component's drafting gap.
+            if radial || spline_only {
                 p.tol.powi(2).min(open_eps_area)
             } else { open_eps_area }
         } else { open_eps_area };
@@ -353,7 +451,17 @@ pub(super) fn stitch(
             && (seg_slice.iter().any(|s| s.is_approx)
                 || stitched_local.iter().any(|c| c.used_approx));
         let is_pure_cluster = matches!(layer_job, LayerJob::Reuse(_));
+        // A shared subdivision ID is local to this space and layer job.
+        // Only unmoved faces made entirely of integrated spline pieces
+        // qualify, never independent closed contours in the same bbox.
+        let partition = precision.as_ref().filter(|_| spline_only);
         for cyc in &mut stitched_local {
+            if cyc.exact_area.is_some() && cyc.origins.cluster.is_none()
+                && cyc.origins.edges.len() == cyc.pts.len()
+                && partition.is_some_and(|p| cyc.origins.edges.iter().all(|(_, s)| p.keys.contains(&s.chord)))
+            {
+                cyc.origins.spline_partition = Some(comp[0]);
+            }
             cyc.reuse_for_layer = is_pure_cluster;
             if line_faces {
                 cyc.line_resolution = min_length;
@@ -370,6 +478,14 @@ pub(super) fn stitch(
                             p0[1] += cluster_oy;
                             p1[0] += cluster_ox;
                             p1[1] += cluster_oy;
+                        }
+                        PolyCurveSeg::Shallow(arc, ends) => {
+                            arc.center.0 += cluster_ox;
+                            arc.center.1 += cluster_oy;
+                            for p in ends {
+                                p[0] += cluster_ox;
+                                p[1] += cluster_oy;
+                            }
                         }
                         PolyCurveSeg::Arc(arc) => {
                             arc.center.0 += cluster_ox;
@@ -397,7 +513,6 @@ pub(super) fn stitch(
             cluster_jobs.into_iter().map(run_cluster).collect()
         };
 
-    let mut summary = SpaceOpenStitchSummary::default();
     let mut seen_reasons = HashSet::new();
     for res in cluster_results {
         for reason in res.reasons {

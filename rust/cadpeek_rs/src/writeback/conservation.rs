@@ -265,6 +265,7 @@ pub(super) fn same_payload(a: &EntityType, b: &EntityType) -> bool {
         }
         (EntityType::Text(x), EntityType::Text(y)) => {
             same_review(a, b)
+                && close(x.thickness, y.thickness)
                 && x.style == y.style
                 && near(x.normal, y.normal)
                 && close(x.rotation, y.rotation)

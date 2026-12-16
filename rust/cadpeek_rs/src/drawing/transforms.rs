@@ -1,6 +1,7 @@
 //! Native operations never write flattened geometry back to the document.
 use super::{entities::point, schema::Point};
 use crate::expander::{as_insert_mut, resolve_insert_block};
+use crate::geometry_core::extrusion_thickness;
 use acadrust::{types::Transform, EntityType};
 use acadrust::{CadDocument, Handle, Vector3};
 use serde::Deserialize;
@@ -221,6 +222,22 @@ impl Change {
         let old = doc.get_entity(self.handle).ok_or("missing source")?;
         let mut next = old.clone();
         next.apply_transform(&matrix);
+        if let Scale { factor, .. } = self.action {
+            // The pinned reader's transform updates the planar geometry only.
+            // Derive from the source so a future upstream fix cannot double-scale.
+            let thickness = extrusion_thickness(old) * factor;
+            if !thickness.is_finite() || (thickness == 0. && extrusion_thickness(old) != 0.) {
+                return Err("unrepresentable extrusion thickness".into());
+            }
+            match &mut next {
+                EntityType::Line(v) => v.thickness = thickness,
+                EntityType::LwPolyline(v) => v.thickness = thickness,
+                EntityType::Circle(v) => v.thickness = thickness,
+                EntityType::Arc(v) => v.thickness = thickness,
+                EntityType::Text(v) => v.thickness = thickness,
+                _ => {}
+            }
+        }
         if crate::text_decode::entity_has_invalid_coords(&next)
             || crate::writeback::same_geometry_payload(old, &next)
         {
@@ -269,6 +286,28 @@ impl Change {
         Ok(result)
     }
     pub(super) fn verify(&self, original: &CadDocument, read: &CadDocument) -> Result<(), String> {
+        if let Operation::Scale { factor, .. } = self.action {
+            let before = original.get_entity(self.handle).ok_or("missing scale source")?;
+            let after = read.get_entity(self.handle).ok_or("missing scale target")?;
+            let scaled = |a: f64, b: f64| {
+                let expected = a * factor;
+                expected.is_finite() && b.is_finite()
+                    && (expected - b).abs() <= 64. * f64::EPSILON * expected.abs()
+            };
+            let planar = match (before, after) {
+                (EntityType::Circle(a), EntityType::Circle(b)) => scaled(a.radius, b.radius),
+                (EntityType::Arc(a), EntityType::Arc(b)) => scaled(a.radius, b.radius),
+                (EntityType::Text(a), EntityType::Text(b)) => scaled(a.height, b.height),
+                (EntityType::MText(a), EntityType::MText(b)) => scaled(a.height, b.height),
+                (EntityType::LwPolyline(a), EntityType::LwPolyline(b)) => {
+                    scaled(a.constant_width, b.constant_width)
+                }
+                _ => true,
+            };
+            if !planar || !scaled(extrusion_thickness(before), extrusion_thickness(after)) {
+                return Err("LOSSY_WRITE_REFUSED: output dimensions do not match scale".into());
+            }
+        }
         if matches!(self.action, Operation::Delete { .. }) && read.get_entity(self.handle).is_some()
         {
             return Err("LOSSY_WRITE_REFUSED: delete lost".into());

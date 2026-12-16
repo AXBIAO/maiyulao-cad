@@ -192,6 +192,8 @@ pub struct TopologyLoop {
     pub area_m2: Option<f64>,
     pub bbox: [f64; 4],
     pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label_source: Option<&'static str>,
 }
 
 #[derive(Serialize, Clone)]
@@ -1197,6 +1199,11 @@ pub(crate) fn audit_doc_filtered_with_source(
                 r2(row.bbox[2]),
                 r2(row.bbox[3]),
             ],
+            label_source: lbl.as_ref().map(|_| if row.contained_texts.is_empty() {
+                "bbox_candidate"
+            } else {
+                "contained_text"
+            }),
             label: lbl,
         });
     }
@@ -1338,6 +1345,8 @@ pub(crate) fn audit_doc_filtered_with_source(
         area_checks,
         area_m2_unavailable_reason: if is_paper_layout {
             Some("paperspace_sheet_units_not_building_m2".into())
+        } else if net_raw.is_none() {
+            Some(crate::derive_area_m2_unavailable_reason(&loop_summary.degraded_reasons, m2_reason))
         } else { m2_reason },
         area_checks_unavailable_reason: is_paper_layout
             .then_some("paperspace_sheet_units_not_building_m2"),
@@ -1381,6 +1390,17 @@ pub struct DiffAlignmentInfo {
 }
 
 #[derive(Serialize, Clone)]
+pub struct UnitChange {
+    pub from: i16,
+    pub to: i16,
+}
+
+#[derive(Serialize, Clone)]
+pub struct DocumentChanges {
+    pub insunits: UnitChange,
+}
+
+#[derive(Serialize, Clone)]
 pub struct DiffOutcome {
     pub ok: bool,
     pub file_a: String,
@@ -1403,6 +1423,9 @@ pub struct DiffOutcome {
     pub revclouds_truncated: bool,
     #[serde(default)]
     pub total_changes: usize,
+    /// Header changes do not count as entity edits or create redline boxes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub document_changes: Option<DocumentChanges>,
     /// Entities whose geometric segment multiset is identical across revisions despite
     /// representation differences (e.g. exploded LINEs vs closed LWPOLYLINE).
     #[serde(default)]
@@ -1422,6 +1445,7 @@ enum DiffGeom {
     Polyline {
         pts: Vec<[f64; 2]>,
         bulges: Vec<f64>,
+        widths: Vec<[f64; 2]>,
         closed: bool,
     },
     Spline {
@@ -1429,7 +1453,11 @@ enum DiffGeom {
         closed: bool,
         degree: i32,
     },
-    Point([f64; 2]),
+    Text {
+        height: f64,
+        rotation: f64,
+        aligned_rotation: f64,
+    },
     TableOrOle(u64),
     Block {
         eff_name: String,
@@ -1495,7 +1523,9 @@ fn spline_within_tol(a: &crate::curves::SplineControls, b: &crate::curves::Splin
 
 /// Continuous geometric equivalence within tolerance `tol`.
 fn diff_geom_within_tol(ea: &DiffEnt, eb: &DiffEnt, tol: f64) -> bool {
-    if ea.etype != eb.etype || ea.layer != eb.layer || ea.text_val != eb.text_val {
+    if ea.etype != eb.etype || ea.layer != eb.layer || ea.text_val != eb.text_val
+        || ea.attribute_change(eb, tol).is_some()
+    {
         return false;
     }
     let pt_d = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
@@ -1510,11 +1540,13 @@ fn diff_geom_within_tol(ea: &DiffEnt, eb: &DiffEnt, tol: f64) -> bool {
             DiffGeom::Polyline {
                 pts: pa,
                 bulges: ba,
+                widths: wa,
                 closed: ca,
             },
             DiffGeom::Polyline {
                 pts: pb,
                 bulges: bb,
+                widths: wb,
                 closed: cb,
             },
         ) => {
@@ -1529,6 +1561,12 @@ fn diff_geom_within_tol(ea: &DiffEnt, eb: &DiffEnt, tol: f64) -> bool {
                 let chord = pt_d(p0, p1);
                 0.5 * chord * db <= tol.max(1e-6)
             };
+            let widths_match = |i: usize, j: usize, rev: bool| {
+                let [a, b] = wa[i];
+                let [c, d] = wb[j];
+                let (c, d) = if rev { (d, c) } else { (c, d) };
+                (a - c).abs() <= tol && (b - d).abs() <= tol
+            };
             let check_open = |rev: bool| -> bool {
                 for i in 0..n {
                     let j = if rev { n - 1 - i } else { i };
@@ -1538,7 +1576,9 @@ fn diff_geom_within_tol(ea: &DiffEnt, eb: &DiffEnt, tol: f64) -> bool {
                     if i + 1 < n {
                         let bi_val = ba[i];
                         let bj_val = if rev { -bb[n - 2 - i] } else { bb[i] };
-                        if !bulge_within_tol(pa[i], pa[i + 1], bi_val, bj_val) {
+                        if !bulge_within_tol(pa[i], pa[i + 1], bi_val, bj_val)
+                            || !widths_match(i, if rev { n - 2 - i } else { i }, rev)
+                        {
                             return false;
                         }
                     }
@@ -1558,7 +1598,9 @@ fn diff_geom_within_tol(ea: &DiffEnt, eb: &DiffEnt, tol: f64) -> bool {
                 for i in 0..n {
                     let j = (shift + i) % n;
                     let next_i = (i + 1) % n;
-                    if pt_d(pa[i], pb[j]) > tol || !bulge_within_tol(pa[i], pa[next_i], ba[i], bb[j]) {
+                    if pt_d(pa[i], pb[j]) > tol || !bulge_within_tol(pa[i], pa[next_i], ba[i], bb[j])
+                        || !widths_match(i, j, false)
+                    {
                         ok_fwd = false;
                         break;
                     }
@@ -1573,6 +1615,7 @@ fn diff_geom_within_tol(ea: &DiffEnt, eb: &DiffEnt, tol: f64) -> bool {
                     let next_i = (i + 1) % n;
                     if pt_d(pa[i], pb[j]) > tol
                         || !bulge_within_tol(pa[i], pa[next_i], ba[i], -bb[j_prev])
+                        || !widths_match(i, j_prev, true)
                     {
                         ok_rev = false;
                         break;
@@ -1588,7 +1631,9 @@ fn diff_geom_within_tol(ea: &DiffEnt, eb: &DiffEnt, tol: f64) -> bool {
             DiffGeom::Spline { controls: a, closed: ca, degree: da },
             DiffGeom::Spline { controls: b, closed: cb, degree: db },
         ) => ca == cb && da == db && spline_within_tol(a, b, tol),
-        (DiffGeom::Point(pa), DiffGeom::Point(pb)) => pt_d(*pa, *pb) <= tol,
+        (DiffGeom::Text { .. }, DiffGeom::Text { .. }) => {
+            pt_d(ea.anchor_xy.into(), eb.anchor_xy.into()) <= tol
+        }
         (DiffGeom::TableOrOle(ha), DiffGeom::TableOrOle(hb)) => {
             ha == hb
                 && (ea.bbox.0 - eb.bbox.0)
@@ -1663,7 +1708,39 @@ struct DiffEnt {
     anchor_xy: (f64, f64),
     exact_sig: String,
     text_val: String,
+    color: acadrust::Color,
+    thickness: f64,
+    elevation: f64,
     geom: DiffGeom,
+}
+
+impl DiffEnt {
+    fn attribute_change(&self, other: &Self, tol: f64) -> Option<&'static str> {
+        if self.color != other.color {
+            return Some("color");
+        }
+        if (self.thickness - other.thickness).abs() > tol {
+            return Some("thickness");
+        }
+        if (self.elevation - other.elevation).abs() > tol {
+            return Some("elevation");
+        }
+        if let (
+            DiffGeom::Text { height: ha, rotation: a, aligned_rotation: aligned },
+            DiffGeom::Text { height: hb, rotation: b, .. },
+        ) = (&self.geom, &other.geom) {
+            if (ha - hb).abs() > tol {
+                return Some("text height");
+            }
+            // A registered drawing may rotate labels with the sheet or keep
+            // them upright. Compare angles modulo a turn, not in drawing units.
+            let differs = |delta: f64| ((delta + PI).rem_euclid(TAU) - PI).abs() > 1e-9;
+            if differs(a - b) && differs(aligned - b) {
+                return Some("text rotation");
+            }
+        }
+        None
+    }
 }
 
 /// 2D orientation-preserving similarity transform:
@@ -2213,6 +2290,14 @@ pub(crate) fn canonical_traversal<T: Ord>(
 /// (`n` forward cyclic shifts + `n` reversed cyclic shifts with strictly negated directed edge bulges).
 /// For open chains, chooses the lexicographically smaller of forward vs reversed traversal.
 fn hash_polyline_canonical_dn(raw: &[(i64, i64, i64)], closed: bool) -> (usize, u64) {
+    hash_directed_polyline(raw, closed, &[])
+}
+
+fn hash_directed_polyline(
+    raw: &[(i64, i64, i64)],
+    closed: bool,
+    widths: &[[i64; 2]],
+) -> (usize, u64) {
     let mut verts = raw;
     if closed && verts.len() >= 2 {
         let (x, y, _) = verts[0];
@@ -2229,19 +2314,51 @@ fn hash_polyline_canonical_dn(raw: &[(i64, i64, i64)], closed: bool) -> (usize, 
     hash_i64(&mut h, n as i64);
     let forward = |i: usize| {
         let (x, y, b) = verts[i];
-        (x, y, if !closed && i + 1 == n { 0 } else { b })
+        let end = !closed && i + 1 == n;
+        let w = if end { [0; 2] } else { widths.get(i).copied().unwrap_or_default() };
+        (x, y, if end { 0 } else { b }, w)
     };
     let reverse = |i: usize| {
         let j = if closed { (n - i) % n } else { n - 1 - i };
-        let b = if !closed && j == 0 { 0 } else { -verts[(j + n - 1) % n].2 };
-        (verts[j].0, verts[j].1, b)
+        let (_, _, b, [start, end]) = forward((j + n - 1) % n);
+        (verts[j].0, verts[j].1, -b, [end, start])
     };
-    for (x, y, b) in canonical_traversal(n, closed, forward, reverse) {
+    for (x, y, b, w) in canonical_traversal(n, closed, forward, reverse) {
         hash_i64(&mut h, x);
         hash_i64(&mut h, y);
         hash_i64(&mut h, b);
+        if !widths.is_empty() {
+            hash_i64(&mut h, w[0]);
+            hash_i64(&mut h, w[1]);
+        }
     }
     (n, h.digest())
+}
+
+fn diff_widths(e: &EntityType, scale: f64) -> Vec<[f64; 2]> {
+    match e {
+        EntityType::LwPolyline(lp) => lp.vertices.iter().map(|v| {
+            let w = if lp.constant_width != 0. {
+                [lp.constant_width; 2]
+            } else {
+                [v.start_width, v.end_width]
+            };
+            w.map(|value| value * scale)
+        }).collect(),
+        EntityType::Polyline2D(p) => p.vertices.iter().map(|v| {
+            let width = |w: f64, default| (if w == 0. { default } else { w }) * scale;
+            [width(v.start_width, p.start_width), width(v.end_width, p.end_width)]
+        }).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn diff_elevation(e: &EntityType) -> f64 {
+    match e {
+        EntityType::LwPolyline(v) => v.elevation,
+        EntityType::Polyline2D(v) => v.elevation,
+        _ => 0.,
+    }
 }
 
 /// Resample a 2D curve polyline at `m` uniform normalized arc-length positions `s in [0, L]`.
@@ -2326,6 +2443,16 @@ fn hash_entity_local_content(
     let mut h = xxhash_rust::xxh3::Xxh3::new();
     hash_str(&mut h, dxftype_name(e));
     hash_str(&mut h, &e.common().layer);
+    let color = e.common().color;
+    let code = color.index().map(i64::from)
+        .unwrap_or_else(|| 0x1000000 + i64::from(color.to_true_color_value().unwrap_or_default()));
+    hash_i64(&mut h, code);
+    hash_i64(&mut h, q(crate::geometry_core::extrusion_thickness(e)));
+    hash_i64(&mut h, q(diff_elevation(e)));
+    let poly_hash = |pts: &[(i64, i64, i64)], closed| {
+        let widths: Vec<_> = diff_widths(e, 1.).into_iter().map(|w| w.map(q)).collect();
+        hash_directed_polyline(pts, closed, &widths).1
+    };
     match e {
         EntityType::Line(ln) => {
             let a = (q(ln.start.x), q(ln.start.y));
@@ -2370,7 +2497,7 @@ fn hash_entity_local_content(
                     (q(ox), q(oy), (v.bulge * mir_sign * 100.0).round() as i64)
                 })
                 .collect();
-            let (_n, ph) = hash_polyline_canonical_dn(&qpts, lp.is_closed);
+            let ph = poly_hash(&qpts, lp.is_closed);
             hash_bytes(&mut h, &ph.to_le_bytes());
         }
         EntityType::Polyline2D(p2) => {
@@ -2388,7 +2515,7 @@ fn hash_entity_local_content(
                     (q(ox), q(oy), (v.bulge * mir_sign * 100.0).round() as i64)
                 })
                 .collect();
-            let (_n, ph) = hash_polyline_canonical_dn(&qpts, p2.flags.is_closed());
+            let ph = poly_hash(&qpts, p2.flags.is_closed());
             hash_bytes(&mut h, &ph.to_le_bytes());
         }
         EntityType::Spline(sp) => {
@@ -2402,14 +2529,20 @@ fn hash_entity_local_content(
             hash_bytes(&mut h, &eh.to_le_bytes());
         }
         EntityType::Text(t) => {
-            let (ox, oy) = ocs_xy(t.normal.z, t.insertion_point.x, t.insertion_point.y);
+            let [ox, oy] = crate::wcs_view::text_visual_anchor_wcs(t);
             hash_i64(&mut h, q(ox));
             hash_i64(&mut h, q(oy));
+            hash_i64(&mut h, q(t.height));
+            hash_i64(&mut h, (t.rotation.sin() * 1e9).round() as i64);
+            hash_i64(&mut h, (t.rotation.cos() * 1e9).round() as i64);
             hash_str(&mut h, decode_ctx.decode_text(&t.value, "").trim());
         }
         EntityType::MText(m) => {
             hash_i64(&mut h, q(m.insertion_point.x));
             hash_i64(&mut h, q(m.insertion_point.y));
+            hash_i64(&mut h, q(m.height));
+            hash_i64(&mut h, (m.rotation.sin() * 1e9).round() as i64);
+            hash_i64(&mut h, (m.rotation.cos() * 1e9).round() as i64);
             hash_str(&mut h, &decode_ctx.strip_mtext(&m.value, ""));
         }
         EntityType::Dimension(d) => {
@@ -2481,6 +2614,7 @@ fn hash_entity_local_content(
         EntityType::Hatch(hat) => {
             hash_str(&mut h, hat.pattern.name.trim());
             hash_i64(&mut h, hat.is_solid as i64);
+            hash_i64(&mut h, hat.style as i64);
             hash_i64(&mut h, hat.paths.len() as i64);
             for path in &hat.paths {
                 hash_i64(&mut h, path.edges.len() as i64);
@@ -2758,7 +2892,7 @@ fn extract_diff_entities_aligned(
         };
         let anchor_xy = match e {
             EntityType::Text(t) => {
-                let (ox, oy) = ocs_xy(t.normal.z, t.insertion_point.x, t.insertion_point.y);
+                let [ox, oy] = crate::wcs_view::text_visual_anchor_wcs(t);
                 apply_r(ox, oy)
             }
             EntityType::MText(m) => apply_r(m.insertion_point.x, m.insertion_point.y),
@@ -2833,6 +2967,7 @@ fn extract_diff_entities_aligned(
                 cont_geom = DiffGeom::Polyline {
                     pts: cpts,
                     bulges: cbulges,
+                    widths: diff_widths(e, align_scale),
                     closed: lp.is_closed,
                 };
                 let (cn, h) = hash_polyline_canonical_dn(&qpts, lp.is_closed);
@@ -2862,6 +2997,7 @@ fn extract_diff_entities_aligned(
                 cont_geom = DiffGeom::Polyline {
                     pts: cpts,
                     bulges: cbulges,
+                    widths: diff_widths(e, align_scale),
                     closed,
                 };
                 let (cn, h) = hash_polyline_canonical_dn(&qpts, closed);
@@ -2883,12 +3019,19 @@ fn extract_diff_entities_aligned(
                 };
                 format!("SP:{},{},{},{}", q(bb.0), q(bb.1), q(bb.2), q(bb.3))
             }
-            EntityType::Text(_) => {
-                cont_geom = DiffGeom::Point([anchor_xy.0, anchor_xy.1]);
+            EntityType::Text(t) => {
+                let rotation = crate::scene_ir::effective_text_rotation_rad(
+                    &crate::scene_ir::SceneMat2D::identity(), t.normal.z, t.rotation,
+                );
+                cont_geom = DiffGeom::Text {
+                    height: t.height * align_scale, rotation, aligned_rotation: rotation + align_rot,
+                };
                 format!("TX:{},{}", q(anchor_xy.0), q(anchor_xy.1))
             }
-            EntityType::MText(_) => {
-                cont_geom = DiffGeom::Point([anchor_xy.0, anchor_xy.1]);
+            EntityType::MText(t) => {
+                cont_geom = DiffGeom::Text {
+                    height: t.height * align_scale, rotation: t.rotation, aligned_rotation: t.rotation + align_rot,
+                };
                 format!("MT:{},{}", q(anchor_xy.0), q(anchor_xy.1))
             }
             EntityType::Dimension(d) => {
@@ -2982,6 +3125,7 @@ fn extract_diff_entities_aligned(
                 let mut hh = xxhash_rust::xxh3::Xxh3::new();
                 hash_str(&mut hh, &hat.pattern.name);
                 hash_i64(&mut hh, hat.is_solid as i64);
+                hash_i64(&mut hh, hat.style as i64);
                 hash_i64(&mut hh, hat.is_double as i64);
                 hash_i64(&mut hh, (hat.pattern_angle * 100.0).round() as i64);
                 hash_i64(&mut hh, (hat.pattern_scale * align_scale * 100.0).round() as i64);
@@ -3100,6 +3244,9 @@ fn extract_diff_entities_aligned(
             anchor_xy,
             exact_sig: sig,
             text_val: txt,
+            color: e.common().color,
+            thickness: crate::geometry_core::extrusion_thickness(e) * align_scale,
+            elevation: diff_elevation(e) * align_scale,
             geom: cont_geom,
         });
     }
@@ -3290,7 +3437,8 @@ pub fn diff_impl_opts_with_theme(
     for (bi, eb) in ents_b.iter().enumerate() {
         if let Some(list) = sig_map_a.get_mut(eb.exact_sig.as_str()) {
             if let Some(pos) = list.iter().rposition(|&ai| {
-                matches!(eb.geom, DiffGeom::Other)
+                (matches!(eb.geom, DiffGeom::Other)
+                    && ents_a[ai].attribute_change(eb, eff_unchanged_tol).is_none())
                     || diff_geom_within_tol(&ents_a[ai], eb, eff_unchanged_tol)
             }) {
                 let ai = list.swap_remove(pos);
@@ -3386,6 +3534,8 @@ pub fn diff_impl_opts_with_theme(
             format!("text: '{}' -> '{}'", ea.text_val, eb.text_val)
         } else if ea.layer != eb.layer {
             format!("layer: '{}' -> '{}'", ea.layer, eb.layer)
+        } else if let Some(field) = ea.attribute_change(eb, eff_unchanged_tol) {
+            format!("{field} changed")
         } else {
             "geometry shifted/resized".to_string()
         };
@@ -3420,9 +3570,12 @@ pub fn diff_impl_opts_with_theme(
                 DiffGeom::Polyline {
                     pts,
                     bulges,
+                    widths,
                     closed,
                 } => {
-                    if pts.len() < 2 || !bulges.iter().all(|b| b.abs() <= 1e-4) {
+                    if pts.len() < 2 || !bulges.iter().all(|b| b.abs() <= 1e-4)
+                        || widths.iter().flatten().any(|w| w.abs() > eff_unchanged_tol)
+                    {
                         return None;
                     }
                     let mut segs = Vec::with_capacity(pts.len());
@@ -3529,8 +3682,10 @@ pub fn diff_impl_opts_with_theme(
                     if used_b_seg[sbi] {
                         continue;
                     }
-                    let (_, q0, q1) = b_segs[sbi];
-                    if seg_match(p0, p1, q0, q1, tol_seg) {
+                    let (bi, q0, q1) = b_segs[sbi];
+                    if ents_a[ai].attribute_change(&ents_b[bi], eff_unchanged_tol).is_none()
+                        && seg_match(p0, p1, q0, q1, tol_seg)
+                    {
                         chosen = Some(sbi);
                         break;
                     }
@@ -3678,6 +3833,13 @@ pub fn diff_impl_opts_with_theme(
         degradation.push("curve_geometry_unresolved");
     }
     Ok(DiffOutcome {
+        document_changes: (doc_a.header.insertion_units != doc_b.header.insertion_units)
+            .then_some(DocumentChanges {
+                insunits: UnitChange {
+                    from: doc_a.header.insertion_units,
+                    to: doc_b.header.insertion_units,
+                },
+            }),
         ok: true,
         file_a: path_a.to_string(),
         file_b: path_b.to_string(),

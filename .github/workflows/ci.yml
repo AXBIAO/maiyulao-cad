@@ -96,6 +96,9 @@ jobs:
         run: .venv/bin/python scripts/eval/curve_regression.py rust/cadpeek_rs/target/release/maiyulao-cad
       - name: Build & install PyO3 extension into .venv
         run: VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release
+      - name: Check paired geometry and rendered fill oracles
+        timeout-minutes: 5
+        run: .venv/bin/python scripts/eval/geometry_oracle.py --count 36 --out verification/geometry
       - name: Verify runtime, API contracts, conservation and independent public controls
         env:
           CAD_BIN: ${{ github.workspace }}/rust/cadpeek_rs/target/release/maiyulao-cad
@@ -105,7 +108,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: verification
-          path: verification/**/*.json
+          path: |
+            verification/**/*.json
+            verification/geometry/**
           if-no-files-found: warn
       - name: Verify Rust PyO3 core & run full zero-ODA pytest suite
         run: |

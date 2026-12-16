@@ -5,7 +5,14 @@ import json
 from collections import Counter
 from pathlib import Path
 
-from source_inventory import compare, compare_attribute, entity_classes, equal, rows
+from source_inventory import (
+    add_vertex_widths,
+    compare,
+    compare_attribute,
+    entity_classes,
+    equal,
+    rows,
+)
 
 
 def decoded_fields(variant, raw):
@@ -113,13 +120,17 @@ def unique_records(records):
 def read_source(raw, reference, name):
     decoded = unique_records(rows(raw / name / "entities.jsonl"))
     oracle = json.loads((reference / name / "reference.json").read_bytes())
+    version = oracle.get("FILEHEADER", {}).get("version")
+    widths = reference / name / "vertex-widths.jsonl"
+    if widths.exists():
+        add_vertex_widths(oracle, rows(widths))
     refs = unique_records(
         {**obj, "handle": format(obj["handle"][-1], "X")}
         for obj in oracle["OBJECTS"] if obj.get("handle")
         and ("entity" in obj or obj.get("object") == "UNKNOWN_OBJ")
     )
     classes = entity_classes(oracle)
-    checks = {h: compare(record, refs.get(h), refs, classes) for h, record in decoded.items()}
+    checks = {h: compare(record, refs.get(h), refs, classes, version) for h, record in decoded.items()}
     metadata = {o["handle"][-1]: o for o in oracle["OBJECTS"]
                 if o.get("object") in ("DICTIONARY", "XRECORD") and o.get("handle")}
     for owner, record in decoded.items():

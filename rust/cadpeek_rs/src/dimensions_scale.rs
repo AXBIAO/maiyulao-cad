@@ -1304,7 +1304,7 @@ pub struct ScaleZoneRow {
     pub bbox: [f64; 4],
     pub dimlfac: f64,
     pub dim_count: usize,
-    pub net_area_cad: f64,
+    pub net_area_cad: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net_area_m2: Option<f64>,
 }
@@ -1455,10 +1455,9 @@ pub(crate) fn compute_scale_zones_for_loops(
         .enumerate()
         .map(|(cid, cm)| {
             // Compute true Even-Odd nested net area per cluster (holes subtracted, never summed, `P0-5`).
-            let net_cad =
-                crate::scene_ir::compute_net_area_for_closed_loop_rows(&cm.assigned_rows)
-                    * area_scale;
-            let m2 = base_to_m.map(|bm| {
+            let net_cad = crate::scene_ir::compute_net_area_for_closed_loop_rows(&cm.assigned_rows)
+                .map(|area| area * area_scale);
+            let m2 = base_to_m.zip(net_cad).map(|(bm, net_cad)| {
                 let eff_m = bm * cm.dimlfac;
                 round_sig12(net_cad * eff_m * eff_m)
             });
@@ -1472,7 +1471,7 @@ pub(crate) fn compute_scale_zones_for_loops(
                 ],
                 dimlfac: round_sig12(cm.dimlfac),
                 dim_count: cm.dim_count,
-                net_area_cad: round_sig12(net_cad),
+                net_area_cad: net_cad.map(round_sig12),
                 net_area_m2: m2,
             }
         })
@@ -1584,6 +1583,7 @@ pub(crate) enum DegradedReasonKind {
     LoopNodingBudgetExceeded,
     LoopCycleStepLimitReached,
     ConicOverlayPointBudget,
+    UnresolvedCurveContainment,
     NonPlanViewport,
     PerspectiveViewport,
     Other,
@@ -1607,6 +1607,8 @@ impl DegradedReasonKind {
             || raw.starts_with("minsert_grid_clamped(")
         {
             Self::SceneTruncated
+        } else if raw.contains("unresolved_curve_containment") {
+            Self::UnresolvedCurveContainment
         } else if raw.contains("conic_overlay_point_budget") {
             Self::ConicOverlayPointBudget
         } else if raw.contains("loop_noding_budget_exceeded")
@@ -1638,6 +1640,7 @@ impl DegradedReasonKind {
             | Self::LoopNodingBudgetExceeded
             | Self::LoopCycleStepLimitReached
             | Self::ConicOverlayPointBudget
+            | Self::UnresolvedCurveContainment
             | Self::Other => DegradedScope::Scene,
         }
     }
@@ -1662,6 +1665,7 @@ impl DegradedReasonKind {
             Self::LoopNodingBudgetExceeded => Some("loop_noding_budget_exceeded"),
             Self::LoopCycleStepLimitReached => Some("loop_cycle_step_limit_reached"),
             Self::ConicOverlayPointBudget => Some("conic_overlay_point_budget"),
+            Self::UnresolvedCurveContainment => Some("unresolved_curve_containment"),
             Self::NonPlanViewport | Self::PerspectiveViewport | Self::Other => None,
         }
     }
@@ -1678,6 +1682,7 @@ impl DegradedReasonKind {
             Self::LoopNodingBudgetExceeded => 6,
             Self::LoopCycleStepLimitReached => 7,
             Self::ConicOverlayPointBudget => 8,
+            Self::UnresolvedCurveContainment => 9,
             Self::NonPlanViewport | Self::PerspectiveViewport | Self::Other => 255,
         }
     }
@@ -1693,6 +1698,7 @@ impl DegradedReasonKind {
             Self::LoopNodingBudgetExceeded => "loop_noding_budget_exceeded".to_string(),
             Self::LoopCycleStepLimitReached => "loop_cycle_step_limit_reached".to_string(),
             Self::ConicOverlayPointBudget => "conic_overlay_point_budget".to_string(),
+            Self::UnresolvedCurveContainment => "unresolved_curve_containment".to_string(),
             Self::MemoryBudgetExceeded => "ResourceLimitExceeded".to_string(),
             Self::DegradedSplineGeometry => "degraded_spline_geometry".to_string(),
             Self::Other => "degraded".to_string(),
@@ -3282,4 +3288,3 @@ pub(crate) fn validate_title_scale(val: &str) -> Option<&'static str> {
     }
     Some("invalid_scale_format")
 }
-

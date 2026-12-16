@@ -252,6 +252,7 @@ fn commit(
 pub(in crate::scene_ir) fn line_contacts(
     scene: &NormalizedScene,
     segs: &[&OpenSeg],
+    groups: &[Vec<usize>],
 ) -> BTreeMap<usize, Vec<OpenSeg>> {
     let mut result = BTreeMap::new();
     if !segs.iter().any(|s| {
@@ -287,6 +288,7 @@ pub(in crate::scene_ir) fn line_contacts(
         }
     }
     if lines.is_empty() {
+        super::lenses::recover(scene, segs, &rows, groups, &mut result);
         return result;
     }
     let mut remaining = 1_500_000usize;
@@ -296,7 +298,7 @@ pub(in crate::scene_ir) fn line_contacts(
     let mut chord_budget = CHORD_BUDGET;
     let mut pending = Vec::new();
     let mut join_counts = BTreeMap::new();
-    'rows: for (row, indices) in rows {
+    'rows: for (&row, indices) in &rows {
         let entity = &scene.entities[row];
         let Some(map) = entity.spline_map.as_ref() else {
             continue;
@@ -488,7 +490,7 @@ pub(in crate::scene_ir) fn line_contacts(
                     let source = ContactSource {
                         source: [row, hit.data, chord],
                         map,
-                        indices: &indices,
+                        indices,
                         segs,
                         line_id,
                     };
@@ -752,6 +754,7 @@ pub(in crate::scene_ir) fn line_contacts(
         }
         result.insert(id, parts);
     }
+    super::lenses::recover(scene, segs, &rows, groups, &mut result);
     result
 }
 
@@ -763,7 +766,6 @@ pub(in crate::scene_ir) fn split_at_contacts(
     covered: &[(f64, f64)],
     measure: impl Fn(f64, f64) -> Option<([f64; 2], f64, f64)>,
 ) -> Option<Vec<OpenSeg>> {
-    let src = seg.origin?;
     roots.sort_by(|a, b| a.0.total_cmp(&b.0));
     roots.dedup();
     let steps = if roots.is_empty() && !covered.contains(&(lo, hi)) {
@@ -771,6 +773,19 @@ pub(in crate::scene_ir) fn split_at_contacts(
     } else {
         8
     };
+    split_steps(seg, [a,b], [lo,hi], roots, covered, steps, measure)
+}
+
+pub(super) fn split_steps(
+    seg: &OpenSeg,
+    [a, b]: [Point; 2],
+    [lo, hi]: [f64; 2],
+    roots: &mut Vec<Cut>,
+    covered: &[(f64, f64)],
+    steps: usize,
+    measure: impl Fn(f64, f64) -> Option<([f64; 2], f64, f64)>,
+) -> Option<Vec<OpenSeg>> {
+    let src = seg.origin?;
     roots.push((hi, b));
     let mut out = Vec::new();
     let (mut t, mut p) = (lo, a);

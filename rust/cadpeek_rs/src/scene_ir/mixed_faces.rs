@@ -945,7 +945,7 @@ fn partition_in(entities: &[&SceneEntity], frame: Option<PartitionFrame>) -> Che
             let mut seg = OpenSeg::straight((a.x, a.y), (b.x, b.y), entities[c.row].layer.clone());
             if let Some(arc) = c.conic {
                 let dt = interval[1] - interval[0];
-                seg.delta_area = 0.5 * arc.det() * (dt - dt.sin());
+                seg.delta_area = super::shallow::segment_area(arc.det(), dt);
             }
             seg.origin = Some(EdgeSource::whole(c.row, edges.len()));
             // Keep local parameters before conversion to possibly tiny knot domains.

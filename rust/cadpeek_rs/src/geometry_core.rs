@@ -165,7 +165,8 @@ fn bulge_poly_bounds(
                 start: arc.start_angle,
                 sweep: arc.sweep_angle,
             };
-            if let Some((x0, y0, x1, y1)) = projected.bbox() {
+            let ends = [point(prev.0), point(next.0)].map(|p| [p.x, p.y]);
+            if let Some([x0, y0, x1, y1]) = scene_ir::shallow::bounds(projected, ends) {
                 bounds = bounds.union(kurbo::Rect::new(x0, y0, x1, y1));
             }
         }
@@ -330,6 +331,21 @@ fn point_bounds(mut pts: impl Iterator<Item = (f64, f64)>) -> Option<(f64, f64, 
         (x0.min(x), y0.min(y), x1.max(x), y1.max(y))
     });
     is_finite_box(bbox).then_some(bbox)
+}
+
+/// DXF group 39 is signed extrusion distance, independent of plotted lineweight.
+pub(crate) fn extrusion_thickness(e: &EntityType) -> f64 {
+    match e {
+        EntityType::Line(v) => v.thickness,
+        EntityType::LwPolyline(v) => v.thickness,
+        EntityType::Polyline2D(v) => v.thickness,
+        EntityType::Circle(v) => v.thickness,
+        EntityType::Arc(v) => v.thickness,
+        EntityType::Text(v) => v.thickness,
+        EntityType::Point(v) => v.thickness,
+        EntityType::Solid(v) => v.thickness,
+        _ => 0.,
+    }
 }
 
 pub fn dxftype_name(e: &EntityType) -> &'static str {
@@ -2630,4 +2646,3 @@ pub(crate) fn visual_corners_aabb_xf(
         None
     }
 }
-

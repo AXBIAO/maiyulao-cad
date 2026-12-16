@@ -39,7 +39,7 @@ impl Job<'_> {
                 "scope" => "same_depth_group_before_quantization",
                 "rings" => members.len(), "disks" => members.iter().filter(|n| n.arc.is_some()).count(),
                 "segmented" => members.iter().filter(|n| n.curve_segments.is_some()).count(),
-                "recovered" => members.iter().filter(|n| n.sampled_bound.is_ok()).count(),
+                "recovered" => members.iter().filter(|n| matches!(n.sampled_bound, Some(Ok(_)))).count(),
                 "weighted" => steps.weighted.is_some(), "area_bound" => bound.ok(),
                 "unavailable" => bound.err());
         }
@@ -72,6 +72,14 @@ impl Job<'_> {
         // A pair of faces can share an extremal vertex without sharing any
         // interior. Keep integrated areas there, and the solver's shape count.
         let area = match members {
+            // Distinct bounded faces from the same noded spline partition
+            // share edges, not interiors. Rotation changes bbox overlap,
+            // not additivity. Still use the overlay's connected shape count.
+            [first, rest @ ..] if first.spline_partition.is_some()
+                && rest.iter().all(|n| n.spline_partition == first.spline_partition) =>
+            {
+                members.iter().map(|n| n.area).sum()
+            }
             [a, b]
                 if a.is_curved
                     && b.is_curved
