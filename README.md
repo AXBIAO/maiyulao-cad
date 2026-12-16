@@ -20,9 +20,9 @@
 
 </div>
 
-## What's new in v11.3.1
+## What's new in v11.4.0
 
-**Create an editable CAD drawing from scratch.** From the extracted CLI archive, run the commands below to draw walls, doors, windows, furniture, room labels and dimensions. Measure the exterior outline including walls on the AREA layer. If the binary is outside PATH, use `./maiyulao-cad` on Linux or macOS and `.\maiyulao-cad.exe` in PowerShell.
+**Exact curve-containment topology, associative HATCH writeback, scale-adaptive geometry & full 24-bit True-Color extraction.** Plus all `v11.3.1` scratch-drawing (`annotate --create`) and selective quantity-takeoff (`measure --only blocks|lengths`) capabilities:
 
 ```sh
 maiyulao-cad annotate --create examples/apartment.json -o apartment.dwg --json
@@ -40,7 +40,7 @@ Change the output suffix to `.dxf` for DXF. MCP exposes `cad_annotate` and Pytho
 - **Request just the quantities you need.** Use `measure drawing.dwg --only blocks` for block counts or `measure drawing.dwg --layout Model --only lengths` for Model lengths. Both skip area solving.
 - **Reuse geometry on repeated requests.** Default Model measurements, loops and audits can share work in one process. To reuse eligible reports across CLI runs, set `CADPEEK_MEASURE_CACHE_DIR` to a private directory. Disk caching is off by default.
 
-[Full changelog](./CHANGELOG.md#1131---2026-12-16) · [Downloads and checksums](https://github.com/daugf2527/maiyulao-cad/releases/latest)
+[Full changelog](./CHANGELOG.md#1140---2026-12-17) · [Downloads and checksums](https://github.com/daugf2527/maiyulao-cad/releases/latest)
 
 ---
 
@@ -184,11 +184,11 @@ curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/daugf2527/maiy
 irm https://raw.githubusercontent.com/daugf2527/maiyulao-cad/main/install.ps1 | iex
 ```
 
-**[Download v11.3.1](https://github.com/daugf2527/maiyulao-cad/releases/tag/v11.3.1)**
+**[Download v11.4.0](https://github.com/daugf2527/maiyulao-cad/releases/tag/v11.4.0)**
 
-[Windows x64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.1/maiyulao-cad-v11.3.1-windows-x86_64.zip) · [Windows 7 SP1 x64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.1/maiyulao-cad-v11.3.1-windows-x86_64-win7.zip) · [macOS Apple Silicon](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.1/maiyulao-cad-v11.3.1-darwin-arm64.tar.gz) · [macOS Intel](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.1/maiyulao-cad-v11.3.1-darwin-x86_64.tar.gz) · [Linux x64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.1/maiyulao-cad-v11.3.1-linux-x86_64.tar.gz) · [Linux ARM64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.1/maiyulao-cad-v11.3.1-linux-aarch64.tar.gz) · [Android ARM64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.1/maiyulao-cad-v11.3.1-android-aarch64.tar.gz)
+[Windows x64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.4.0/maiyulao-cad-v11.4.0-windows-x86_64.zip) · [Windows 7 SP1 x64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.4.0/maiyulao-cad-v11.4.0-windows-x86_64-win7.zip) · [macOS Apple Silicon](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.4.0/maiyulao-cad-v11.4.0-darwin-arm64.tar.gz) · [macOS Intel](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.4.0/maiyulao-cad-v11.4.0-darwin-x86_64.tar.gz) · [Linux x64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.4.0/maiyulao-cad-v11.4.0-linux-x86_64.tar.gz) · [Linux ARM64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.4.0/maiyulao-cad-v11.4.0-linux-aarch64.tar.gz) · [Android ARM64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.4.0/maiyulao-cad-v11.4.0-android-aarch64.tar.gz)
 
-[Linux x64 MCPB](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.1/maiyulao-cad-11.3.1.mcpb) · [SHA-256](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.1/SHA256SUMS.txt)
+[Linux x64 MCPB](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.4.0/maiyulao-cad-11.4.0.mcpb) · [SHA-256](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.4.0/SHA256SUMS.txt)
 
 ### Option 2: `npx` / `pip` / `cargo` / `Docker`
 

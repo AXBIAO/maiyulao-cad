@@ -19,9 +19,9 @@
 
 </div>
 
-## v11.3.1 更新
+## v11.4.0 更新
 
-**从零绘制可编辑的 CAD 图纸**。下载并解压下方的命令行包，在解压目录运行这三条命令。未加入 PATH 时，Linux 和 macOS 请用 `./maiyulao-cad`，Windows PowerShell 请用 `.\maiyulao-cad.exe`。示例会画出墙体、门窗、家具、中文房间名和尺寸标注，再回读图纸核对含墙体的外轮廓面积。
+**精确曲线包围面积拓扑、关联 HATCH 双向安全回写、尺度自适应几何公差与 24 位真彩色无损提取**，同时完整保留 `v11.3.1` 从零绘制可编辑图纸（`annotate --create`）与按需算量能力。下载并解压下方的命令行包，在解压目录运行这三条命令（未加入 PATH 时，Linux 和 macOS 请用 `./maiyulao-cad`，Windows PowerShell 请用 `.\maiyulao-cad.exe`）：
 
 ```sh
 maiyulao-cad annotate --create examples/apartment.json -o apartment.dwg --json
@@ -39,7 +39,7 @@ maiyulao-cad measure apartment.dwg --layer AREA --loops --json
 - **按需算量**。只数图块用 `measure drawing.dwg --only blocks`，只算模型空间线长用 `measure drawing.dwg --layout Model --only lengths`。两者都会跳过闭环面积求解。
 - **复用重复计算**。同一进程内，默认 Model 算量、闭环和审图可共享几何结果。多次启动 CLI 时，可设置 `CADPEEK_MEASURE_CACHE_DIR` 指向私有目录，默认关闭磁盘缓存。
 
-[完整更新记录](./CHANGELOG.md#1131---2026-12-16) · [发布包与校验值](https://github.com/daugf2527/maiyulao-cad/releases/latest)
+[完整更新记录](./CHANGELOG.md#1140---2026-12-17) · [发布包与校验值](https://github.com/daugf2527/maiyulao-cad/releases/latest)
 
 ---
 
@@ -188,11 +188,11 @@ curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/daugf2527/maiy
 irm https://raw.githubusercontent.com/daugf2527/maiyulao-cad/main/install.ps1 | iex
 ```
 
-**[下载 v11.3.1](https://github.com/daugf2527/maiyulao-cad/releases/tag/v11.3.1)**
+**[下载 v11.4.0](https://github.com/daugf2527/maiyulao-cad/releases/tag/v11.4.0)**
 
-[Windows x64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.1/maiyulao-cad-v11.3.1-windows-x86_64.zip) · [Windows 7 SP1 x64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.1/maiyulao-cad-v11.3.1-windows-x86_64-win7.zip) · [macOS Apple Silicon](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.1/maiyulao-cad-v11.3.1-darwin-arm64.tar.gz) · [macOS Intel](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.1/maiyulao-cad-v11.3.1-darwin-x86_64.tar.gz) · [Linux x64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.1/maiyulao-cad-v11.3.1-linux-x86_64.tar.gz) · [Linux ARM64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.1/maiyulao-cad-v11.3.1-linux-aarch64.tar.gz) · [Android ARM64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.1/maiyulao-cad-v11.3.1-android-aarch64.tar.gz)
+[Windows x64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.4.0/maiyulao-cad-v11.4.0-windows-x86_64.zip) · [Windows 7 SP1 x64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.4.0/maiyulao-cad-v11.4.0-windows-x86_64-win7.zip) · [macOS Apple Silicon](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.4.0/maiyulao-cad-v11.4.0-darwin-arm64.tar.gz) · [macOS Intel](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.4.0/maiyulao-cad-v11.4.0-darwin-x86_64.tar.gz) · [Linux x64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.4.0/maiyulao-cad-v11.4.0-linux-x86_64.tar.gz) · [Linux ARM64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.4.0/maiyulao-cad-v11.4.0-linux-aarch64.tar.gz) · [Android ARM64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.4.0/maiyulao-cad-v11.4.0-android-aarch64.tar.gz)
 
-[Linux x64 MCPB](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.1/maiyulao-cad-11.3.1.mcpb) · [SHA-256](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.3.1/SHA256SUMS.txt)
+[Linux x64 MCPB](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.4.0/maiyulao-cad-11.4.0.mcpb) · [SHA-256](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.4.0/SHA256SUMS.txt)
 
 ### 方式 2：前端 / Python / Rust / Docker 生态一键装
 
