@@ -33,7 +33,24 @@ fn is_zero_usize(v: &usize) -> bool {
     *v == 0
 }
 
-#[derive(Serialize, Clone, Default)]
+const PROBE_EXTRA_PREFIX: &str = "\0extra:";
+const PROBE_DEGEN_SAMPLE_PREFIX: &str = "\0degen_sample:";
+
+#[derive(Clone, Default)]
+pub(crate) struct ProbeExtra {
+    pub degenerate_entities_dropped: usize,
+    pub degenerate_entity_samples: Vec<String>,
+    pub unresolved_block_records: usize,
+}
+
+impl ProbeExtra {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.degenerate_entities_dropped == 0 && self.unresolved_block_records == 0
+    }
+}
+
+#[derive(Clone, Default)]
 pub struct ProbeInfo {
     pub version_code: Option<String>,
     pub tianzheng_suspected: bool,
@@ -42,21 +59,134 @@ pub struct ProbeInfo {
     pub skipped_records: usize,
     pub recovered_errors: usize,
     /// Raw auxiliary records retained by the reader, with no skipped geometry.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preserved_auxiliary_records: Option<usize>,
     pub unknown_entities: usize,
     pub extended_entities: usize,
     pub diag_count: usize,
-    #[serde(default)]
     pub invalid_entities: usize,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub invalid_entity_samples: Vec<String>,
     /// Number of MINSERT arrays whose row or column count exceeded `MAX_MINSERT_DIM` and was clamped.
-    #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub minsert_clamped_count: usize,
     /// True when preflight ASCII DXF scan saw a `0 / GEODATA` record (avoids redundant full-file scans).
-    #[serde(skip)]
     pub dxf_has_geodata_marker: bool,
+}
+
+impl ProbeInfo {
+    pub(crate) fn attach_extra(&mut self, extra: ProbeExtra) {
+        self.invalid_entity_samples
+            .retain(|s| !s.starts_with('\0'));
+        if extra.is_empty() {
+            return;
+        }
+        for sample in &extra.degenerate_entity_samples {
+            self.invalid_entity_samples
+                .push(format!("{PROBE_DEGEN_SAMPLE_PREFIX}{sample}"));
+        }
+        self.invalid_entity_samples.push(format!(
+            "{PROBE_EXTRA_PREFIX}{}:{}",
+            extra.degenerate_entities_dropped, extra.unresolved_block_records
+        ));
+    }
+
+    #[inline]
+    fn parse_extra_counts(&self) -> (usize, usize) {
+        for s in self.invalid_entity_samples.iter().rev() {
+            if let Some(rest) = s.strip_prefix(PROBE_EXTRA_PREFIX) {
+                if let Some((d, u)) = rest.split_once(':') {
+                    let deg = d.parse::<usize>().unwrap_or(0);
+                    let unr = u.parse::<usize>().unwrap_or(0);
+                    return (deg, unr);
+                }
+            }
+            if !s.starts_with('\0') {
+                break;
+            }
+        }
+        (0, 0)
+    }
+
+    #[inline]
+    pub fn clean_invalid_entity_samples(&self) -> Vec<String> {
+        self.invalid_entity_samples
+            .iter()
+            .filter(|s| !s.starts_with('\0'))
+            .cloned()
+            .collect()
+    }
+
+    #[inline]
+    pub fn degenerate_entities_dropped(&self) -> usize {
+        self.parse_extra_counts().0
+    }
+
+    #[inline]
+    pub fn degenerate_entity_samples(&self) -> Vec<String> {
+        self.invalid_entity_samples
+            .iter()
+            .filter_map(|s| s.strip_prefix(PROBE_DEGEN_SAMPLE_PREFIX).map(str::to_owned))
+            .collect()
+    }
+
+    #[inline]
+    pub fn unresolved_block_records(&self) -> usize {
+        self.parse_extra_counts().1
+    }
+}
+
+impl Serialize for ProbeInfo {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct ProbeInfoWire<'a> {
+            version_code: &'a Option<String>,
+            tianzheng_suspected: bool,
+            tianzheng_markers: &'a [String],
+            file_size_bytes: u64,
+            skipped_records: usize,
+            recovered_errors: usize,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            preserved_auxiliary_records: &'a Option<usize>,
+            unknown_entities: usize,
+            extended_entities: usize,
+            diag_count: usize,
+            invalid_entities: usize,
+            #[serde(skip_serializing_if = "<[String]>::is_empty")]
+            invalid_entity_samples: &'a [String],
+            #[serde(skip_serializing_if = "is_zero_usize")]
+            minsert_clamped_count: usize,
+            #[serde(skip_serializing_if = "is_zero_usize")]
+            degenerate_entities_dropped: usize,
+            #[serde(skip_serializing_if = "<[String]>::is_empty")]
+            degenerate_entity_samples: &'a [String],
+            #[serde(skip_serializing_if = "is_zero_usize")]
+            unresolved_block_records: usize,
+        }
+        let clean_invalid = self.clean_invalid_entity_samples();
+        let (degen_cnt, unres_cnt) = self.parse_extra_counts();
+        let degen_samples = if degen_cnt > 0 {
+            self.degenerate_entity_samples()
+        } else {
+            Vec::new()
+        };
+        let wire = ProbeInfoWire {
+            version_code: &self.version_code,
+            tianzheng_suspected: self.tianzheng_suspected,
+            tianzheng_markers: &self.tianzheng_markers,
+            file_size_bytes: self.file_size_bytes,
+            skipped_records: self.skipped_records,
+            recovered_errors: self.recovered_errors,
+            preserved_auxiliary_records: &self.preserved_auxiliary_records,
+            unknown_entities: self.unknown_entities,
+            extended_entities: self.extended_entities,
+            diag_count: self.diag_count,
+            invalid_entities: self.invalid_entities,
+            invalid_entity_samples: &clean_invalid,
+            minsert_clamped_count: self.minsert_clamped_count,
+            degenerate_entities_dropped: degen_cnt,
+            degenerate_entity_samples: &degen_samples,
+            unresolved_block_records: unres_cnt,
+        };
+        wire.serialize(serializer)
+    }
 }
 
 /// Domain-registered header & custom-class probe hooks so `doc_loader` stays pure-kernel
@@ -327,8 +457,29 @@ pub fn check_ole_budget(doc: &CadDocument) -> Result<(), String> {
 /// Uses byte-based `read_until(b'\n')` so legacy non-UTF-8 (e.g. GBK) DXF lines never truncate
 /// the scan, and returns `Ok(saw_geodata)` so downstream callers skip full-file GEODATA scans
 /// on ordinary DXF drawings.
+#[derive(Default)]
+pub(crate) struct DxfPreflightInfo {
+    pub saw_geodata: bool,
+    pub dynamic_block_true_names: HashMap<u64, String>,
+    pub entities_section_owners: Vec<(u64, u64)>,
+}
+
 pub(crate) fn check_dxf_preflight_limits(path: &Path) -> Result<bool, String> {
+    scan_dxf_preflight(path).map(|info| info.saw_geodata)
+}
+
+pub(crate) fn scan_dxf_preflight(path: &Path) -> Result<DxfPreflightInfo, String> {
     use std::io::{BufRead, BufReader};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ScanSec {
+        Other,
+        AwaitSectionName,
+        Tables,
+        AwaitTableName,
+        BlockRecordTable,
+        Entities,
+    }
 
     const MAX_LTYPE_ELEMS: i64 = 100_000;
     const MAX_DXF_FILE_BYTES: u64 = 512 * 1024 * 1024;
@@ -346,15 +497,55 @@ pub(crate) fn check_dxf_preflight_limits(path: &Path) -> Result<bool, String> {
     let mut code_buf = Vec::with_capacity(64);
     let n = reader.read_until(b'\n', &mut code_buf).unwrap_or(0);
     if n == 0 || code_buf.starts_with(b"AutoCAD Binary DXF") {
-        return Ok(false);
+        return Ok(DxfPreflightInfo::default());
     }
 
     let ole_limit = max_ole_bytes();
-
+    let mut info = DxfPreflightInfo::default();
+    let mut sec = ScanSec::Other;
     let mut cur_kind = String::new();
     let mut cur_ole_bytes: usize = 0;
-    let mut saw_geodata = false;
     let mut val_buf = Vec::with_capacity(256);
+
+    // Active BLOCK_RECORD tracking for R14 dynamic-block `ACDBDYNAMICBLOCKTRUENAME2` indirection.
+    let mut br_active = false;
+    let mut br_handle: u64 = 0;
+    let mut br_in_truename_app = false;
+    let mut br_true_name = String::new();
+
+    // Active ENTITIES-section top-level entity `(5 handle, 330 owner_handle)` tracking.
+    let mut ent_active = false;
+    let mut ent_handle: u64 = 0;
+    let mut ent_owner: u64 = 0;
+    let mut in_102_group = false;
+
+    let flush_br = |active: &mut bool,
+                    h: &mut u64,
+                    in_app: &mut bool,
+                    tname: &mut String,
+                    out: &mut HashMap<u64, String>| {
+        if *active && *h != 0 && !tname.is_empty() {
+            out.insert(*h, tname.clone());
+        }
+        *active = false;
+        *h = 0;
+        *in_app = false;
+        tname.clear();
+    };
+
+    let flush_ent = |active: &mut bool,
+                     eh: &mut u64,
+                     oh: &mut u64,
+                     in_102: &mut bool,
+                     out: &mut Vec<(u64, u64)>| {
+        if *active && *eh != 0 && *oh != 0 {
+            out.push((*eh, *oh));
+        }
+        *active = false;
+        *eh = 0;
+        *oh = 0;
+        *in_102 = false;
+    };
 
     loop {
         val_buf.clear();
@@ -370,60 +561,146 @@ pub(crate) fn check_dxf_preflight_limits(path: &Path) -> Result<bool, String> {
             let val_cow = String::from_utf8_lossy(&val_buf);
             let val = val_cow.trim();
             if code == 0 {
+                flush_br(
+                    &mut br_active,
+                    &mut br_handle,
+                    &mut br_in_truename_app,
+                    &mut br_true_name,
+                    &mut info.dynamic_block_true_names,
+                );
+                flush_ent(
+                    &mut ent_active,
+                    &mut ent_handle,
+                    &mut ent_owner,
+                    &mut in_102_group,
+                    &mut info.entities_section_owners,
+                );
                 cur_kind.clear();
                 cur_kind.push_str(&val.to_ascii_uppercase());
                 cur_ole_bytes = 0;
                 if cur_kind == "GEODATA" {
-                    saw_geodata = true;
+                    info.saw_geodata = true;
                 }
-            } else if cur_kind == "LTYPE" && code == 73 {
-                if let Ok(cnt) = val.parse::<i64>() {
-                    if cnt < 0 {
-                        return Err(format!(
-                            "DxfReadError: invalid negative LTYPE element count (group 73 = {cnt})"
-                        ));
+                match cur_kind.as_str() {
+                    "SECTION" => sec = ScanSec::AwaitSectionName,
+                    "ENDSEC" => sec = ScanSec::Other,
+                    "TABLE" if matches!(sec, ScanSec::Tables | ScanSec::BlockRecordTable) => {
+                        sec = ScanSec::AwaitTableName;
                     }
-                    if cnt > MAX_LTYPE_ELEMS {
-                        return Err(format!(
-                            "ResourceLimitExceeded: declared LTYPE element count ({cnt}) exceeds safety limit ({MAX_LTYPE_ELEMS})"
-                        ));
+                    "ENDTAB" if sec == ScanSec::BlockRecordTable => {
+                        sec = ScanSec::Tables;
                     }
+                    "BLOCK_RECORD" if sec == ScanSec::BlockRecordTable => {
+                        br_active = true;
+                    }
+                    k if sec == ScanSec::Entities
+                        && !matches!(
+                            k,
+                            "VERTEX" | "ATTRIB" | "SEQEND" | "BLOCK" | "ENDBLK"
+                        ) =>
+                    {
+                        ent_active = true;
+                    }
+                    _ => {}
                 }
-            } else if cur_kind == "OLE2FRAME" {
-                if ole_limit > 0 {
-                    if code == 90 {
-                        if let Ok(declared) = val.parse::<i64>() {
-                            if declared < 0 || (declared as usize) > ole_limit {
-                                return Err(format!(
-                                    "ResourceLimitExceeded: OLE2FRAME declared data length ({declared}) exceeds safety budget ({ole_limit} bytes)"
-                                ));
+            } else {
+                if sec == ScanSec::AwaitSectionName && code == 2 {
+                    sec = if val.eq_ignore_ascii_case("TABLES") {
+                        ScanSec::Tables
+                    } else if val.eq_ignore_ascii_case("ENTITIES") {
+                        ScanSec::Entities
+                    } else {
+                        ScanSec::Other
+                    };
+                } else if sec == ScanSec::AwaitTableName && code == 2 {
+                    sec = if val.eq_ignore_ascii_case("BLOCK_RECORD") {
+                        ScanSec::BlockRecordTable
+                    } else {
+                        ScanSec::Tables
+                    };
+                } else if br_active {
+                    match code {
+                        5 if br_handle == 0 => {
+                            br_handle = u64::from_str_radix(val, 16).unwrap_or(0);
+                        }
+                        1001 => {
+                            br_in_truename_app =
+                                val.eq_ignore_ascii_case("ACDBDYNAMICBLOCKTRUENAME2")
+                                    || val.eq_ignore_ascii_case("ACDBDYNAMICBLOCKTRUENAME");
+                        }
+                        1000 if br_in_truename_app && br_true_name.is_empty() && !val.is_empty() => {
+                            br_true_name.push_str(val);
+                        }
+                        _ => {}
+                    }
+                } else if ent_active {
+                    match code {
+                        5 if ent_handle == 0 => {
+                            ent_handle = u64::from_str_radix(val, 16).unwrap_or(0);
+                        }
+                        102 => {
+                            if val.starts_with('{') {
+                                in_102_group = true;
+                            } else if val == "}" {
+                                in_102_group = false;
                             }
                         }
-                    } else if code == 310 {
-                        cur_ole_bytes = cur_ole_bytes.saturating_add(val.len() / 2);
-                        if cur_ole_bytes > ole_limit {
+                        330 if !in_102_group && ent_owner == 0 => {
+                            ent_owner = u64::from_str_radix(val, 16).unwrap_or(0);
+                        }
+                        _ => {}
+                    }
+                }
+
+                if cur_kind == "LTYPE" && code == 73 {
+                    if let Ok(cnt) = val.parse::<i64>() {
+                        if cnt < 0 {
                             return Err(format!(
-                                "ResourceLimitExceeded: OLE2FRAME hex payload exceeds safety budget ({ole_limit} bytes)"
+                                "DxfReadError: invalid negative LTYPE element count (group 73 = {cnt})"
+                            ));
+                        }
+                        if cnt > MAX_LTYPE_ELEMS {
+                            return Err(format!(
+                                "ResourceLimitExceeded: declared LTYPE element count ({cnt}) exceeds safety limit ({MAX_LTYPE_ELEMS})"
                             ));
                         }
                     }
-                }
-            } else if cur_kind.starts_with("ACDBASSOC")
-                && cur_kind != "ACDBASSOCPERSSUBENTMANAGER"
-                && code == 90
-            {
-                // Guard against associative-network count bombs (e.g. 500M) without ever rejecting
-                // legitimate `ACAD_TABLE` / `TABLECONTENT` integer cell values (group 91/92),
-                // AutoCAD's `ACDBASSOCPERSSUBENTMANAGER` base subentity-ID sentinel (10^9), or
-                // `AcDbAssocDependency::order` default sentinel (`i32::MAX` = 2147483647).
-                const MAX_ASSOC_COUNT: i64 = 50_000_000;
-                if let Ok(cnt) = val.parse::<i64>() {
-                    let is_dep_order_sentinel =
-                        cur_kind.ends_with("DEPENDENCY") && cnt == i32::MAX as i64;
-                    if cnt > MAX_ASSOC_COUNT && !is_dep_order_sentinel {
-                        return Err(format!(
-                            "ResourceLimitExceeded: {cur_kind} declared count ({cnt}) exceeds safety limit ({MAX_ASSOC_COUNT})"
-                        ));
+                } else if cur_kind == "OLE2FRAME" {
+                    if ole_limit > 0 {
+                        if code == 90 {
+                            if let Ok(declared) = val.parse::<i64>() {
+                                if declared < 0 || (declared as usize) > ole_limit {
+                                    return Err(format!(
+                                        "ResourceLimitExceeded: OLE2FRAME declared data length ({declared}) exceeds safety budget ({ole_limit} bytes)"
+                                    ));
+                                }
+                            }
+                        } else if code == 310 {
+                            cur_ole_bytes = cur_ole_bytes.saturating_add(val.len() / 2);
+                            if cur_ole_bytes > ole_limit {
+                                return Err(format!(
+                                    "ResourceLimitExceeded: OLE2FRAME hex payload exceeds safety budget ({ole_limit} bytes)"
+                                ));
+                            }
+                        }
+                    }
+                } else if cur_kind.starts_with("ACDBASSOC")
+                    && cur_kind != "ACDBASSOCPERSSUBENTMANAGER"
+                    && code == 90
+                {
+                    // Guard against associative-network count bombs (e.g. 500M) without ever rejecting
+                    // legitimate `ACAD_TABLE` / `TABLECONTENT` integer cell values (group 91/92),
+                    // AutoCAD's `ACDBASSOCPERSSUBENTMANAGER` base subentity-ID sentinel (10^9), or
+                    // `AcDbAssocDependency::order` default sentinel (`i32::MAX` = 2147483647).
+                    const MAX_ASSOC_COUNT: i64 = 50_000_000;
+                    if let Ok(cnt) = val.parse::<i64>() {
+                        let is_dep_order_sentinel =
+                            cur_kind.ends_with("DEPENDENCY") && cnt == i32::MAX as i64;
+                        if cnt > MAX_ASSOC_COUNT && !is_dep_order_sentinel {
+                            return Err(format!(
+                                "ResourceLimitExceeded: {cur_kind} declared count ({cnt}) exceeds safety limit ({MAX_ASSOC_COUNT})"
+                            ));
+                        }
                     }
                 }
             }
@@ -434,7 +711,280 @@ pub(crate) fn check_dxf_preflight_limits(path: &Path) -> Result<bool, String> {
             Ok(_) => {}
         }
     }
-    Ok(saw_geodata)
+    flush_br(
+        &mut br_active,
+        &mut br_handle,
+        &mut br_in_truename_app,
+        &mut br_true_name,
+        &mut info.dynamic_block_true_names,
+    );
+    flush_ent(
+        &mut ent_active,
+        &mut ent_handle,
+        &mut ent_owner,
+        &mut in_102_group,
+        &mut info.entities_section_owners,
+    );
+    Ok(info)
+}
+
+fn extract_dynamic_block_true_name(xdata: &acadrust::xdata::ExtendedData) -> Option<String> {
+    for rec in xdata.records() {
+        if rec.application_name.eq_ignore_ascii_case("ACDBDYNAMICBLOCKTRUENAME2")
+            || rec.application_name.eq_ignore_ascii_case("ACDBDYNAMICBLOCKTRUENAME")
+        {
+            for v in &rec.values {
+                if let acadrust::xdata::XDataValue::String(s) = v {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn canonicalize_dynamic_space_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("*MODEL_SPACE") {
+        "*Model_Space".to_string()
+    } else if trimmed.eq_ignore_ascii_case("*PAPER_SPACE") {
+        "*Paper_Space".to_string()
+    } else if let Some(rest) = trimmed
+        .to_ascii_uppercase()
+        .strip_prefix("*PAPER_SPACE")
+    {
+        format!("*Paper_Space{}", &trimmed[trimmed.len() - rest.len()..])
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn is_space_block_name(name: &str) -> bool {
+    let up = name.to_ascii_uppercase();
+    up.starts_with("*MODEL_SPACE") || up.starts_with("*PAPER_SPACE")
+}
+
+/// Resolve R14/legacy dynamic-block `BLOCK_RECORD` owner indirection (`*U` carrying
+/// `1001 ACDBDYNAMICBLOCKTRUENAME2 / 1000 *MODEL_SPACE` or `*PAPER_SPACE*`) so entities whose
+/// `330` owner handle targets the indirect record are losslessly attached to their true space/block.
+/// Returns the count of entities that still failed to resolve into a valid space/block record.
+fn reconcile_block_record_owners(
+    doc: &mut CadDocument,
+    dxf_preflight: Option<&DxfPreflightInfo>,
+) -> usize {
+    let mut raw_true_names: HashMap<Handle, String> = HashMap::new();
+    if let Some(pf) = dxf_preflight {
+        for (&h, name) in &pf.dynamic_block_true_names {
+            if h != 0 {
+                raw_true_names.insert(Handle::new(h), name.clone());
+            }
+        }
+    }
+    for (&h, xdata) in &doc.object_xdata {
+        if !h.is_null() {
+            if let Some(tname) = extract_dynamic_block_true_name(xdata) {
+                raw_true_names.entry(h).or_insert(tname);
+            }
+        }
+    }
+    for br in doc.block_records.iter() {
+        if !br.handle.is_null() && !br.block_entity_handle.is_null() {
+            if let Some(EntityType::Block(blk)) = doc.get_entity(br.block_entity_handle) {
+                if let Some(tname) = extract_dynamic_block_true_name(&blk.common.extended_data) {
+                    raw_true_names.entry(br.handle).or_insert(tname);
+                }
+            }
+        }
+    }
+
+    let mut indir_map: HashMap<Handle, String> = HashMap::new();
+    for (src_h, raw_name) in raw_true_names {
+        let canon = canonicalize_dynamic_space_name(&raw_name);
+        if canon.is_empty() {
+            continue;
+        }
+        if let Some(existing) = doc.block_records.get(&canon) {
+            if existing.handle != src_h {
+                indir_map.insert(src_h, existing.name.clone());
+            } else {
+                indir_map.insert(src_h, existing.name.clone());
+            }
+        } else {
+            let new_h = doc.allocate_handle();
+            let mut br = acadrust::tables::BlockRecord::new(canon.clone());
+            br.handle = new_h;
+            let _ = doc.block_records.add(br);
+            indir_map.insert(src_h, canon);
+        }
+    }
+
+    if !indir_map.is_empty() {
+        let mut reroute: HashMap<Handle, String> = HashMap::new();
+        if let Some(pf) = dxf_preflight {
+            for &(eh, oh) in &pf.entities_section_owners {
+                let ent_h = Handle::new(eh);
+                let own_h = Handle::new(oh);
+                if let Some(target_name) = indir_map.get(&own_h) {
+                    if let Some(e) = doc.get_entity(ent_h) {
+                        if !matches!(
+                            e,
+                            EntityType::AttributeEntity(_)
+                                | EntityType::Block(_)
+                                | EntityType::BlockEnd(_)
+                        ) {
+                            reroute.insert(ent_h, target_name.clone());
+                        }
+                    }
+                }
+            }
+        }
+        for e in doc.entities() {
+            if matches!(
+                e,
+                EntityType::AttributeEntity(_) | EntityType::Block(_) | EntityType::BlockEnd(_)
+            ) {
+                continue;
+            }
+            let eh = e.common().handle;
+            let oh = e.common().owner_handle;
+            if !eh.is_null() {
+                if let Some(target_name) = indir_map.get(&oh) {
+                    reroute
+                        .entry(eh)
+                        .or_insert_with(|| target_name.clone());
+                }
+            }
+        }
+        for br in doc.block_records.iter() {
+            if let Some(target_name) = indir_map.get(&br.handle) {
+                if !br.name.eq_ignore_ascii_case(target_name) {
+                    for &eh in &br.entity_handles {
+                        reroute
+                            .entry(eh)
+                            .or_insert_with(|| target_name.clone());
+                    }
+                }
+            }
+        }
+
+        if !reroute.is_empty() {
+            let ordered_entities: Vec<(Handle, String)> = doc
+                .entities()
+                .filter_map(|e| {
+                    let eh = e.common().handle;
+                    reroute.get(&eh).map(|t| (eh, t.clone()))
+                })
+                .collect();
+
+            for br in doc.block_records.iter_mut() {
+                let br_name = br.name.clone();
+                br.entity_handles.retain(|eh| {
+                    reroute
+                        .get(eh)
+                        .is_none_or(|target| br_name.eq_ignore_ascii_case(target))
+                });
+            }
+
+            let mut target_handles: HashMap<String, Handle> = HashMap::new();
+            for (eh, target_name) in ordered_entities {
+                let target_br_h = if let Some(br) = doc.block_records.get_mut(&target_name) {
+                    if !br.entity_handles.contains(&eh) {
+                        br.entity_handles.push(eh);
+                    }
+                    target_handles.insert(target_name.to_ascii_lowercase(), br.handle);
+                    Some(br.handle)
+                } else {
+                    None
+                };
+                if let Some(th) = target_br_h {
+                    let needs_owner_fix = doc
+                        .get_entity(eh)
+                        .is_some_and(|e| e.common().owner_handle != th);
+                    if needs_owner_fix {
+                        if let Some(ent_mut) = doc.get_entity_mut(eh) {
+                            ent_mut.common_mut().owner_handle = th;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Rewire any Layout object whose `block_record` still points to an indirect `*U` handle.
+        let mut layout_updates: Vec<(Handle, String)> = Vec::new();
+        for (&lh, obj) in &doc.objects {
+            if let ObjectType::Layout(layout) = obj {
+                if let Some(target_name) = indir_map.get(&layout.block_record) {
+                    layout_updates.push((lh, target_name.clone()));
+                }
+            }
+        }
+        for (lh, target_name) in layout_updates {
+            let target_br_h = doc.block_records.get(&target_name).map(|br| br.handle);
+            if let Some(th) = target_br_h {
+                if th != doc.objects.get(&lh).and_then(|o| match o {
+                    ObjectType::Layout(l) => Some(l.block_record),
+                    _ => None,
+                }).unwrap_or(Handle::NULL)
+                {
+                    if let Some(ObjectType::Layout(layout)) = doc.objects.get_mut(&lh) {
+                        layout.block_record = th;
+                    }
+                    if let Some(br) = doc.block_records.get_mut(&target_name) {
+                        if br.layout.is_null() {
+                            br.layout = lh;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Count top-level drawable entities that remain unattached to any BlockRecord, or DXF
+    // ENTITIES-section space entities trapped inside a non-space anonymous/unresolved BlockRecord.
+    let mut owned_in_any_br: HashSet<Handle> = HashSet::new();
+    let mut owned_in_space_br: HashSet<Handle> = HashSet::new();
+    for br in doc.block_records.iter() {
+        let is_space = is_space_block_name(&br.name);
+        for &eh in &br.entity_handles {
+            owned_in_any_br.insert(eh);
+            if is_space {
+                owned_in_space_br.insert(eh);
+            }
+        }
+    }
+    let mut unresolved_handles: HashSet<Handle> = HashSet::new();
+    for e in doc.entities() {
+        if matches!(
+            e,
+            EntityType::AttributeEntity(_) | EntityType::Block(_) | EntityType::BlockEnd(_)
+        ) {
+            continue;
+        }
+        let eh = e.common().handle;
+        if !eh.is_null() && !owned_in_any_br.contains(&eh) {
+            unresolved_handles.insert(eh);
+        }
+    }
+    if let Some(pf) = dxf_preflight {
+        for &(eh, _) in &pf.entities_section_owners {
+            let h = Handle::new(eh);
+            if let Some(e) = doc.get_entity(h) {
+                if !matches!(
+                    e,
+                    EntityType::AttributeEntity(_)
+                        | EntityType::Block(_)
+                        | EntityType::BlockEnd(_)
+                ) && !owned_in_space_br.contains(&h)
+                {
+                    unresolved_handles.insert(h);
+                }
+            }
+        }
+    }
+    unresolved_handles.len()
 }
 
 pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
@@ -458,11 +1008,14 @@ pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
         );
     }
 
-    let dxf_has_geodata_marker = if ext == "dxf" {
-        check_dxf_preflight_limits(path)?
+    let dxf_preflight = if ext == "dxf" {
+        Some(scan_dxf_preflight(path)?)
     } else {
-        false
+        None
     };
+    let dxf_has_geodata_marker = dxf_preflight
+        .as_ref()
+        .is_some_and(|pf| pf.saw_geodata);
 
     let _reading = crate::memory_budget::reading(size, ext == "dwg")?;
     let mut preserved_auxiliary_records = None;
@@ -542,7 +1095,9 @@ pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
     match res {
         Err(_) => Err("acadrust panicked while reading CAD file".to_string()),
         Ok(Err(e)) => Err(e),
-        Ok(Ok((doc, skipped, recovered, diag_count))) => {
+        Ok(Ok((mut doc, skipped, recovered, diag_count))) => {
+            let unresolved_block_records =
+                reconcile_block_record_owners(&mut doc, dxf_preflight.as_ref());
             let mut tz = tz;
             let mut markers = markers;
             let mut seen_markers: HashSet<String> = markers.iter().cloned().collect();
@@ -609,7 +1164,7 @@ pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
                      Set MAIYULAO_CAD_MAX_EXPANDED to raise or 0 to disable."
                 ));
             }
-            let probe = ProbeInfo {
+            let mut probe = ProbeInfo {
                 version_code: ver,
                 tianzheng_suspected: tz,
                 tianzheng_markers: markers,
@@ -625,6 +1180,11 @@ pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
                 minsert_clamped_count,
                 dxf_has_geodata_marker,
             };
+            probe.attach_extra(ProbeExtra {
+                degenerate_entities_dropped: 0,
+                degenerate_entity_samples: Vec::new(),
+                unresolved_block_records,
+            });
             check_ole_budget(&doc)?;
             if size >= TRIM_EVICT_THRESHOLD_BYTES as u64 {
                 crate::maybe_trim_heap(60_000);
@@ -1143,6 +1703,54 @@ mod tests {
             err.contains("ResourceLimitExceeded") && err.contains("DXF file size"),
             "unexpected preflight error: {err}"
         );
+    }
+
+    #[test]
+    fn r14_dynamic_block_owner_indirection_recovers_entities_or_flags_unresolved() {
+        let r14_ok = concat!(
+            "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1014\n0\nENDSEC\n",
+            "0\nSECTION\n2\nTABLES\n",
+            "0\nTABLE\n2\nBLOCK_RECORD\n5\n1\n100\nAcDbSymbolTable\n70\n2\n",
+            "0\nBLOCK_RECORD\n5\n1B\n100\nAcDbSymbolTableRecord\n100\nAcDbBlockTableRecord\n2\n*U\n",
+            "1001\nACDBDYNAMICBLOCKTRUENAME2\n1000\n*PAPER_SPACE\n",
+            "0\nBLOCK_RECORD\n5\n1F\n100\nAcDbSymbolTableRecord\n100\nAcDbBlockTableRecord\n2\n*U\n",
+            "1001\nACDBDYNAMICBLOCKTRUENAME2\n1000\n*MODEL_SPACE\n",
+            "0\nENDTAB\n0\nENDSEC\n",
+            "0\nSECTION\n2\nBLOCKS\n",
+            "0\nBLOCK\n5\n20\n330\n1F\n100\nAcDbEntity\n8\n0\n100\nAcDbBlockBegin\n2\n*U\n70\n0\n10\n0\n20\n0\n30\n0\n3\n*U\n1\n\n",
+            "0\nENDBLK\n5\n21\n330\n1F\n100\nAcDbEntity\n8\n0\n100\nAcDbBlockEnd\n",
+            "0\nENDSEC\n",
+            "0\nSECTION\n2\nENTITIES\n",
+            "0\nLINE\n5\n101\n330\n1F\n100\nAcDbEntity\n8\n0\n100\nAcDbLine\n10\n0\n20\n0\n30\n0\n11\n10\n21\n0\n31\n0\n",
+            "0\nCIRCLE\n5\n102\n330\n1F\n100\nAcDbEntity\n8\n0\n100\nAcDbCircle\n10\n5\n20\n5\n30\n0\n40\n2.5\n",
+            "0\nLINE\n5\n103\n330\n1B\n100\nAcDbEntity\n67\n1\n8\n0\n100\nAcDbLine\n10\n0\n20\n0\n30\n0\n11\n20\n21\n20\n31\n0\n",
+            "0\nENDSEC\n0\nEOF\n",
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let ok_path = dir.path().join("r14_dyn_ok.dxf");
+        fs::write(&ok_path, r14_ok).unwrap();
+        let (doc_ok, probe_ok) = load_cad_doc(&ok_path).unwrap();
+        assert_eq!(probe_ok.unresolved_block_records(), 0);
+        assert_eq!(doc_ok.model_space_entities().count(), 2);
+        assert_eq!(doc_ok.entities_in_block("*Paper_Space").count(), 1);
+
+        // Negative case: `*U` owner record lacks ACDBDYNAMICBLOCKTRUENAME2 so entities cannot be
+        // disambiguated into Model/Paper space -> must report `unresolved_block_records(2)`.
+        let r14_unresolved = concat!(
+            "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1014\n0\nENDSEC\n",
+            "0\nSECTION\n2\nTABLES\n",
+            "0\nTABLE\n2\nBLOCK_RECORD\n5\n1\n100\nAcDbSymbolTable\n70\n1\n",
+            "0\nBLOCK_RECORD\n5\n1F\n100\nAcDbSymbolTableRecord\n100\nAcDbBlockTableRecord\n2\n*U\n",
+            "0\nENDTAB\n0\nENDSEC\n",
+            "0\nSECTION\n2\nENTITIES\n",
+            "0\nLINE\n5\n101\n330\n1F\n100\nAcDbEntity\n8\n0\n100\nAcDbLine\n10\n0\n20\n0\n30\n0\n11\n10\n21\n0\n31\n0\n",
+            "0\nLINE\n5\n102\n330\n1F\n100\nAcDbEntity\n8\n0\n100\nAcDbLine\n10\n0\n20\n5\n30\n0\n11\n10\n21\n5\n31\n0\n",
+            "0\nENDSEC\n0\nEOF\n",
+        );
+        let bad_path = dir.path().join("r14_dyn_unresolved.dxf");
+        fs::write(&bad_path, r14_unresolved).unwrap();
+        let (_, probe_bad) = load_cad_doc(&bad_path).unwrap();
+        assert_eq!(probe_bad.unresolved_block_records(), 2);
     }
 }
 

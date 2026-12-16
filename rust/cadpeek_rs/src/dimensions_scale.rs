@@ -1577,6 +1577,7 @@ pub(crate) enum DegradedReasonKind {
     MissingXrefs,
     XrefBlockedBySandbox,
     DwgSkippedUnknownObjects,
+    UnresolvedBlockRecords,
     MemoryBudgetExceeded,
     DegradedSplineGeometry,
     SceneTruncated,
@@ -1597,6 +1598,8 @@ impl DegradedReasonKind {
             Self::XrefBlockedBySandbox
         } else if raw.starts_with("dwg_skipped_unknown_objects(") {
             Self::DwgSkippedUnknownObjects
+        } else if raw.starts_with("unresolved_block_records(") {
+            Self::UnresolvedBlockRecords
         } else if raw.contains("ResourceLimitExceeded") {
             Self::MemoryBudgetExceeded
         } else if raw.contains("spline") {
@@ -1630,7 +1633,10 @@ impl DegradedReasonKind {
     #[allow(dead_code)]
     pub(crate) fn scope(self) -> DegradedScope {
         match self {
-            Self::MissingXrefs | Self::XrefBlockedBySandbox | Self::DwgSkippedUnknownObjects => {
+            Self::MissingXrefs
+            | Self::XrefBlockedBySandbox
+            | Self::DwgSkippedUnknownObjects
+            | Self::UnresolvedBlockRecords => {
                 DegradedScope::Document
             }
             Self::NonPlanViewport | Self::PerspectiveViewport => DegradedScope::Viewport,
@@ -1649,7 +1655,10 @@ impl DegradedReasonKind {
     pub(crate) fn is_doc_completeness(self) -> bool {
         matches!(
             self,
-            Self::MissingXrefs | Self::XrefBlockedBySandbox | Self::DwgSkippedUnknownObjects
+            Self::MissingXrefs
+                | Self::XrefBlockedBySandbox
+                | Self::DwgSkippedUnknownObjects
+                | Self::UnresolvedBlockRecords
         )
     }
 
@@ -1659,6 +1668,7 @@ impl DegradedReasonKind {
             Self::MissingXrefs => Some("missing_xrefs"),
             Self::XrefBlockedBySandbox => Some("xref_blocked_by_sandbox"),
             Self::DwgSkippedUnknownObjects => Some("dwg_skipped_unknown_objects"),
+            Self::UnresolvedBlockRecords => Some("unresolved_block_records"),
             Self::MemoryBudgetExceeded => Some("memory_budget_exceeded"),
             Self::DegradedSplineGeometry => Some("degraded_spline_geometry"),
             Self::SceneTruncated => Some("scene_truncated"),
@@ -1675,7 +1685,7 @@ impl DegradedReasonKind {
         match self {
             Self::MissingXrefs => 0,
             Self::XrefBlockedBySandbox => 1,
-            Self::DwgSkippedUnknownObjects => 2,
+            Self::DwgSkippedUnknownObjects | Self::UnresolvedBlockRecords => 2,
             Self::MemoryBudgetExceeded => 3,
             Self::DegradedSplineGeometry => 4,
             Self::SceneTruncated => 5,
@@ -1692,6 +1702,7 @@ impl DegradedReasonKind {
             Self::MissingXrefs => format!("missing_xrefs({count})"),
             Self::XrefBlockedBySandbox => format!("xref_blocked_by_sandbox({count})"),
             Self::DwgSkippedUnknownObjects => format!("dwg_skipped_unknown_objects({count})"),
+            Self::UnresolvedBlockRecords => format!("unresolved_block_records({count})"),
             Self::SceneTruncated => format!("block_depth_truncated({count})"),
             Self::NonPlanViewport => "non_plan_viewport".to_string(),
             Self::PerspectiveViewport => "perspective_viewport".to_string(),
@@ -1728,6 +1739,13 @@ pub(crate) fn append_doc_degraded_reasons(
     }
     if probe.minsert_clamped_count > 0 {
         let tag = format!("minsert_grid_clamped({})", probe.minsert_clamped_count);
+        if !reasons.iter().any(|r| r == &tag) {
+            reasons.push(tag);
+        }
+    }
+    let unresolved_br = probe.unresolved_block_records();
+    if unresolved_br > 0 {
+        let tag = DegradedReasonKind::UnresolvedBlockRecords.format_with_count(unresolved_br);
         if !reasons.iter().any(|r| r == &tag) {
             reasons.push(tag);
         }
@@ -1801,6 +1819,13 @@ pub(crate) fn append_scene_doc_degraded_reasons(
     }
     if probe.minsert_clamped_count > 0 {
         let tag = format!("minsert_grid_clamped({})", probe.minsert_clamped_count);
+        if !reasons.iter().any(|r| r == &tag) {
+            reasons.push(tag);
+        }
+    }
+    let unresolved_br = probe.unresolved_block_records();
+    if unresolved_br > 0 {
+        let tag = DegradedReasonKind::UnresolvedBlockRecords.format_with_count(unresolved_br);
         if !reasons.iter().any(|r| r == &tag) {
             reasons.push(tag);
         }

@@ -2651,12 +2651,14 @@ fn inspect_with_rows(
     }
     if probe.invalid_entities > 0 {
         warning_counts.insert("invalid_coordinates".to_string(), probe.invalid_entities);
-        if !probe.invalid_entity_samples.is_empty() {
-            warning_samples.insert(
-                "invalid_coordinates".to_string(),
-                probe.invalid_entity_samples.clone(),
-            );
+        let invalid_samples = probe.clean_invalid_entity_samples();
+        if !invalid_samples.is_empty() {
+            warning_samples.insert("invalid_coordinates".to_string(), invalid_samples);
         }
+    }
+    let unresolved_br = probe.unresolved_block_records();
+    if unresolved_br > 0 {
+        warning_counts.insert("unresolved_block_records".to_string(), unresolved_br);
     }
     if probe.minsert_clamped_count > 0 {
         warning_counts.insert("minsert_grid_clamped".to_string(), probe.minsert_clamped_count);
