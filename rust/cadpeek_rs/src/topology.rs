@@ -2180,6 +2180,12 @@ fn hash_str(h: &mut xxhash_rust::xxh3::Xxh3, s: &str) {
 }
 
 fn normalize_arc_angles_wcs(normal_z: f64, start_angle: f64, end_angle: f64) -> (i64, i64) {
+    let Some(sweep) = cad_kernel::transform::positive_sweep(start_angle, end_angle) else {
+        return (0, 0);
+    };
+    if sweep >= TAU {
+        return (0, 3600);
+    }
     let (s, e) = if normal_z.is_finite() && normal_z < -1e-12 {
         (
             (PI - end_angle).rem_euclid(TAU),
@@ -2711,11 +2717,12 @@ fn hash_entity_local_content(
                             hash_i64(&mut h, hi.1);
                         }
                         acadrust::entities::BoundaryEdge::CircularArc(a) => {
-                            let mut sweep = a.end_angle - a.start_angle;
-                            if sweep <= 1e-9 {
-                                sweep += TAU;
-                            }
-                            let closed = (sweep - TAU).abs() < 1e-4;
+                            let Some(sweep) =
+                                cad_kernel::transform::positive_sweep(a.start_angle, a.end_angle)
+                            else {
+                                continue;
+                            };
+                            let closed = sweep >= TAU;
                             let pts: Vec<(f64, f64)> = (0..9)
                                 .map(|i| {
                                     let ang = a.start_angle + sweep * (i as f64) / 8.0;
@@ -2730,11 +2737,12 @@ fn hash_entity_local_content(
                             hash_bytes(&mut h, &ah.to_le_bytes());
                         }
                         acadrust::entities::BoundaryEdge::EllipticArc(el) => {
-                            let mut sweep = el.end_angle - el.start_angle;
-                            if sweep <= 1e-9 {
-                                sweep += TAU;
-                            }
-                            let closed = (sweep - TAU).abs() < 1e-4;
+                            let Some(sweep) =
+                                cad_kernel::transform::positive_sweep(el.start_angle, el.end_angle)
+                            else {
+                                continue;
+                            };
+                            let closed = sweep >= TAU;
                             let (ax, ay) = (el.major_axis_endpoint.x, el.major_axis_endpoint.y);
                             let (bx, by) = (-ay * el.minor_axis_ratio, ax * el.minor_axis_ratio);
                             let pts: Vec<(f64, f64)> = (0..9)

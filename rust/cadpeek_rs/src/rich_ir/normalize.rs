@@ -2458,11 +2458,12 @@ impl<'a> RichBuildCtx<'a> {
                 if self.subpixel_cull && arc_px < 0.3 {
                     return self.skip_entity(e, "subpixel");
                 }
-                let steps = ((arc_px / 3.0).ceil() as usize).clamp(6, 64);
-                let pts = self.curves.samples(arc, steps, true);
+                let closed = arc.full();
+                let steps = ((arc_px / 3.0).ceil() as usize).clamp(if closed { 12 } else { 6 }, 72);
+                let pts = self.curves.samples(arc, steps, !closed);
                 self.emit_polyline_with_linetype(
                     pts,
-                    false,
+                    closed,
                     style_id,
                     &lt_name,
                     c.linetype_scale,

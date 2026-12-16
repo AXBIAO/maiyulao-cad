@@ -667,19 +667,26 @@ pub fn project_exploded_entity_2d(
             if !ar.radius.is_finite() || ar.radius <= 1e-12 {
                 return Vec::new();
             }
-            let sweep = ar.sweep_angle();
-            if !sweep.is_finite() || sweep <= 1e-9 {
+            let Some(sweep) = cad_kernel::transform::positive_sweep(ar.start_angle, ar.end_angle) else {
                 return Vec::new();
-            }
-            let steps = ((sweep / (PI / 24.0)).ceil() as usize).clamp(8, 72);
-            let pts: Vec<[f64; 2]> = (0..=steps)
+            };
+            let closed = sweep >= std::f64::consts::TAU;
+            let ocs_m = cad_kernel::transform::Mat4::from_ocs_arbitrary_axis(ar.normal);
+            let steps = ((sweep / (PI / 24.0)).ceil() as usize).clamp(if closed { 12 } else { 8 }, 72);
+            let end_step = if closed { steps } else { steps + 1 };
+            let pts: Vec<[f64; 2]> = (0..end_step)
                 .filter_map(|i| {
                     let ang = ar.start_angle + sweep * (i as f64) / (steps as f64);
-                    project_vec3(cam, ar.point_at_angle_wcs(ang))
+                    let local = acadrust::types::Vector3::new(
+                        ar.center.x + ar.radius * ang.cos(),
+                        ar.center.y + ar.radius * ang.sin(),
+                        ar.center.z,
+                    );
+                    project_vec3(cam, ocs_m.transform_point(local))
                 })
                 .collect();
-            if pts.len() >= 2 {
-                vec![(pts, false)]
+            if pts.len() >= if closed { 3 } else { 2 } {
+                vec![(pts, closed)]
             } else {
                 Vec::new()
             }

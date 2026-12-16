@@ -139,7 +139,7 @@ impl ClosedLoopRow {
                 length,
             } => {
                 if let Some(arc) = entity
-                    .filter(|e| !joined && matches!(e.etype.as_str(), "CIRCLE" | "ELLIPSE"))
+                    .filter(|e| !joined && matches!(e.etype.as_str(), "CIRCLE" | "ARC" | "ELLIPSE"))
                     .and_then(|e| e.projected_arc.as_deref())
                 {
                     bounds = ArcMetric::xy(arc.u, arc.v)

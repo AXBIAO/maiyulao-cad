@@ -477,12 +477,19 @@ impl ProjectedArc {
 }
 
 /// Preserve representable arcs, even when their angular span is tiny.
-/// Equal parameters have no span. A nonzero integral turn is a complete circle.
+/// Equal parameters have no span. A nonzero integral turn is a complete circle,
+/// snapping IEEE-754 degree-to-radian ULP drift (`±k * TAU`) cleanly to `TAU`.
 pub fn positive_sweep(start: f64, end: f64) -> Option<f64> {
     use std::f64::consts::TAU;
     let span = end - start;
     if !span.is_finite() || span == 0.0 {
         return None;
+    }
+    let abs_span = span.abs();
+    let turns = (abs_span / TAU).round();
+    let turn_eps = 32.0 * f64::EPSILON * abs_span.max(start.abs()).max(end.abs()).max(TAU);
+    if turns >= 1.0 && (abs_span - turns * TAU).abs() <= turn_eps {
+        return Some(TAU);
     }
     let delta = span.rem_euclid(TAU);
     Some(if delta == 0.0 { TAU } else { delta })
@@ -629,5 +636,32 @@ mod tests {
         let p1 = m.apply_xy(5011.0, 3020.0);
         assert!((p1.0 - 100.0).abs() < 1e-9);
         assert!((p1.1 - 202.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_positive_sweep_full_circle_and_zero_span_boundaries() {
+        use std::f64::consts::TAU;
+        // Zero-span degenerate arcs must return None
+        assert_eq!(positive_sweep(0.0, 0.0), None);
+        assert_eq!(positive_sweep(45_f64.to_radians(), 45_f64.to_radians()), None);
+
+        // Full-circle 360-degree arcs across ULP boundaries (e.g. 20..380 has +1 ULP > TAU)
+        for (s_deg, e_deg) in [
+            (0.0_f64, 360.0_f64),
+            (20.0, 380.0),
+            (380.0, 20.0),
+            (-180.0, 180.0),
+            (1000.0, 1360.0),
+            (0.0, 720.0),
+        ] {
+            let sw = positive_sweep(s_deg.to_radians(), e_deg.to_radians());
+            assert_eq!(sw, Some(TAU), "({s_deg}, {e_deg}) must snap cleanly to full TAU");
+        }
+
+        // Genuinely tiny non-zero sweeps and open almost-full sweeps remain open (< TAU)
+        let tiny = positive_sweep(0.0, 1e-12).unwrap();
+        assert!((tiny - 1e-12).abs() < 1e-20);
+        let almost_full = positive_sweep(0.0, 359.999_f64.to_radians()).unwrap();
+        assert!(almost_full < TAU - 1e-6);
     }
 }

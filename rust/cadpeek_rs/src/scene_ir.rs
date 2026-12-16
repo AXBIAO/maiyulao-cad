@@ -3503,7 +3503,7 @@ impl<'a> BuildCtx<'a> {
             }
         }
         ent.source_document_id = self.source_document_id;
-        ent.nonplot_in_source = self.parent_nonplot;
+        ent.nonplot_in_source = self.parent_nonplot || !self.layers.is_plottable(&ent.layer);
         if ent.insert_handle_path.is_empty() && !self.insert_handle_stack.is_empty() {
             ent.insert_handle_path = self.insert_handle_stack.clone();
         }
@@ -11148,7 +11148,7 @@ pub(crate) fn compute_net_area_for_closed_loop_rows(rows: &[&ClosedLoopRow]) -> 
         if r.vertices.len() < 3 {
             return None;
         }
-        let is_curved = matches!(r.source.as_str(), "circle" | "ellipse" | "spline");
+        let is_curved = matches!(r.source.as_str(), "circle" | "arc" | "ellipse" | "spline");
         contours.push((r.vertices.clone(), Some(r.area), r.origins.support.as_deref().copied(), None, is_curved));
     }
     let (net, _, _, incomplete, _) = strictly_nested_net_and_gross_partitioned(&contours);
@@ -11862,7 +11862,9 @@ fn collect_scene_area_inputs<'a, 's, 'b: 's>(
                         .hatch_area_space += ent.area;
                 }
             }
-            "LWPOLYLINE" | "POLYLINE" | "CIRCLE" | "ELLIPSE" | "SPLINE" if ent.closed_for_area() => {
+            "LWPOLYLINE" | "POLYLINE" | "CIRCLE" | "ARC" | "ELLIPSE" | "SPLINE"
+                if ent.closed_for_area() =>
+            {
                 if let (Some(nb), Some((ex, ey))) = (scope.norm_bbox, cont_axes) {
                     if !bbox_contained_in_axes(ent.bbox, nb, ex, ey) {
                         continue;
@@ -11873,12 +11875,13 @@ fn collect_scene_area_inputs<'a, 's, 'b: 's>(
                         "LWPOLYLINE" => "lwpolyline",
                         "POLYLINE" => "polyline",
                         "CIRCLE" => "circle",
+                        "ARC" => "arc",
                         "SPLINE" => "spline",
                         _ => "ellipse",
                     };
                     let is_analytic = matches!(
                         ent.etype.as_str(),
-                        "CIRCLE" | "ELLIPSE" | "LWPOLYLINE" | "POLYLINE"
+                        "CIRCLE" | "ARC" | "ELLIPSE" | "LWPOLYLINE" | "POLYLINE"
                     );
                     // Map controls are in placed coordinates; viewport rows
                     // already store their areas and lengths in model units.
@@ -11892,7 +11895,7 @@ fn collect_scene_area_inputs<'a, 's, 'b: 's>(
                         .then_some(ent.length)
                         .filter(|l| l.is_finite() && *l > 0.0);
                     let exact_bbox = is_analytic.then_some(ent.bbox);
-                    let is_curved = matches!(ent.etype.as_str(), "CIRCLE" | "ELLIPSE" | "SPLINE")
+                    let is_curved = matches!(ent.etype.as_str(), "CIRCLE" | "ARC" | "ELLIPSE" | "SPLINE")
                         || ent.projected_arc.is_some()
                         || ent.curve_segments.is_some()
                         || !ent.seg_curvatures.is_empty();

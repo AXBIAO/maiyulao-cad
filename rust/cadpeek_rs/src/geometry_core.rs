@@ -119,19 +119,27 @@ pub fn ocs_arc_wcs_angles_xy(
     start_angle: f64,
     end_angle: f64,
 ) -> Option<(f64, f64)> {
+    let tau = std::f64::consts::TAU;
+    let sweep = cad_kernel::transform::positive_sweep(start_angle, end_angle)?;
     let nlen = (normal.x * normal.x + normal.y * normal.y + normal.z * normal.z).sqrt();
     if nlen <= 1e-12 || !nlen.is_finite() {
-        return Some((start_angle, end_angle));
+        return Some(if sweep >= tau {
+            (0.0, tau)
+        } else {
+            (start_angle, end_angle)
+        });
     }
     let nz = normal.z / nlen;
     if nz >= 0.999 {
-        Some((start_angle, end_angle))
+        Some(if sweep >= tau {
+            (0.0, tau)
+        } else {
+            (start_angle, end_angle)
+        })
     } else if nz <= -0.999 {
         // Under arbitrary-axis reflection (-x, y), OCS CCW [start, end] becomes WCS CW,
         // which is equivalent to WCS CCW [PI - end, PI - start].
-        let tau = std::f64::consts::TAU;
-        let sweep = (end_angle - start_angle).rem_euclid(tau);
-        if sweep <= 1e-9 || (tau - sweep).abs() <= 1e-9 {
+        if sweep >= tau {
             Some((0.0, tau))
         } else {
             Some((std::f64::consts::PI - end_angle, std::f64::consts::PI - start_angle))
@@ -222,14 +230,7 @@ pub(crate) fn hatch_arc(edge: &acadrust::entities::BoundaryEdge) -> Option<kurbo
     if !rx.is_finite() || rx <= 1e-12 || !ry.is_finite() || !start.is_finite() || !end.is_finite() {
         return None;
     }
-    let span = end - start;
-    let tau = std::f64::consts::TAU;
-    // A full turn may differ by a few ulps after DXF ellipse conversion.
-    let sweep = if (span.abs() - tau).abs() <= 8. * f64::EPSILON * tau {
-        tau
-    } else {
-        span.rem_euclid(tau)
-    };
+    let sweep = cad_kernel::transform::positive_sweep(start, end)?;
     let sign = if ccw { 1. } else { -1. };
     Some(kurbo::Arc::new((center.x, center.y), (rx, ry), sign * start, sign * sweep, rotation))
 }
