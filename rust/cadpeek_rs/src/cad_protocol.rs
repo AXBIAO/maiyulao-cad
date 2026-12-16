@@ -962,7 +962,7 @@ pub fn extract_protocol_title_block(
     sin_a: f64,
     sheet_bbox: Option<&BBoxDict>,
 ) -> Option<TitleBlockInfo> {
-    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    let norm = crate::inspect_engine::norm_coord;
 
     struct CandidateBlock {
         attribute_bbox: [f64; 4],
@@ -1195,7 +1195,7 @@ pub fn extract_protocol_title_block(
             x1 = x1.max(ja.xy.0);
             y1 = y1.max(ja.xy.1);
         }
-        let attribute_bbox = [r2(x0), r2(y0), r2(x1), r2(y1)];
+        let attribute_bbox = [norm(x0), norm(y0), norm(x1), norm(y1)];
         let ins_area_ratio = if let Some(&(bx0, by0, bx1, by1)) = blk_bboxes.get(&ins.block_name) {
             let base_pt = cad_kernel::block_base_point(doc, &ins.block_name);
             let m = Mat4::from_insert_cell(ins, base_pt, 0, 0, None);
@@ -1234,7 +1234,7 @@ pub fn extract_protocol_title_block(
             + ins_area_ratio * 3.0
             + if has_title_or_no { 1.5 } else { 0.0 };
 
-        let bbox = [r2(x0), r2(y0), r2(x1), r2(y1)];
+        let bbox = [norm(x0), norm(y0), norm(x1), norm(y1)];
         if best_cand.as_ref().is_none_or(|b| score > b.score) {
             best_cand = Some(CandidateBlock {
                 attribute_bbox,
@@ -2458,7 +2458,7 @@ pub fn extract_pslg_title_block(
     let comp_set: HashSet<usize> = comp_idxs.iter().copied().collect();
 
     // Compute complex bbox
-    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    let norm = crate::inspect_engine::norm_coord;
     let mut cx0 = f64::INFINITY;
     let mut cy0 = f64::INFINITY;
     let mut cx1 = f64::NEG_INFINITY;
@@ -2469,7 +2469,7 @@ pub fn extract_pslg_title_block(
         cx1 = cx1.max(faces[idx].bbox[2]);
         cy1 = cy1.max(faces[idx].bbox[3]);
     }
-    let tb_bbox = [r2(cx0), r2(cy0), r2(cx1), r2(cy1)];
+    let tb_bbox = [norm(cx0), norm(cy0), norm(cx1), norm(cy1)];
     let complex_area = ((cx1 - cx0) * (cy1 - cy0)).max(1e-9);
 
     // Directed adjacency helpers: right-neighbor and bottom-neighbor inside the same complex

@@ -32,6 +32,15 @@ use crate::measure_search::*;
 // ---------------------------------------------------------------------------
 // Core inspect & stats implementations
 // ---------------------------------------------------------------------------
+#[inline]
+pub(crate) fn norm_coord(v: f64) -> f64 {
+    if v == 0.0 {
+        0.0
+    } else {
+        v
+    }
+}
+
 pub fn inspect_impl(path_str: &str, layout_arg: &str, auto_rotate: bool) -> Result<InspectOutput, String> {
     inspect_impl_with_opts(path_str, layout_arg, auto_rotate, false)
 }
@@ -355,7 +364,6 @@ fn inspect_with_rows(
         out_tables: &mut Vec<NativeTableItem>,
         non_finite_table_count: &mut usize,
     ) {
-        let r2 = |v: f64| (v * 100.0).round() / 100.0;
         let handle_str = Some(format!("{:X}", tb.common.handle.value()));
         let raw_bb = entity_bbox_rotated_indexed(doc, e, blk_bboxes, Some(xclip_index), 1.0, 0.0, false)
             .unwrap_or((tb.insertion_point.x, tb.insertion_point.y, tb.insertion_point.x, tb.insertion_point.y));
@@ -605,7 +613,12 @@ fn inspect_with_rows(
                 source: "acad_table",
                 layer: ly.to_string(),
                 table_title: first_row_title,
-                bbox: [r2(bb.0), r2(bb.1), r2(bb.2), r2(bb.3)],
+                bbox: [
+                    norm_coord(bb.0),
+                    norm_coord(bb.1),
+                    norm_coord(bb.2),
+                    norm_coord(bb.3),
+                ],
                 row_count: n_rows_usize,
                 col_count: n_cols_usize,
                 cell_count,
@@ -663,7 +676,6 @@ fn inspect_with_rows(
         let Some(br) = cad_kernel::resolve_block_record(doc, bname) else {
             return;
         };
-        let r2 = |v: f64| (v * 100.0).round() / 100.0;
         let sc = affine_scale_est(parent_mat);
         let in_clip = |wx: f64, wy: f64| -> bool {
             clips.iter().all(|clip| clip.passes(wx, wy))
@@ -728,7 +740,7 @@ fn inspect_with_rows(
                             etype: "TEXT".to_string(),
                             layer: ly,
                             aci,
-                            height: r2(t.height * sc),
+                            height: norm_coord(t.height * sc),
                             handle: h_hex,
                             visual_bbox: vb,
                         });
@@ -765,7 +777,7 @@ fn inspect_with_rows(
                             etype: "MTEXT".to_string(),
                             layer: ly,
                             aci,
-                            height: r2(m.height * sc),
+                            height: norm_coord(m.height * sc),
                             handle: h_hex,
                             visual_bbox: vb,
                         });
@@ -800,7 +812,7 @@ fn inspect_with_rows(
                                     etype: "ATTRIB".to_string(),
                                     layer: ly,
                                     aci,
-                                    height: r2(att.height * sc),
+                                    height: norm_coord(att.height * sc),
                                     handle: h_hex,
                                     visual_bbox: vb,
                                 });
@@ -845,7 +857,7 @@ fn inspect_with_rows(
                                     etype: "ATTRIB".to_string(),
                                     layer: ly,
                                     aci,
-                                    height: r2(attdef.height * sc),
+                                    height: norm_coord(attdef.height * sc),
                                     handle: h_hex,
                                     visual_bbox: vb,
                                 });
@@ -883,7 +895,7 @@ fn inspect_with_rows(
                                 etype: "MULTILEADER".to_string(),
                                 layer: ly,
                                 aci,
-                                height: r2(ml.context.text_height * sc),
+                                height: norm_coord(ml.context.text_height * sc),
                                 handle: h_hex,
                                 visual_bbox: None,
                             });
@@ -1016,7 +1028,7 @@ fn inspect_with_rows(
                                     etype: "ATTRIB".to_string(),
                                     layer: att_ly.to_string(),
                                     aci: eff_entity_aci(be, att_ly, layer_states, aci),
-                                    height: r2(att.height * sc),
+                                    height: norm_coord(att.height * sc),
                                     handle: att_h,
                                     visual_bbox: vb,
                                 });
@@ -1112,7 +1124,7 @@ fn inspect_with_rows(
                                         etype: p_etype.to_string(),
                                         layer: ly.clone(),
                                         aci,
-                                        height: r2((th * sc).abs()),
+                                        height: norm_coord((th * sc).abs()),
                                         handle: h_hex.clone(),
                                         visual_bbox: None,
                                     });
@@ -1127,7 +1139,6 @@ fn inspect_with_rows(
         stack.pop();
     }
 
-    let r2 = |v: f64| (v * 100.0).round() / 100.0;
     let mut blk_stack: Vec<String> = Vec::new();
     let mut blk_visit_budget: usize = crate::DEFAULT_MAX_EXPANDED_ENTITIES as usize;
     let mut spline_error_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
@@ -1278,7 +1289,7 @@ fn inspect_with_rows(
                         etype: "TEXT".to_string(),
                         layer: ly,
                         aci,
-                        height: r2(eff_h),
+                        height: norm_coord(eff_h),
                         handle: Some(h_hex_str),
                         visual_bbox: vb,
                     });
@@ -1317,7 +1328,7 @@ fn inspect_with_rows(
                         etype: "MTEXT".to_string(),
                         layer: ly,
                         aci,
-                        height: r2(eff_h),
+                        height: norm_coord(eff_h),
                         handle: Some(h_hex_str),
                         visual_bbox: vb,
                     });
@@ -1347,7 +1358,7 @@ fn inspect_with_rows(
                             etype: "MULTILEADER".to_string(),
                             layer: ly,
                             aci,
-                            height: r2(ml.context.text_height),
+                            height: norm_coord(ml.context.text_height),
                             handle: Some(h_hex_str),
                             visual_bbox: None,
                         });
@@ -1473,7 +1484,7 @@ fn inspect_with_rows(
                             etype: "ATTRIB".to_string(),
                             layer: att_ly.to_owned(),
                             aci,
-                            height: r2(att.height),
+                            height: norm_coord(att.height),
                             handle: Some(att_h),
                             visual_bbox: vb,
                         });
@@ -1618,7 +1629,7 @@ fn inspect_with_rows(
                                     etype: p_etype.to_string(),
                                     layer: ly.clone(),
                                     aci,
-                                    height: r2(th.abs()),
+                                    height: norm_coord(th.abs()),
                                     handle: Some(h_hex_str.clone()),
                                     visual_bbox: None,
                                 });
@@ -1767,7 +1778,7 @@ fn inspect_with_rows(
                         etype: se.etype.clone(),
                         layer: se.layer.clone(),
                         aci: 7,
-                        height: r2(se.height),
+                        height: norm_coord(se.height),
                         handle: if h_upper.is_empty() {
                             None
                         } else {
@@ -2064,14 +2075,14 @@ fn inspect_with_rows(
         for row in &mut tr {
             let (wx, wy) = rot_xy(row.x_min, row.y, icos, isin);
             let (wx2, _) = rot_xy(row.x_max, row.y, icos, isin);
-            row.y = r2(wy);
-            row.x_min = r2(wx.min(wx2));
-            row.x_max = r2(wx.max(wx2));
+            row.y = norm_coord(wy);
+            row.x_min = norm_coord(wx.min(wx2));
+            row.x_max = norm_coord(wx.max(wx2));
         }
         for v in &mut vl {
             let (wx, wy) = rot_xy(v.x, v.y, icos, isin);
-            v.x = r2(wx);
-            v.y = r2(wy);
+            v.x = norm_coord(wx);
+            v.y = norm_coord(wy);
             v.bbox = rot_bbox_aabb(v.bbox, icos, isin);
         }
         for g in &mut gt {
@@ -2085,8 +2096,8 @@ fn inspect_with_rows(
         }
         for c in &mut cc {
             let (wx, wy) = rot_xy(c.x, c.y, icos, isin);
-            c.x = r2(wx);
-            c.y = r2(wy);
+            c.x = norm_coord(wx);
+            c.y = norm_coord(wy);
             c.bbox = rot_bbox_aabb(c.bbox, icos, isin);
         }
         (
@@ -2227,15 +2238,15 @@ fn inspect_with_rows(
                                 0.0,
                             );
                             ps_texts.push(TextItem {
-                                x: r2(ox),
-                                y: r2(oy),
+                                x: norm_coord(ox),
+                                y: norm_coord(oy),
                                 cx: cox,
                                 cy: coy,
                                 text: txt,
                                 etype: "TEXT".to_string(),
                                 layer: ply,
                                 aci: paci,
-                                height: r2(t.height),
+                                height: norm_coord(t.height),
                                 handle: Some(ph_hex),
                                 visual_bbox: vb,
                             });
@@ -2257,15 +2268,15 @@ fn inspect_with_rows(
                                 0.0,
                             );
                             ps_texts.push(TextItem {
-                                x: r2(m.insertion_point.x),
-                                y: r2(m.insertion_point.y),
+                                x: norm_coord(m.insertion_point.x),
+                                y: norm_coord(m.insertion_point.y),
                                 cx: cox,
                                 cy: coy,
                                 text: txt,
                                 etype: "MTEXT".to_string(),
                                 layer: ply,
                                 aci: paci,
-                                height: r2(m.height),
+                                height: norm_coord(m.height),
                                 handle: Some(ph_hex),
                                 visual_bbox: vb,
                             });
@@ -2314,15 +2325,15 @@ fn inspect_with_rows(
                                     0.0,
                                 );
                                 ps_texts.push(TextItem {
-                                    x: r2(ox),
-                                    y: r2(oy),
+                                    x: norm_coord(ox),
+                                    y: norm_coord(oy),
                                     cx: ox,
                                     cy: oy,
                                     text: txt,
                                     etype: "ATTRIB".to_string(),
                                     layer: att_ly.to_owned(),
                                     aci: paci,
-                                    height: r2(att.height),
+                                    height: norm_coord(att.height),
                                     handle: Some(ph_hex.clone()),
                                     visual_bbox: vb,
                                 });
@@ -3868,8 +3879,8 @@ pub(crate) fn prepare_lossless_texts_rs(mut texts: Vec<TextItem>) -> (Vec<TextIt
         (b.x, b.y, b.handle.as_deref().unwrap_or_default()),
     ));
     for t in &mut texts {
-        t.x = (t.x * 100.0).round() / 100.0;
-        t.y = (t.y * 100.0).round() / 100.0;
+        t.x = norm_coord(t.x);
+        t.y = norm_coord(t.y);
     }
     (texts, stitched_added)
 }
@@ -3928,7 +3939,6 @@ pub(crate) fn build_text_rows_rs(texts: &[TextItem]) -> Vec<TextRowItem> {
         }
     });
     let y_tol = (med_h * 0.65).max(1e-12);
-    let r2 = |v: f64| (v * 100.0).round() / 100.0;
 
     let mut groups: Vec<(f64, Vec<&TextItem>)> = Vec::new();
     for it in sorted {
@@ -3970,9 +3980,9 @@ pub(crate) fn build_text_rows_rs(texts: &[TextItem]) -> Vec<TextRowItem> {
                     .collect::<Vec<_>>()
                     .join("  |  ");
                 rows.push(TextRowItem {
-                    y: r2(gy),
-                    x_min: r2(x_min),
-                    x_max: r2(x_max),
+                    y: norm_coord(gy),
+                    x_min: norm_coord(x_min),
+                    x_max: norm_coord(x_max),
                     line,
                 });
                 start = i + 1;
@@ -4007,7 +4017,6 @@ pub(crate) fn extract_vertical_labels_rs(texts: &[TextItem]) -> Vec<VerticalLabe
     let med_single_h = single_hs.get(single_hs.len() / 2).copied().unwrap_or(1e-4).max(1e-4);
     let mut used = vec![false; singles.len()];
     let mut out = Vec::new();
-    let r2 = |v: f64| (v * 100.0).round() / 100.0;
 
     for i in 0..singles.len() {
         if used[i] {
@@ -4054,9 +4063,14 @@ pub(crate) fn extract_vertical_labels_rs(texts: &[TextItem]) -> Vec<VerticalLabe
                     }
                     out.push(VerticalLabelItem {
                         text: label,
-                        x: r2(0.5 * (xmin + xmax)),
-                        y: r2(0.5 * (ymin + ymax)),
-                        bbox: [r2(xmin), r2(ymin), r2(xmax), r2(ymax)],
+                        x: norm_coord(0.5 * (xmin + xmax)),
+                        y: norm_coord(0.5 * (ymin + ymax)),
+                        bbox: [
+                            norm_coord(xmin),
+                            norm_coord(ymin),
+                            norm_coord(xmax),
+                            norm_coord(ymax),
+                        ],
                         char_count: run.len(),
                         layer: singles[run[0]].layer.clone(),
                     });
@@ -4358,7 +4372,6 @@ pub(crate) fn extract_callout_clusters_from_parts(
         }
     }
 
-    let r2 = |v: f64| (v * 100.0).round() / 100.0;
     let mut visited = vec![false; n];
     let mut out = Vec::new();
     for i in 0..n {
@@ -4419,9 +4432,14 @@ pub(crate) fn extract_callout_clusters_from_parts(
         out.push(CalloutClusterItem {
             text,
             lines,
-            x: r2(0.5 * (xmin + xmax)),
-            y: r2(0.5 * (ymin + ymax)),
-            bbox: [r2(xmin), r2(ymin), r2(xmax), r2(ymax)],
+            x: norm_coord(0.5 * (xmin + xmax)),
+            y: norm_coord(0.5 * (ymin + ymax)),
+            bbox: [
+                norm_coord(xmin),
+                norm_coord(ymin),
+                norm_coord(xmax),
+                norm_coord(ymax),
+            ],
             handles,
             layers,
             has_leader_bar: chain_has_bar,

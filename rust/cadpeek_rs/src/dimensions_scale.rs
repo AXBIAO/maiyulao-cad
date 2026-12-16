@@ -2746,12 +2746,12 @@ pub(crate) fn rot_bbox_aabb(bb: [f64; 4], cos_a: f64, sin_a: f64) -> [f64; 4] {
 }
 
 pub(crate) fn rotate_text_item_copy(t: &TextItem, cos_a: f64, sin_a: f64) -> TextItem {
-    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    let norm = crate::inspect_engine::norm_coord;
     let (nx, ny) = rot_xy(t.x, t.y, cos_a, sin_a);
     let (ncx, ncy) = rot_xy(t.cx, t.cy, cos_a, sin_a);
     let mut out = t.clone();
-    out.x = r2(nx);
-    out.y = r2(ny);
+    out.x = norm(nx);
+    out.y = norm(ny);
     out.cx = ncx;
     out.cy = ncy;
     out.visual_bbox = t.visual_bbox.map(|vb| rot_bbox_aabb(vb, cos_a, sin_a));
