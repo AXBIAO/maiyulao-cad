@@ -9722,6 +9722,7 @@ fn solve_components(
 #[derive(Clone)]
 struct ContourNode {
     input: usize,
+    origin_mag: f64,
     spline_partition: Option<usize>,
     sampled_bound: Option<Result<f64, &'static str>>,
     pts: Vec<[f64; 2]>,
@@ -9771,6 +9772,7 @@ impl ContourNode {
         let is_curved = arc.is_some();
         Self {
             input: 0,
+            origin_mag: 0.0,
             spline_partition: None,
             sampled_bound: None,
             pts,
@@ -10009,18 +10011,21 @@ fn polygon_strictly_contained_in_with_tree(
 
     // An inscribed display chord can hide a protruding cap. A straight
     // boundary entering the open unit disk rules out containment. Only
-    // allow the roundoff of the change of basis, not the drafting gap.
+    // allow world-coordinate + change-of-basis roundoff, not the drafting gap.
     if let Some(arc) = inner.support().filter(|_| !outer.is_curved) {
         use geo::{Distance, Euclidean};
         use nalgebra::{Matrix2, Vector2};
         let axes = Matrix2::new(arc.u.0, arc.v.0, arc.u.1, arc.v.1);
         if let Some(inv) = axes.try_inverse() {
-            let margin = 32. * f64::EPSILON * axes.norm() * inv.norm();
+            let coord_mag = inner.origin_mag.max(outer.origin_mag)
+                + arc.center.0.hypot(arc.center.1)
+                + axes.norm();
+            let margin = 8192. * f64::EPSILON * coord_mag * inv.norm();
             let local = |[x, y]: [f64; 2]| {
                 let p = inv * Vector2::new(x - arc.center.0, y - arc.center.1);
                 geo::Coord { x: p.x, y: p.y }
             };
-            if margin < 1. && any_nearby_edge(&|i| {
+            if margin < 0.5 && any_nearby_edge(&|i| {
                 let a = local(outer.pts[i]);
                 let b = local(outer.pts[(i + 1) % outer.pts.len()]);
                 Euclidean.distance(&geo::Point::new(0., 0.), &geo::Line::new(a, b)) < 1. - margin
@@ -10029,7 +10034,7 @@ fn polygon_strictly_contained_in_with_tree(
                     "inner" => inner.input, "outer" => outer.input, "unit_margin" => margin);
                 return false;
             }
-            if margin < 1. {
+            if margin < 0.5 {
                 return point_in_or_on_polygon_fast(arc.center.into(), outer, 0., outer_edge_tree);
             }
         }
@@ -10155,11 +10160,14 @@ fn compute_strict_containment_depths(nodes: &[ContourNode], eps: f64) -> Option<
             }
             // An overlay's uncovered-area allowance can exceed the entire
             // annulus. A failed containment proof is not proof of overlap.
+            let origin_mag = nodes[i].origin_mag.max(nodes[j].origin_mag);
             let contains = match (nodes[i].support(), nodes[j].support()) {
-                (Some(a), Some(b)) => contour_identity::inside_conic(a, b)?,
-                (None, Some(b)) if !nodes[i].is_curved => {
-                    contour_identity::contains_polygon(b, &nodes[i].pts)?
-                }
+                (Some(a), Some(b)) => contour_identity::inside_conic(
+                    a, b, area_i, nodes[j].area, origin_mag,
+                )?,
+                (None, Some(b)) if !nodes[i].is_curved => contour_identity::contains_polygon(
+                    b, &nodes[i].pts, area_i, nodes[j].area, origin_mag,
+                )?,
                 _ if nodes[j].area <= area_i * (1. + CONTAINMENT_ALLOWANCE) => {
                     narrow_containment(&nodes[i], &nodes[j])?
                 }
@@ -10810,7 +10818,7 @@ fn partitioned_area_with_identity(
         let eps_area = eps_len * eps_len;
         let shifted = comp.iter()
             .map(|&ci| shift_area_contour(&contours[valid_idx[ci]], min_x, min_y));
-        local_area(shifted, eps_len, eps_area, |i| {
+        local_area(shifted, min_x.hypot(min_y), eps_len, eps_area, |i| {
             evidence.and_then(|map| map.get(&valid_idx[comp[i]])).copied()
         }, local, budget, |i, prior| {
             if record_aliases {
@@ -10892,8 +10900,10 @@ pub(crate) fn compute_net_area_for_closed_loop_rows(rows: &[&ClosedLoopRow]) -> 
     (!incomplete).then_some(net)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn local_area(
     contours: impl ExactSizeIterator<Item = AreaContour>,
+    origin_mag: f64,
     eps_len: f64,
     eps_area: f64,
     evidence: impl Fn(usize) -> Option<CurveEvidence>,
@@ -10904,6 +10914,7 @@ fn local_area(
 ) -> Option<(f64, f64, usize, bool)> {
     let mut unique = deduplicate_area_contours_local(contours, eps_len, eps_area, duplicate, #[cfg(test)] trace.as_deref_mut());
     for node in &mut unique {
+        node.origin_mag = origin_mag;
         if let Some(source) = evidence(node.input) {
             node.sampled_bound = Some(source.bound);
             node.spline_partition = source.spline_partition;
@@ -10997,7 +11008,7 @@ fn net_area_via_overlay(contours: &[Vec<[f64; 2]>]) -> (f64, usize) {
             )
         })
         .collect();
-    let (net, _gross, cnt, _) = local_area(shifted.into_iter(), eps_len, eps_area, |_| None, &mut OverlayError::default(), &OverlayBudget::default(), |_, _| {}, None).unwrap();
+    let (net, _gross, cnt, _) = local_area(shifted.into_iter(), ox.hypot(oy), eps_len, eps_area, |_| None, &mut OverlayError::default(), &OverlayBudget::default(), |_, _| {}, None).unwrap();
     (net, cnt)
 }
 
@@ -11096,6 +11107,7 @@ struct ClosedContourInput<'a> {
     arc: Option<crate::transform::ProjectedArc>,
     curve_segments: Option<&'a [PolyCurveSeg]>,
     is_curved: bool,
+    gap_bridged: bool,
 }
 
 fn restore_ring_origin(ring: &mut [[f64; 2]], ox: f64, oy: f64) {
@@ -11315,6 +11327,7 @@ fn reconstruct_full_co_conic_open_arcs(
                     arc: Some(full_arc),
                     curve_segments: None,
                     is_curved: true,
+                    gap_bridged: false,
                 });
         }
     }
@@ -11341,16 +11354,149 @@ fn open_poly_intervals(segs: &[PolyCurveSeg]) -> impl Iterator<Item = (usize, Op
     })
 }
 
+fn has_non_collinear_triple(pts: &[[f64; 2]], eps_area: f64) -> bool {
+    let Some(&p0) = pts.first() else {
+        return false;
+    };
+    let mut best = p0;
+    let mut best_d2 = 0.0_f64;
+    for &p in &pts[1..] {
+        let dx = p[0] - p0[0];
+        let dy = p[1] - p0[1];
+        let d2 = dx * dx + dy * dy;
+        if d2 > best_d2 {
+            best_d2 = d2;
+            best = p;
+        }
+    }
+    if best_d2 == 0.0 {
+        return false;
+    }
+    let ux = best[0] - p0[0];
+    let uy = best[1] - p0[1];
+    pts.iter().any(|&p| {
+        let cross = ux * (p[1] - p0[1]) - uy * (p[0] - p0[0]);
+        0.5 * cross.abs() > eps_area
+    })
+}
+
+/// Promote a planar 2D polyline (`LWPOLYLINE` / 2D `POLYLINE` without DXF closure flag) whose
+/// placed start and end vertices coincide within the scale-adaptive closure tolerance into an
+/// intact closed contour for area consumers, keeping `SceneEntity.closed` and `SceneEntity.length`
+/// untouched for queries and length accounting.
+fn planar_polyline_closed_contour<'a>(
+    idx: usize,
+    ent: &'a SceneEntity,
+    space_scale: f64,
+    gap_tol_opt: Option<f64>,
+) -> Option<ClosedContourInput<'a>> {
+    if ent.closed
+        || !matches!(ent.etype.as_str(), "LWPOLYLINE" | "POLYLINE")
+        || !ent.spatial.as_ref().is_none_or(|s| {
+            matches!(s.geometry.as_ref(), spatial::Geometry::Planar { .. })
+        })
+        || ent.points.len() < 4
+    {
+        return None;
+    }
+    let first = *ent.points.first()?;
+    let last = *ent.points.last()?;
+    if ![first[0], first[1], last[0], last[1]]
+        .into_iter()
+        .chain(ent.bbox)
+        .all(f64::is_finite)
+    {
+        return None;
+    }
+    let diag = (ent.bbox[2] - ent.bbox[0]).hypot(ent.bbox[3] - ent.bbox[1]);
+    if !diag.is_finite() || diag <= 0.0 {
+        return None;
+    }
+    let drafting = local_length_tolerance(diag);
+    let roundoff = local_roundoff(drafting);
+    let close_tol = gap_tol_opt
+        .filter(|g| g.is_finite() && *g >= 0.0)
+        .map_or(drafting, |gap| drafting.min(gap * space_scale).max(roundoff));
+    let gap_space = (last[0] - first[0]).hypot(last[1] - first[1]);
+    if !gap_space.is_finite() || gap_space > close_tol {
+        return None;
+    }
+    let ring = if last == first {
+        &ent.points[..ent.points.len() - 1]
+    } else {
+        &ent.points[..]
+    };
+    if ring.len() < 3 {
+        return None;
+    }
+    let (_, eps_area) = ring_tolerances(ent.bbox, drafting);
+    let has_curvs = !ent.seg_curvatures.is_empty() && ent.seg_curvatures.len() + 1 == ent.points.len();
+    if !has_curvs && !has_non_collinear_triple(ring, eps_area) {
+        return None;
+    }
+    let chord_signed =
+        signed_walk_area(ring.iter().map(|&[x, y]| [x - ent.bbox[0], y - ent.bbox[1]]));
+    let delta_sum: f64 = if has_curvs {
+        ent.seg_curvatures.iter().map(|&(d, _)| d).sum()
+    } else {
+        0.0
+    };
+    let area_space = (chord_signed + delta_sum).abs();
+    let inv_scale = 1.0 / space_scale;
+    let inv_scale2 = inv_scale * inv_scale;
+    let exact_area = (area_space.is_finite() && area_space > eps_area)
+        .then_some(area_space * inv_scale2);
+    let exact_perim = (ent.length.is_finite() && ent.length > 0.0)
+        .then_some(ent.length + gap_space * inv_scale);
+    let curve_segments = ent.curve_segments.as_deref().map(Vec::as_slice);
+    let is_curved = curve_segments.is_some() || has_curvs;
+    let src = if ent.etype == "LWPOLYLINE" {
+        "lwpolyline"
+    } else {
+        "polyline"
+    };
+    Some(ClosedContourInput {
+        rows: vec![idx],
+        pts: std::borrow::Cow::Borrowed(ring),
+        layer: ent.layer.clone(),
+        src,
+        exact_area,
+        exact_perim,
+        exact_bbox: Some(ent.bbox),
+        arc: None,
+        curve_segments,
+        is_curved,
+        gap_bridged: gap_space > roundoff,
+    })
+}
+
 fn arc_sample_interval(arc: crate::transform::ProjectedArc, i: usize, n: usize) -> crate::transform::ProjectedArc {
     let step = arc.sweep / n as f64;
     crate::transform::ProjectedArc { start: arc.start + step * i as f64, sweep: step, ..arc }
 }
 
-fn collect_scene_area_inputs<'a>(
+trait AreaScopeArg<'s, 'b: 's> {
+    fn into_scope_and_gap(self) -> (&'s AreaCollectScope<'b>, Option<f64>);
+}
+
+impl<'s, 'b: 's> AreaScopeArg<'s, 'b> for &'s AreaCollectScope<'b> {
+    fn into_scope_and_gap(self) -> (&'s AreaCollectScope<'b>, Option<f64>) {
+        (self, None)
+    }
+}
+
+impl<'s, 'b: 's> AreaScopeArg<'s, 'b> for (&'s AreaCollectScope<'b>, Option<f64>) {
+    fn into_scope_and_gap(self) -> (&'s AreaCollectScope<'b>, Option<f64>) {
+        self
+    }
+}
+
+fn collect_scene_area_inputs<'a, 's, 'b: 's>(
     scene: &'a NormalizedScene,
     candidate_indices: Option<Vec<usize>>,
-    scope: &AreaCollectScope<'_>,
+    scope_arg: impl AreaScopeArg<'s, 'b>,
 ) -> CollectedSceneAreaInputs<'a> {
+    let (scope, gap_tol_opt) = scope_arg.into_scope_and_gap();
     let layer_set: HashSet<String> = scope
         .layers
         .iter()
@@ -11494,7 +11640,36 @@ fn collect_scene_area_inputs<'a>(
                             arc: ent.projected_arc.as_deref().copied(),
                             curve_segments: ent.curve_segments.as_deref().map(Vec::as_slice),
                             is_curved,
+                            gap_bridged: false,
                         });
+                }
+            }
+            "LWPOLYLINE" | "POLYLINE"
+                if !ent.closed
+                    && planar_polyline_closed_contour(
+                        idx,
+                        ent,
+                        scene.space_scale(&ent.space),
+                        gap_tol_opt,
+                    )
+                    .is_some() =>
+            {
+                if let (Some(nb), Some((ex, ey))) = (scope.norm_bbox, cont_axes) {
+                    if !bbox_contained_in_axes(ent.bbox, nb, ex, ey) {
+                        continue;
+                    }
+                }
+                if let Some(ci) = planar_polyline_closed_contour(
+                    idx,
+                    ent,
+                    scene.space_scale(&ent.space),
+                    gap_tol_opt,
+                ) {
+                    by_space
+                        .entry(ent.space.clone())
+                        .or_default()
+                        .closed_contours
+                        .push(ci);
                 }
             }
             "LINE" | "ARC" | "LWPOLYLINE" | "POLYLINE" | "ELLIPSE" | "SPLINE" if !ent.closed => {
@@ -11668,13 +11843,16 @@ fn compute_closed_loops_with_all_opts_budgeted(
     } = collect_scene_area_inputs(
         scene,
         candidate_indices,
-        &AreaCollectScope {
-            layers,
-            frozen_layers: None,
-            norm_bbox,
-            include_nonplot_layers,
-            include_occluded,
-        },
+        (
+            &AreaCollectScope {
+                layers,
+                frozen_layers: None,
+                norm_bbox,
+                include_nonplot_layers,
+                include_occluded,
+            },
+            gap_tol_opt,
+        ),
     );
 
     let m2_factor = scene.units.to_meters.map(|m| m * m);
@@ -11782,6 +11960,12 @@ fn compute_closed_loops_with_all_opts_budgeted(
             let Some(local) = ci.prepare(&mut reusable_ov, &mut ring_buffer, &mut shifted) else {
                 continue;
             };
+            if ci.gap_bridged {
+                gap_snapped_count += 1;
+                *by_layer_used_approx
+                    .entry(ci.layer.to_ascii_lowercase())
+                    .or_insert(false) = true;
+            }
             let [ci_ox, ci_oy, _, _] = local.bbox;
             let ci_eps_area = local.eps_area;
             if let Some(shapes) = local.shapes {
@@ -12799,13 +12983,16 @@ fn prepare_model_region_contours(
     let CollectedSceneAreaInputs { mut by_space, .. } = collect_scene_area_inputs(
         model_scene,
         None,
-        &AreaCollectScope {
-            layers: layers_filter,
-            frozen_layers: Some(frozen_layers),
-            norm_bbox: None,
-            include_nonplot_layers,
-            include_occluded,
-        },
+        (
+            &AreaCollectScope {
+                layers: layers_filter,
+                frozen_layers: Some(frozen_layers),
+                norm_bbox: None,
+                include_nonplot_layers,
+                include_occluded,
+            },
+            gap_tol,
+        ),
     );
 
     let med_text_h_world = median_text_height_world(model_scene);
@@ -12893,13 +13080,13 @@ fn prepare_model_region_contours(
                         if split_ring_area(&ring, ci_eps_area).is_some() {
                             restore_ring_origin(&mut ring, ci_ox, ci_oy);
                             contours.push((ring, None, None, None, ci.is_curved));
-                            source_approx.push(ci.is_curved);
+                            source_approx.push(ci.is_curved || ci.gap_bridged);
                         }
                     }
                 }
             } else {
                 let exact_world = ci.exact_area;
-                let src_approx = ci.src == "spline" || (ci.is_curved && exact_world.is_none());
+                let src_approx = ci.gap_bridged || ci.src == "spline" || (ci.is_curved && exact_world.is_none());
                 contours.push((
                     ci.pts.into_owned(),
                     exact_world,
@@ -13228,7 +13415,11 @@ fn evaluate_region_with_clips<C: std::borrow::Borrow<AreaContour>>(
         let shifted = comp.iter()
             .map(|&ci| shift_area_contour(prepared.contours[ci].borrow(), ox, oy));
         let comp_source_approx = comp.iter().any(|&ci| prepared.source_approx[ci]);
-        let unique = deduplicate_area_contours_local(shifted, eps_len, eps_area, |_, _| {}, #[cfg(test)] None);
+        let mut unique = deduplicate_area_contours_local(shifted, eps_len, eps_area, |_, _| {}, #[cfg(test)] None);
+        let origin_mag = ox.hypot(oy);
+        for node in &mut unique {
+            node.origin_mag = origin_mag;
+        }
         if unique.is_empty() {
             continue;
         }
@@ -16863,6 +17054,126 @@ mod tests {
             res.degraded_reasons.iter().any(|r| r.contains("ResourceLimitExceeded")),
             "degraded_reasons={:?}",
             res.degraded_reasons
+        );
+    }
+
+    #[test]
+    fn test_p0_conic_tangent_and_inscribed_polygon_containment_with_world_offset() {
+        use crate::transform::ProjectedArc;
+
+        // 1. Coaxial ellipses sharing exact major semi-axis a = 25, b_outer = 10 > b_inner = 8
+        let outer_ell = ProjectedArc {
+            center: (0.0, 0.0),
+            u: (25.0, 0.0),
+            v: (0.0, 10.0),
+            start: 0.0,
+            sweep: TAU,
+        };
+        let inner_ell = ProjectedArc {
+            center: (0.0, 0.0),
+            u: (25.0, 0.0),
+            v: (0.0, 8.0),
+            start: 0.0,
+            sweep: TAU,
+        };
+        assert_eq!(
+            contour_identity::inside_conic(inner_ell, outer_ell, 200.0 * PI, 250.0 * PI, 900.0),
+            Some(true)
+        );
+        // Protruding inner conic must return Some(false)
+        let protruding_ell = ProjectedArc {
+            center: (0.01, 0.0),
+            ..inner_ell
+        };
+        assert_eq!(
+            contour_identity::inside_conic(protruding_ell, outer_ell, 200.0 * PI, 250.0 * PI, 900.0),
+            Some(false)
+        );
+
+        // 2. Inscribed straight polygon whose vertices lie on the circle boundary (with world-offset roundoff)
+        let circle = ProjectedArc {
+            center: (0.0, 0.0),
+            u: (4.0, 0.0),
+            v: (0.0, 4.0),
+            start: 0.0,
+            sweep: TAU,
+        };
+        let inscribed_tri = [
+            [4.0 * (1.0 + 3.5e-14), 0.0],
+            [0.0, 4.0],
+            [-3.2, -2.4],
+        ];
+        assert_eq!(
+            contour_identity::contains_polygon(circle, &inscribed_tri, 12.0, 16.0 * PI, 400.0),
+            Some(true)
+        );
+        let outside_tri = [[4.01, 0.0], [0.0, 4.0], [-3.2, -2.4]];
+        assert_eq!(
+            contour_identity::contains_polygon(circle, &outside_tri, 12.0, 16.0 * PI, 400.0),
+            Some(false)
+        );
+
+        // 3. Tangent circle inside a 5-vertex (non-rect-shortcut) stitched square shifted from world origin
+        let r = 7.0_f64;
+        let eps_round = 4.5e-12; // world-coordinate roundoff before shifting by (300, 220)
+        let sq_pts = vec![
+            [0.0, 0.0],
+            [2.0 * r, 0.0],
+            [2.0 * r, 2.0 * r],
+            [0.0, 2.0 * r],
+            [0.0, 0.6 * r], // 5th collinear vertex disables O(1) is_axis_aligned_rect shortcut
+        ];
+        let mut outer_node = ContourNode::new(
+            sq_pts,
+            [0.0, 0.0, 2.0 * r, 2.0 * r],
+            4.0 * r * r,
+            None,
+            1e-6,
+        );
+        outer_node.origin_mag = 380.0;
+        let inner_arc = ProjectedArc {
+            center: (r - eps_round, r),
+            u: (r, 0.0),
+            v: (0.0, r),
+            start: 0.0,
+            sweep: TAU,
+        };
+        let mut inner_node = ContourNode::new(
+            overlay_conic(&inner_arc, 64),
+            [-eps_round, 0.0, 2.0 * r - eps_round, 2.0 * r],
+            PI * r * r,
+            Some(inner_arc),
+            1e-6,
+        );
+        inner_node.origin_mag = 380.0;
+        let depths = compute_strict_containment_depths(&[outer_node, inner_node], 1e-4).unwrap();
+        assert_eq!(depths, vec![0, 1]);
+
+        // 4. Near-duplicate equal-area small circles displaced by sub-nanometer offset at distant world origin
+        // must reject strict containment (`Some(false)`) rather than stalling with `None`.
+        let small_a = ProjectedArc {
+            center: (0.0, 0.0),
+            u: (0.08, 0.0),
+            v: (0.0, 0.08),
+            start: 0.0,
+            sweep: TAU,
+        };
+        let small_b = ProjectedArc {
+            center: (1.1e-10, 0.0),
+            u: (0.08 * (1.0 - 9e-11), 0.0),
+            v: (0.0, 0.08 * (1.0 - 9e-11)),
+            start: 0.0,
+            sweep: TAU,
+        };
+        assert_eq!(
+            contour_identity::inside_conic(
+                small_b,
+                small_a,
+                PI * 0.08 * 0.08 * (1.0 - 1.8e-10),
+                PI * 0.08 * 0.08,
+                220.0,
+            ),
+            Some(false)
         );
     }
 }

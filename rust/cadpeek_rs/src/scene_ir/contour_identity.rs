@@ -116,31 +116,119 @@ pub(super) fn contains_point(arc: ProjectedArc, [x, y]: [f64; 2]) -> bool {
     })
 }
 
-pub(super) fn contains_polygon(arc: ProjectedArc, points: &[[f64; 2]]) -> Option<bool> {
-    // The inverse affine image is a convex disk: if both endpoints are
-    // covered then so is every point of the segment between them.
+fn local_disk_guard(basis: &Matrix2<f64>, inv: &Matrix2<f64>) -> f64 {
+    32. * f64::EPSILON * basis.norm() * inv.norm()
+}
+
+fn world_tangency_guard(
+    arc: ProjectedArc,
+    basis: &Matrix2<f64>,
+    inv: &Matrix2<f64>,
+    origin_mag: f64,
+    local_guard: f64,
+) -> f64 {
+    let coord_mag = origin_mag + arc.center.0.hypot(arc.center.1) + basis.norm();
+    let g = 8192. * f64::EPSILON * coord_mag * inv.norm();
+    if g.is_finite() && g < 0.05 {
+        g.max(local_guard)
+    } else {
+        local_guard
+    }
+}
+
+pub(super) fn contains_polygon(
+    arc: ProjectedArc,
+    points: &[[f64; 2]],
+    inner_area: f64,
+    outer_area: f64,
+    origin_mag: f64,
+) -> Option<bool> {
+    // The inverse affine image is a convex disk: if both endpoints of every
+    // straight edge lie in the closed unit disk, the entire chord lies inside
+    // the closed unit disk, even when vertices touch the boundary (`radius == 1`).
     let basis = axes(arc);
     let inv = basis.try_inverse()?;
-    let guard = 32. * f64::EPSILON * inv.norm() * basis.norm();
-    if !guard.is_finite() || guard >= 1. {
+    let local_guard = local_disk_guard(&basis, &inv);
+    if !local_guard.is_finite() || local_guard >= 0.5 {
         return None;
     }
-    let mut inside = Some(true);
+    let tangency_guard = world_tangency_guard(arc, &basis, &inv, origin_mag, local_guard);
+    let distinct_area = outer_area - inner_area > 8. * tangency_guard * outer_area;
+    let outer_guard = if distinct_area { tangency_guard } else { local_guard };
+    let mut max_radius = 0.0_f64;
     for &[x, y] in points {
         let radius = (inv * Vector2::new(x - arc.center.0, y - arc.center.1)).norm();
-        if radius > 1. + guard {
+        if !radius.is_finite() {
+            return None;
+        }
+        if radius > 1. + outer_guard {
             return Some(false);
         }
-        if !radius.is_finite() || radius >= 1. - guard {
-            inside = None;
+        max_radius = max_radius.max(radius);
+    }
+    if max_radius < 1. - local_guard || distinct_area {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// Exact maximum norm `max_{||u||=1} ||delta + map * u||` in the outer unit disk.
+fn max_ellipse_norm_in_unit_disk(delta: Vector2<f64>, map: Matrix2<f64>) -> Option<f64> {
+    let svd = map.svd(true, false);
+    let u_mat = svd.u?;
+    let local_delta = u_mat.transpose() * delta;
+    let mut s1 = svd.singular_values[0].abs();
+    let mut s2 = svd.singular_values[1].abs();
+    let mut d1 = local_delta.x.abs();
+    let mut d2 = local_delta.y.abs();
+    if ![s1, s2, d1, d2].into_iter().all(f64::is_finite) {
+        return None;
+    }
+    if s1 < s2 {
+        std::mem::swap(&mut s1, &mut s2);
+        std::mem::swap(&mut d1, &mut d2);
+    }
+    // By reflection symmetry into the first quadrant `[0, pi/2]`, both `(d1 + s1 cos phi)^2`
+    // and `(d2 + s2 sin phi)^2` are maximized on `phi in [0, pi/2]`, where
+    // `h(phi) = s2*d2/sin(phi) - s1*d1/cos(phi) - (s1^2 - s2^2)` is strictly decreasing.
+    let mut max_r = (d1 + s1).hypot(d2).max(d1.hypot(d2 + s2));
+    let diff_sq = (s1 - s2) * (s1 + s2);
+    if s2 * d2 == 0.0 {
+        return Some(max_r);
+    }
+    if s1 * d1 == 0.0 {
+        if diff_sq > s2 * d2 {
+            let sin_phi = (s2 * d2) / diff_sq;
+            let cos_phi = (1.0 - sin_phi * sin_phi).max(0.0).sqrt();
+            max_r = max_r.max((s1 * cos_phi).hypot(d2 + s2 * sin_phi));
+        }
+        return Some(max_r);
+    }
+    let (mut lo, mut hi) = (0.0_f64, std::f64::consts::FRAC_PI_2);
+    for _ in 0..64 {
+        let mid = 0.5 * (lo + hi);
+        let (s, c) = mid.sin_cos();
+        let g = s2 * d2 * c - s1 * d1 * s - diff_sq * s * c;
+        if g > 0.0 {
+            lo = mid;
+        } else {
+            hi = mid;
         }
     }
-    inside
+    let (s, c) = (0.5 * (lo + hi)).sin_cos();
+    Some(max_r.max((d1 + s1 * c).hypot(d2 + s2 * s)))
 }
 
 /// Work in the outer unit disk. Neither the area ratio nor a vertex of an
 /// inscribed polygon is evidence of containment on the supporting curves.
-pub(super) fn inside_conic(inner: ProjectedArc, outer: ProjectedArc) -> Option<bool> {
+pub(super) fn inside_conic(
+    inner: ProjectedArc,
+    outer: ProjectedArc,
+    inner_area: f64,
+    outer_area: f64,
+    origin_mag: f64,
+) -> Option<bool> {
     let basis = axes(outer);
     let inv = basis.try_inverse()?;
     let delta = inv
@@ -149,33 +237,30 @@ pub(super) fn inside_conic(inner: ProjectedArc, outer: ProjectedArc) -> Option<b
             inner.center.1 - outer.center.1,
         );
     let map = inv * axes(inner);
-    let guard = 32. * f64::EPSILON * inv.norm() * basis.norm();
-    if !guard.is_finite() || !map.iter().chain(delta.iter()).all(|x| x.is_finite()) {
+    let local_guard = local_disk_guard(&basis, &inv);
+    if !local_guard.is_finite()
+        || local_guard >= 0.5
+        || !map.iter().chain(delta.iter()).all(|x| x.is_finite())
+    {
         return None;
     }
+    let tangency_guard = world_tangency_guard(outer, &basis, &inv, origin_mag, local_guard);
+    let distinct_area = outer_area - inner_area > 8. * tangency_guard * outer_area;
+    let outer_guard = if distinct_area { tangency_guard } else { local_guard };
     let radii = map.singular_values();
     let d = delta.norm();
-    if d + radii.max() < 1. - guard {
+    if d + radii.max() < 1. - local_guard {
         return Some(true);
     }
-    if radii.max() > 1. + guard || d + radii.min() > 1. + guard {
+    if radii.max() > 1. + outer_guard || d + radii.min() > 1. + outer_guard {
         return Some(false);
     }
-    // For eccentric, off-centre ellipses the disk bounds can be inconclusive.
-    // Every intervening arc lies within sigma_max * sagitta of its chord.
-    for n in [16, 64, 256, 1024, 4096] {
-        let step = std::f64::consts::TAU / n as f64;
-        let mut max_radius = 0_f64;
-        for i in 0..n {
-            let (s, c) = (step * i as f64).sin_cos();
-            max_radius = max_radius.max((delta + map * Vector2::new(c, s)).norm());
-            if max_radius > 1. + guard {
-                return Some(false);
-            }
-        }
-        if max_radius + radii.max() * (1. - (step * 0.5).cos()) < 1. - guard {
-            return Some(true);
-        }
+    let max_radius = max_ellipse_norm_in_unit_disk(delta, map)?;
+    if max_radius > 1. + outer_guard {
+        return Some(false);
+    }
+    if max_radius < 1. - local_guard || distinct_area {
+        return Some(true);
     }
     None
 }
