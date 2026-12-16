@@ -71,10 +71,31 @@ enum BoundedLineResult {
     Eof,
     Line,
     TooLong(usize),
+    InvalidUtf8,
+}
+
+pub(crate) fn strip_optional_utf8_bom(s: &str) -> &str {
+    s.strip_prefix('\u{feff}').unwrap_or(s)
+}
+
+fn is_lsp_header_start(trimmed: &str) -> bool {
+    let Some((name, _)) = trimmed.split_once(':') else {
+        return false;
+    };
+    let field = name.trim();
+    field.eq_ignore_ascii_case("content-length") || field.eq_ignore_ascii_case("content-type")
+}
+
+fn is_valid_http_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// Read at most `max_bytes` bytes of a single line from `reader`, preventing unbounded heap
-/// allocation when an untrusted client omits newline terminators.
+/// allocation when an untrusted client omits newline terminators and checking byte length
+/// before UTF-8 validation so multi-byte codepoints split at `max_bytes` still report `TooLong`.
 fn read_line_bounded<R: BufRead>(
     reader: &mut R,
     buf: &mut String,
@@ -82,17 +103,28 @@ fn read_line_bounded<R: BufRead>(
 ) -> io::Result<BoundedLineResult> {
     buf.clear();
     let limit = (max_bytes as u64).saturating_add(1);
-    let n = reader.take(limit).read_line(buf)?;
+    let mut raw = Vec::new();
+    let n = reader.take(limit).read_until(b'\n', &mut raw)?;
     if n == 0 {
         return Ok(BoundedLineResult::Eof);
     }
-    if n > max_bytes && !buf.ends_with('\n') {
+    if n > max_bytes && !raw.ends_with(b"\n") {
         return Ok(BoundedLineResult::TooLong(n));
     }
-    if buf.trim_end_matches(&['\r', '\n'][..]).len() > max_bytes {
-        return Ok(BoundedLineResult::TooLong(buf.len()));
+    let mut trimmed_len = raw.len();
+    while trimmed_len > 0 && matches!(raw[trimmed_len - 1], b'\r' | b'\n') {
+        trimmed_len -= 1;
     }
-    Ok(BoundedLineResult::Line)
+    if trimmed_len > max_bytes {
+        return Ok(BoundedLineResult::TooLong(trimmed_len));
+    }
+    match String::from_utf8(raw) {
+        Ok(s) => {
+            *buf = s;
+            Ok(BoundedLineResult::Line)
+        }
+        Err(_) => Ok(BoundedLineResult::InvalidUtf8),
+    }
 }
 
 fn read_next_mcp_message_ex<R: BufRead>(
@@ -112,38 +144,58 @@ fn read_next_mcp_message_ex<R: BufRead>(
             BoundedLineResult::TooLong(n) => {
                 return Err(McpFrameError {
                     message: format!(
-                        "Invalid Request: line length >= {n} exceeds maximum allowed {MAX_MCP_MESSAGE_BYTES} bytes"
+                        "Message too large: line length >= {n} exceeds maximum allowed {MAX_MCP_MESSAGE_BYTES} bytes"
                     ),
                     framing: WireFraming::Newline,
                     code: -32600,
                     recoverable: false,
                 });
             }
+            BoundedLineResult::InvalidUtf8 => {
+                return Err(McpFrameError {
+                    message: "Parse error: MCP request line is not valid UTF-8".to_string(),
+                    framing: WireFraming::Newline,
+                    code: -32700,
+                    recoverable: true,
+                });
+            }
             BoundedLineResult::Line => {}
         }
-        let trimmed = first_line.trim();
+        if first_line.starts_with('\u{feff}') {
+            first_line.drain(..'\u{feff}'.len_utf8());
+        }
+        let trimmed = strip_optional_utf8_bom(first_line.trim());
         if trimmed.is_empty() {
             continue;
         }
-        if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        // Only enter LSP/MCP Content-Length header framing when the line explicitly starts
+        // with `Content-Length:` or `Content-Type:` (case-insensitive). All other lines
+        // (JSON objects, bare `null`/`123`/arrays, or malformed garbage) are handled as
+        // single newline-delimited frames so malformed first lines never wedge the session.
+        if !is_lsp_header_start(trimmed) {
             if trimmed.len() > MAX_MCP_MESSAGE_BYTES {
                 return Err(McpFrameError {
                     message: format!(
-                        "Invalid Request: message length {} exceeds maximum allowed {} bytes",
+                        "Message too large: message length {} exceeds maximum allowed {} bytes",
                         trimmed.len(),
                         MAX_MCP_MESSAGE_BYTES
                     ),
                     framing: WireFraming::Newline,
                     code: -32600,
-                    recoverable: true,
+                    recoverable: false,
                 });
             }
-            // serde_json accepts leading and trailing JSON whitespace. Reuse
-            // the line allocation instead of cloning a potentially 32 MiB frame.
             first_line.truncate(first_line.trim_end().len());
-            let start = first_line.len() - first_line.trim_start().len();
-            if start > 0 {
-                first_line.drain(..start);
+            let lead_ws = first_line.len() - first_line.trim_start().len();
+            if lead_ws > 0 {
+                first_line.drain(..lead_ws);
+            }
+            if first_line.starts_with('\u{feff}') {
+                first_line.drain(..'\u{feff}'.len_utf8());
+            }
+            let lead_after_bom = first_line.len() - first_line.trim_start().len();
+            if lead_after_bom > 0 {
+                first_line.drain(..lead_after_bom);
             }
             return Ok(Some((first_line, WireFraming::Newline)));
         }
@@ -158,33 +210,37 @@ fn read_next_mcp_message_ex<R: BufRead>(
                 recoverable: false,
             });
         }
-        // Check for LSP/MCP Content-Length header framing
         let mut saw_cl_header = false;
-        let mut content_length: Option<Result<usize, String>> =
-            parse_content_length_header_checked(trimmed, &mut saw_cl_header);
+        let mut content_length: Option<usize> = match parse_content_length_header_checked(
+            trimmed,
+            &mut saw_cl_header,
+        ) {
+            Some(Ok(len)) => Some(len),
+            Some(Err((code, recoverable, msg))) => {
+                return Err(McpFrameError {
+                    message: msg,
+                    framing: WireFraming::ContentLength,
+                    code,
+                    recoverable,
+                });
+            }
+            None => None,
+        };
         let mut header_line = String::new();
         let mut header_count = 1usize;
         loop {
             match read_line_bounded(reader, &mut header_line, MAX_MCP_HEADER_LINE_BYTES).map_err(
                 |e| McpFrameError {
                     message: format!("MCP header read failed: {e}"),
-                    framing: if saw_cl_header || trimmed.contains(':') {
-                        WireFraming::ContentLength
-                    } else {
-                        WireFraming::Newline
-                    },
+                    framing: WireFraming::ContentLength,
                     code: -32700,
                     recoverable: false,
                 },
             )? {
                 BoundedLineResult::Eof => {
                     return Err(McpFrameError {
-                        message: "Unexpected EOF while reading MCP headers".to_string(),
-                        framing: if saw_cl_header || trimmed.contains(':') {
-                            WireFraming::ContentLength
-                        } else {
-                            WireFraming::Newline
-                        },
+                        message: "Parse error: unexpected EOF while reading MCP headers".to_string(),
+                        framing: WireFraming::ContentLength,
                         code: -32700,
                         recoverable: false,
                     });
@@ -199,9 +255,17 @@ fn read_next_mcp_message_ex<R: BufRead>(
                         recoverable: false,
                     });
                 }
+                BoundedLineResult::InvalidUtf8 => {
+                    return Err(McpFrameError {
+                        message: "Parse error: MCP header line is not valid UTF-8".to_string(),
+                        framing: WireFraming::ContentLength,
+                        code: -32700,
+                        recoverable: true,
+                    });
+                }
                 BoundedLineResult::Line => {}
             }
-            let htrim = header_line.trim();
+            let htrim = strip_optional_utf8_bom(header_line.trim());
             if htrim.is_empty() {
                 break;
             }
@@ -216,35 +280,52 @@ fn read_next_mcp_message_ex<R: BufRead>(
                     recoverable: false,
                 });
             }
-            if content_length.is_none() {
-                content_length = parse_content_length_header_checked(htrim, &mut saw_cl_header);
+            let Some((hname, _)) = htrim.split_once(':') else {
+                return Err(McpFrameError {
+                    message: format!("Parse error: malformed MCP header line '{htrim}'"),
+                    framing: WireFraming::ContentLength,
+                    code: -32700,
+                    recoverable: true,
+                });
+            };
+            if !is_valid_http_header_name(hname.trim()) {
+                return Err(McpFrameError {
+                    message: format!("Parse error: invalid MCP header field '{}'", hname.trim()),
+                    framing: WireFraming::ContentLength,
+                    code: -32700,
+                    recoverable: true,
+                });
+            }
+            if let Some(parsed) = parse_content_length_header_checked(htrim, &mut saw_cl_header) {
+                match parsed {
+                    Ok(len) => {
+                        if content_length.is_none() {
+                            content_length = Some(len);
+                        }
+                    }
+                    Err((code, recoverable, msg)) => {
+                        return Err(McpFrameError {
+                            message: msg,
+                            framing: WireFraming::ContentLength,
+                            code,
+                            recoverable,
+                        });
+                    }
+                }
             }
         }
-        let len = match content_length {
-            None => {
-                return Err(McpFrameError {
-                    message: format!(
-                        "Invalid MCP framing: expected JSON or Content-Length header, got '{trimmed}'"
-                    ),
-                    framing: WireFraming::Newline,
-                    code: -32700,
-                    recoverable: false,
-                });
-            }
-            Some(Err(e)) => {
-                return Err(McpFrameError {
-                    message: format!("Invalid Request: {e}"),
-                    framing: WireFraming::ContentLength,
-                    code: -32600,
-                    recoverable: false,
-                });
-            }
-            Some(Ok(len)) => len,
+        let Some(len) = content_length else {
+            return Err(McpFrameError {
+                message: "Parse error: missing Content-Length header".to_string(),
+                framing: WireFraming::ContentLength,
+                code: -32700,
+                recoverable: true,
+            });
         };
         if len > MAX_MCP_MESSAGE_BYTES {
             return Err(McpFrameError {
                 message: format!(
-                    "Invalid Request: Content-Length {len} exceeds maximum allowed {MAX_MCP_MESSAGE_BYTES} bytes"
+                    "Message too large: Content-Length {len} exceeds maximum allowed {MAX_MCP_MESSAGE_BYTES} bytes"
                 ),
                 framing: WireFraming::ContentLength,
                 code: -32600,
@@ -279,15 +360,29 @@ pub fn read_next_mcp_message<R: BufRead>(
 fn parse_content_length_header_checked(
     line: &str,
     saw_cl_header: &mut bool,
-) -> Option<Result<usize, String>> {
+) -> Option<Result<usize, (i64, bool, String)>> {
     let (name, val) = line.split_once(':')?;
     if name.trim().eq_ignore_ascii_case("content-length") {
         *saw_cl_header = true;
         let raw = val.trim();
-        Some(
-            raw.parse::<usize>()
-                .map_err(|_| format!("invalid Content-Length value '{raw}'")),
-        )
+        if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
+            match raw.parse::<usize>() {
+                Ok(len) => Some(Ok(len)),
+                Err(_) => Some(Err((
+                    -32600,
+                    false,
+                    format!(
+                        "Message too large: Content-Length '{raw}' exceeds maximum allowed {MAX_MCP_MESSAGE_BYTES} bytes"
+                    ),
+                ))),
+            }
+        } else {
+            Some(Err((
+                -32700,
+                true,
+                format!("Parse error: invalid Content-Length value '{raw}'"),
+            )))
+        }
     } else {
         None
     }
@@ -432,7 +527,8 @@ pub fn handle_mcp_message(raw_line: &str) -> Option<String> {
 ///
 /// Notifications (missing `id` or `notifications/*` methods) return `None` per JSON-RPC 2.0.
 pub fn handle_mcp_message_with_profile(raw_line: &str, profile: &str) -> Option<String> {
-    let req: Value = match serde_json::from_str(raw_line) {
+    let cleaned = strip_optional_utf8_bom(raw_line.trim_start());
+    let req: Value = match serde_json::from_str(cleaned) {
         Ok(v) => v,
         Err(e) => {
             return Some(jsonrpc_error(
@@ -3168,7 +3264,7 @@ mod tests {
         let payload = format!("Content-Length: {oversized}\r\n\r\n");
         let mut cursor = Cursor::new(payload.as_bytes());
         let mut out = Vec::new();
-        assert!(run_mcp_stdio_with_rw(&mut cursor, &mut out).is_ok());
+        assert!(run_mcp_stdio_with_rw(&mut cursor, &mut out).is_err());
         let resp_str = String::from_utf8(out).unwrap_or_default();
         assert!(resp_str.starts_with("Content-Length: "));
         let body = resp_str.split("\r\n\r\n").nth(1).unwrap_or("");
@@ -3326,5 +3422,47 @@ mod tests {
             .collect();
         assert!(ids.contains(&1), "ping 1 must succeed: {text}");
         assert!(ids.contains(&3), "ping 3 must succeed: {text}");
+    }
+
+    #[test]
+    fn test_wave5_issue23_bom_null_garbage_and_bad_cl_do_not_wedge_session() {
+        // 1. UTF-8 BOM on first JSON line must parse normally and allow subsequent requests
+        let bom_stream = concat!(
+            "\u{feff}{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n"
+        );
+        let mut reader = Cursor::new(bom_stream.as_bytes());
+        let mut out = Vec::new();
+        run_mcp_stdio_with_rw(&mut reader, &mut out).expect("BOM stream ok");
+        let lines: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["id"], 1);
+        assert!(lines[0]["result"]["serverInfo"].is_object());
+        assert_eq!(lines[1]["id"], 2);
+        assert_eq!(lines[1]["result"], json!({}));
+
+        // 2. Bare `null\n` (-32600), `garbage\n` (-32700), and bad `Content-Length: abc` (-32700)
+        // must each return an immediate JSON-RPC error and keep processing subsequent valid lines.
+        let malformed_stream = concat!(
+            "null\n",
+            "garbage_first_line\n",
+            "Content-Length: not_a_number\r\n\r\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"ping\"}\n"
+        );
+        let mut reader2 = Cursor::new(malformed_stream.as_bytes());
+        let mut out2 = Vec::new();
+        run_mcp_stdio_with_rw(&mut reader2, &mut out2).expect("recoverable malformed lines ok");
+        let resp_text = String::from_utf8(out2).unwrap();
+        assert!(resp_text.contains("\"-32600\"") || resp_text.contains("-32600"), "{resp_text}");
+        assert!(resp_text.contains("-32700"), "{resp_text}");
+        assert!(
+            resp_text.contains("\"id\":99") && resp_text.contains("\"result\":{}"),
+            "subsequent valid ping id=99 must still be served: {resp_text}"
+        );
     }
 }

@@ -118,6 +118,7 @@ struct State {
     control: Queue,
     eof: bool,
     error: Option<String>,
+    fatal_frame_error: Option<String>,
 }
 
 impl State {
@@ -277,7 +278,8 @@ impl Server {
     }
 
     fn route(&self, msg: String, framing: WireFraming, profile: &str) -> Option<String> {
-        let req: Value = match serde_json::from_str(&msg) {
+        let cleaned = strip_optional_utf8_bom(msg.trim_start());
+        let req: Value = match serde_json::from_str(cleaned) {
             Ok(v) => v,
             Err(e) => {
                 return Some(jsonrpc_error(
@@ -319,20 +321,25 @@ impl Server {
 
     fn read(&self, reader: &mut impl BufRead, profile: &str) {
         while self.state().error.is_none() {
-            let (body, framing, fatal) = match read_next_mcp_message_ex(reader) {
+            let (body, framing, fatal_reason) = match read_next_mcp_message_ex(reader) {
                 Ok(None) => break,
-                Ok(Some((msg, framing))) => (self.route(msg, framing, profile), framing, false),
-                Err(e) => (
-                    Some(jsonrpc_error(Value::Null, e.code, &e.message)),
-                    e.framing,
-                    !e.recoverable,
-                ),
+                Ok(Some((msg, framing))) => (self.route(msg, framing, profile), framing, None),
+                Err(e) => {
+                    let fatal = (!e.recoverable).then(|| e.message.clone());
+                    (
+                        Some(jsonrpc_error(Value::Null, e.code, &e.message)),
+                        e.framing,
+                        fatal,
+                    )
+                }
             };
             let mut state = self.state();
             if state.error.is_some() {
                 break;
             }
-            if fatal {
+            let fatal = fatal_reason.is_some();
+            if let Some(reason) = fatal_reason {
+                state.fatal_frame_error.get_or_insert(reason);
                 for (_, flag) in state.active.drain() {
                     flag.store(true, Ordering::Release);
                 }
@@ -481,7 +488,9 @@ pub(super) fn serve<R: BufRead, W: Write + Send>(
             }
         }
     });
-    let error = server.state().error.clone();
+    let st = server.state();
+    let error = st.error.clone().or_else(|| st.fatal_frame_error.clone());
+    drop(st);
     error.map_or(Ok(()), Err)
 }
 
