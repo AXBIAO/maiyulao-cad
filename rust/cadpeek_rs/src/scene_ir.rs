@@ -534,7 +534,7 @@ use crate::transform::Mat4;
 pub mod spatial;
 mod array_page;
 mod array_bounds;
-pub use array_page::QueryPage;
+pub use array_page::{instance_mode, QueryPage};
 use spatial::Representation;
 pub mod source;
 
@@ -6564,7 +6564,7 @@ pub fn query_scene_entities_in_scene_with_text_paged_opts(
 ) -> Result<QueryResult, String> {
     entity_page(
         scene, bbox, layers, etypes, block_name, text_filter, include_occluded, offset, limit,
-        owned_query_row(include_points),
+        |_| {}, owned_query_row(include_points),
     )
 }
 
@@ -6619,7 +6619,7 @@ pub fn query_entity_view<'a>(
 ) -> Result<QueryResult<QueryEntity<'a>>, String> {
     entity_page(
         scene, bbox, layers, etypes, block_name, text_filter, include_occluded, offset, limit,
-        |index, entity| QueryEntity {
+        |_| {}, |index, entity| QueryEntity {
             entity, include_points, viewport_ref: source::viewport_ref(scene, index),
         },
     )
@@ -6636,6 +6636,7 @@ fn entity_page<'a, Row>(
     include_occluded: bool,
     offset: usize,
     limit: usize,
+    mut observe: impl FnMut(&'a SceneEntity),
     project: impl Fn(usize, &'a SceneEntity) -> Row,
 ) -> Result<QueryResult<Row>, String> {
     let layer_set: HashSet<String> = layers.iter().map(|s| s.to_ascii_lowercase()).collect();
@@ -6706,6 +6707,7 @@ fn entity_page<'a, Row>(
                 return;
             }
         }
+        observe(ent);
         total += 1;
         if offset < scene.entities.len() {
             matched_indices.push(idx);
@@ -7084,7 +7086,7 @@ pub fn list_block_instances_in_scene_paged(
     offset: usize,
     limit: usize,
 ) -> BlockInstancesResult {
-    block_instance_page(scene, block_filter, bbox, layer_filter.as_slice(), offset, limit, Clone::clone)
+    block_instance_page(scene, block_filter, bbox, layer_filter.as_slice(), offset, limit, |_| {}, Clone::clone)
 }
 
 /// Borrow placement paths and attributes from the same snapshot used for filtering.
@@ -7096,7 +7098,7 @@ pub fn block_instance_view<'a>(
     offset: usize,
     limit: usize,
 ) -> BlockInstancesResult<&'a BlockInstanceRow> {
-    block_instance_page(scene, block_filter, bbox, layers, offset, limit, std::convert::identity)
+    block_instance_page(scene, block_filter, bbox, layers, offset, limit, |_| {}, std::convert::identity)
 }
 
 fn block_instance_page<'a, Row>(
@@ -7106,6 +7108,7 @@ fn block_instance_page<'a, Row>(
     layers: &[impl AsRef<str>],
     offset: usize,
     limit: usize,
+    mut observe: impl FnMut(&'a BlockInstanceRow),
     project: impl Fn(&'a BlockInstanceRow) -> Row,
 ) -> BlockInstancesResult<Row> {
     let blk_pat = block_filter.map(str::to_ascii_lowercase);
@@ -7123,6 +7126,7 @@ fn block_instance_page<'a, Row>(
         if !wanted.is_empty() && !wanted.contains(&inst.layer.to_ascii_lowercase()) {
             return;
         }
+        observe(inst);
         if total >= offset && (limit == 0 || instances.len() < limit) {
             instances.push(project(inst));
         }

@@ -1,10 +1,14 @@
 //! Model-space drawing commands shared by CLI, MCP and PyO3.
+mod batch;
 mod curves;
+mod derive;
 mod dimensions;
 mod document;
 mod entities;
 mod layouts;
+mod properties;
 mod schema;
+mod snap;
 mod transaction;
 mod transforms;
 mod validation;
@@ -61,21 +65,25 @@ fn new_target(out: &str) -> Result<(&Path, String), String> {
 pub fn create(spec: &Value, out: &str) -> Result<Value, String> {
     let (target, format) = new_target(out)?;
     let drawing = Drawing::deserialize(spec).map_err(|e| format!("InvalidArgs: drawing: {e}"))?;
-    let result = json!({
+    let mut result = json!({
         "ok":true, "mode":"create", "out_path":out, "format":format, "units":drawing.units,
         "entities_created":drawing.entities.len(), "blocks_created":drawing.blocks.len(),
         "dimension_styles_created":drawing.dimension_styles.len(),"layouts_created":drawing.layouts.len(),
         "viewports_created":drawing.layouts.iter().map(|l|l.viewports.len()).sum::<usize>(),
         "layers_created":drawing.layers.len(), "readback_verified":true
     });
-    let doc = build(drawing).map_err(|e| format!("InvalidArgs: {e}"))?;
+    let (doc, batch) = build(drawing).map_err(|e| format!("InvalidArgs: {e}"))?;
     let dwg = format == "dwg";
-    crate::writeback::save_new(
+    let version = crate::writeback::save_new(
         target,
         dwg,
         &doc,
         |read| validation::verify(&doc, read),
         || Ok(()),
     )?;
+    result["snapshot_version"] = json!(version);
+    result["entities"] = batch.entities(&doc);
+    result["entities_created"] = json!(result["entities"].as_array().unwrap().len());
+    result["changes"] = Value::Array(batch.changes);
     Ok(result)
 }

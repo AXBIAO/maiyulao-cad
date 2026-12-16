@@ -759,7 +759,7 @@ const QUERY_ARGS: &[ArgSpec] = &[
         false,
         None,
         &[],
-        "Optional entity type filter list or comma-separated string (e.g. LINE,ARC,INSERT, or ANY_TEXT for physical text entities: TEXT/MTEXT/ATTRIB/MULTILEADER/TOLERANCE/ACAD_TABLE_CELL/ACAD_PROXY_TEXT; pass STITCHED_TOKEN or ATTDEF explicitly for synthetic/template items)",
+        "Optional type filter (LINE,ARC or ANY_TEXT for physical text; STITCHED_TOKEN or ATTDEF explicitly for synthetic/template items). INSERT alone returns instances, not expanded entities.",
     ),
     flg_mapped(
         "block",
@@ -777,6 +777,8 @@ const QUERY_ARGS: &[ArgSpec] = &[
     flg("text", "--text", None, ArgType::String, false, None, &[], "Optional substring or regex pattern to search texts, tables & notes (or catalog directory)"),
     flg("regex", "--regex", None, ArgType::Boolean, false, Some("false"), &[], "Treat text pattern as case-insensitive regular expression"),
     flg("instances", "--instances", None, ArgType::Boolean, false, Some("false"), &[], "Expand INSERT/MINSERT block instances with coordinates, rotation, scale & ATTRIBs"),
+    flg("count_only", "--count-only", None, ArgType::Boolean, false, Some("false"), &[], "Count matches in one layout before pagination, without rows"),
+    flg("group_by", "--group-by", None, ArgType::String, false, None, &["layer","type","block_name"], "Group counts by layer, type or block_name (instances). No offset, source, text or like_bbox."),
     flg("like_bbox", "--like-bbox", None, ArgType::Bbox, false, None, &[], "Match-by-example template bbox 'xmin,ymin,xmax,ymax' to find all rotated/mirrored/scaled copies of an exploded symbol"),
     flg("min_score", "--min-score", None, ArgType::Number, false, Some("0.85"), &[], "Minimum geometric similarity score [0..1] for like_bbox matching"),
     flg("allow_scale", "--allow-scale", None, ArgType::Boolean, false, Some("false"), &[], "Allow scaled copies (0.5x..2.0x) when matching like_bbox"),
@@ -898,54 +900,74 @@ const DIFF_ARGS: &[ArgSpec] = &[
     ARG_JSON_CLI_ONLY,
 ];
 
-const DRAWING_SCHEMA: &str = r#"{
-    "type":"object","additionalProperties":false,"required":["units","entities"],
+macro_rules! operations_schema {
+    () => { r#"{"type":"array","minItems":1,"maxItems":1024,"items":{
+        "type":"object","required":["op"],
+        "description":"Ordered XY Model commands. Address a source by handle_hex (edit) or ref (earlier id). add takes entity fields; set takes layer/color/lineweight/linetype, TEXT value, LINE from/to or linear dimension text_override/offset/from/to. Line commands: offset distance/side, trim against and pick, extend to a finite LINE, join ordered handles. Use id to name results (id.0/id.1 after a split). Existing transforms require etype and exact block for INSERT. Snap point: {snap,of,end?,near?,index?,base?,offset?}; endpoint start/end, midpoint, center, vertex/quadrant index, perpendicular, nearest, intersection of two line refs.",
+        "properties":{
+            "op":{"enum":["add","set","offset","trim","extend","join","move_insert","move","copy","rotate","scale","delete"]},
+            "id":{"type":"string"},"ref":{"type":"string"},"handle_hex":{"type":"string","pattern":"^[a-fA-F0-9]{1,16}$"},
+            "type":{"type":"string"},"etype":{"type":"string"},"block":{"type":"string"},
+            "layer":{"type":"string"},"color":{"type":"integer"},"linetype":{"type":"string"},
+            "lineweight":{"type":["integer","string"]},"text_override":{"type":"string"},"offset":{"type":"number"},
+            "distance":{"type":"number","exclusiveMinimum":0},"side":{"enum":["left","right"]},
+            "against":{"type":"array","items":{"type":"string"}},"end":{"enum":["start","end"]},
+            "handles":{"type":"array","items":{"type":"string"}},"refs":{"type":"array","items":{"type":"string"}},
+            "tolerance":{"type":"number","minimum":0},"delta":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},
+            "angle_deg":{"type":"number"},"factor":{"type":"number","exclusiveMinimum":0}
+        },
+        "oneOf":[
+            {"properties":{"op":{"const":"add"}},"required":["type"]},
+            {"properties":{"op":{"const":"join"}},"oneOf":[{"required":["handles"]},{"required":["refs"]}]},
+            {"properties":{"op":{"enum":["move_insert","move","copy","rotate","scale","delete","offset","set","trim","extend"]}},
+             "oneOf":[{"required":["ref"]},{"required":["handle_hex"]}],
+             "anyOf":[
+                {"properties":{"op":{"const":"move_insert"}},"required":["block","delta"]},
+                {"properties":{"op":{"enum":["move","copy"]}},"required":["etype","delta"]},
+                {"properties":{"op":{"const":"rotate"}},"required":["etype","center","angle_deg"]},
+                {"properties":{"op":{"const":"scale"}},"required":["etype","center","factor"]},
+                {"properties":{"op":{"const":"delete"}},"required":["etype"]},
+                {"properties":{"op":{"const":"set"}}},
+                {"properties":{"op":{"const":"trim"}},"required":["against","pick"]},
+                {"properties":{"op":{"const":"extend"}},"required":["to"]},
+                {"properties":{"op":{"const":"offset"}},"required":["distance","side"]}
+             ]}
+        ]
+    }}"# };
+}
+
+const DRAWING_SCHEMA: &str = concat!(r#"{
+    "type":"object","additionalProperties":false,"required":["units"],
+    "anyOf":[{"required":["entities"]},{"required":["operations"]}],
     "properties":{
         "units":{"enum":["mm","cm","m","in","ft"]},
         "dimension_height":{"type":"number","exclusiveMinimum":0},
         "dimension_styles":{"type":"array","maxItems":128,"items":{"type":"object","required":["name","text_height"],"properties":{"name":{"type":"string"},"text_height":{"type":"number","exclusiveMinimum":0},"arrow_size":{"type":"number","exclusiveMinimum":0},"decimals":{"type":"integer","minimum":0,"maximum":8}}}},
-        "layouts":{"type":"array","maxItems":64,"items":{"type":"object","required":["name","paper_mm","viewports"],"properties":{"name":{"type":"string"},"paper_mm":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number","exclusiveMinimum":0}},"viewports":{"type":"array","minItems":1,"items":{"type":"object","required":["center","size","view_center","view_height"],"description":"center [x,y] and size [w,h] in paper mm, view_center [x,y] and view_height in model units."}}}}},
-        "layers":{"type":"array","items":{"type":"object","required":["name","color"],"properties":{"name":{"type":"string"},"color":{"type":"integer","minimum":1,"maximum":255}}}},
+        "layouts":{"type":"array","maxItems":64,"items":{"type":"object","required":["name","paper_mm","viewports"],"properties":{"name":{"type":"string"},"paper_mm":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number","exclusiveMinimum":0}},"viewports":{"type":"array","minItems":1,"items":{"type":"object","required":["center","size","view_center"],"oneOf":[{"required":["view_height"]},{"required":["scale"]}],"description":"center and size in paper mm; view_center and view_height in model units, or scale denominator (50 = 1:50)."}}}}},
+        "operations":"#,operations_schema!(),r#",
+        "linetypes":{"type":"array","items":{"type":"object","required":["name","pattern"],"description":"pattern: up to 12 signed lengths (dash +, gap -, dot 0)"}},
+        "layers":{"type":"array","items":{"type":"object","required":["name","color"],"properties":{"name":{"type":"string"},"color":{"type":"integer","minimum":1,"maximum":255},"lineweight":{"type":["integer","string"],"description":"50 or 0.50mm"},"linetype":{"type":"string"},"plot":{"type":"boolean"}}}},
         "blocks":{"type":"array","items":{"type":"object","required":["name","entities"],"properties":{"name":{"type":"string"},"entities":{"type":"array","minItems":1,"items":{"type":"object"},"description":"Local primitives relative to [0,0]. No inserts or dimensions."}}}},
         "entities":{"type":"array","minItems":1,"items":{
             "type":"object","required":["type"],
             "properties":{"type":{"enum":["line","rect","polyline","circle","arc","text","insert","dimension","ellipse","spline","mtext","hatch"]},"layer":{"type":"string","default":"0"}},
-            "description":"All points [x,y]. line/rect: from,to. polyline: points,closed?. circle: center,radius. arc: center,radius,start_deg,end_deg (CCW). text: at,value,height,rotation_deg?. insert: at,block,scale?,rotation_deg?. dimension: from,to,axis (x or y),offset (signed perpendicular distance from first point), style?. ellipse: center,major_axis (semi-axis vector),ratio. spline: degree,control_points. mtext: at,value,height,width,rotation_deg?. hatch: points,holes? (interior rings)."
+            "description":"Optional id, layer, color, lineweight, linetype. Model points [x,y] or {snap,of,...} referencing earlier ids. line/rect: from,to. polyline: points,closed?,bulges?. circle: center,radius. arc: center,radius,start_deg,end_deg (CCW). text: at,value,height,rotation_deg?,justify? (MC etc). insert: at,block,scale?,rotation_deg?. dimension: from,to,axis (x or y),offset,style?,text_override?; chain:true with axis or continue_from index inherits start. ellipse: center,major_axis,ratio. spline: degree,control_points. mtext: at,value,height,width,rotation_deg?. hatch: points,holes?,pattern (SOLID or ANSI31),pattern_scale?,pattern_angle?,origin?."
         }}
     }
-}"#;
+}"#);
 
-const EDIT_SCHEMA: &str = r#"{
+const EDIT_SCHEMA: &str = concat!(r#"{
     "type":"object","additionalProperties":false,"required":["snapshot_version","operations"],
     "properties":{
-        "snapshot_version":{"type":"string","minLength":1,"description":"From query --instances --layout Model"},
-        "operations":{"type":"array","minItems":1,"maxItems":1024,"items":{
-            "type":"object","additionalProperties":false,"required":["op","handle_hex"],
-            "oneOf":[
-              {"properties":{"op":{"const":"move_insert"}},"required":["block","delta"]},
-              {"properties":{"op":{"enum":["move","copy"]}},"required":["etype","delta"]},
-              {"properties":{"op":{"const":"rotate"}},"required":["etype","center","angle_deg"]},
-              {"properties":{"op":{"const":"scale"}},"required":["etype","center","factor"]},
-              {"properties":{"op":{"const":"delete"}},"required":["etype"]}
-            ],
-            "properties":{
-                "op":{"enum":["move_insert","move","copy","rotate","scale","delete"]},
-                "etype":{"enum":["LINE","ARC","CIRCLE","TEXT","LWPOLYLINE","INSERT","ELLIPSE","SPLINE","MTEXT","HATCH"]},
-                "center":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}},
-                "angle_deg":{"type":"number","description":"Counterclockwise angle"},
-                "factor":{"type":"number","exclusiveMinimum":0},
-                "handle_hex":{"type":"string","pattern":"^[a-fA-F0-9]{1,16}$"},
-                "block":{"type":"string","description":"INSERT only. Required exact raw_block_name from the selected Model insert"},
-                "delta":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2,"description":"World XY displacement in drawing units"}
-            }
-        }}
+        "snapshot_version":{"type":"string","minLength":1,"description":"From create, edit or query for this input file"},
+        "operations":"#,operations_schema!(),r#"
     }
-}"#;
+}"#);
 
 const ANNOTATE_ARGS: &[ArgSpec] = &[
     ArgSpec {
         mcp_schema_json: Some(EDIT_SCHEMA),
-        ..flg("edit", "--edit", None, ArgType::Path, false, None, &[], "Move, copy, rotate, uniformly scale or delete independent top-level Model entities. Supply file, edit and a new same-format out. CLI takes a JSON path or - for stdin, MCP takes an object. No associative updates.")
+        ..flg("edit", "--edit", None, ArgType::Path, false, None, &[], "Add, set, offset, trim, extend, join or transform independent Model entities. Supply file, edit and a new same-format out. CLI takes JSON path or -; MCP takes an object. No associative updates.")
     },
     pos("file", ArgType::Path, false, "Source .dwg or .dxf file for edits or review. Omit for create."),
     ArgSpec {
@@ -1006,6 +1028,7 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
         json_output_keys: &[
             "ok", "active_layout", "units", "total", "offset", "returned",
             "truncated", "next_offset", "snapshot_version", "entities", "hits", "instances", "matches", "elicitation",
+            "count_only", "scope", "groups", "group_by", "degraded", "degraded_reasons",
         ],
         examples: &[
             "maiyulao-cad query drawing.dwg --layer A-WALL --type LINE,ARC --json",
@@ -1090,7 +1113,7 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
         json_output_keys: &[
             "ok", "input_path", "out_dxf_path", "layer",
             "annotations_added", "audit_anomalies_added", "elicitation",
-            "input_snapshot_version", "changes", "scope", "associations_updated",
+            "input_snapshot_version", "snapshot_version", "entities", "changes", "scope", "associations_updated",
             "mode", "out_path", "format", "units", "entities_created", "blocks_created", "layers_created", "dimension_styles_created", "layouts_created", "viewports_created", "readback_verified",
         ],
         examples: &[

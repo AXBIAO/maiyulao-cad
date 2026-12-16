@@ -52,6 +52,7 @@ pub(super) enum Operation {
 pub(super) struct Change {
     handle: Handle,
     action: Operation,
+    before: std::sync::Arc<EntityType>,
 }
 
 impl Operation {
@@ -122,7 +123,7 @@ impl Operation {
         }))
     }
 }
-fn validate(
+pub(super) fn validate(
     doc: &CadDocument,
     e: &EntityType,
     etype: &str,
@@ -213,10 +214,14 @@ impl Change {
         if handle.is_null() || !seen.insert(handle) {
             return Err("null or repeated handle".into());
         }
-        let entity = doc.get_entity(handle).ok_or("unknown entity")?;
-        validate(doc, entity, etype, block)?;
+        let before = doc.get_entity_arc(handle).ok_or("unknown entity")?;
+        validate(doc, &before, etype, block)?;
         action.matrix()?;
-        Ok(Self { handle, action })
+        Ok(Self {
+            handle,
+            action,
+            before,
+        })
     }
     pub(super) fn apply(&self, doc: &mut CadDocument) -> Result<Value, String> {
         use Operation::*;
@@ -298,13 +303,14 @@ impl Change {
         }
         Ok(result)
     }
-    pub(super) fn verify(&self, original: &CadDocument, read: &CadDocument) -> Result<(), String> {
+    pub(super) fn verify(&self, read: &CadDocument) -> Result<(), String> {
         if let Operation::Scale { factor, .. } = self.action {
-            let before = original.get_entity(self.handle).ok_or("missing scale source")?;
+            let before = self.before.as_ref();
             let after = read.get_entity(self.handle).ok_or("missing scale target")?;
             let scaled = |a: f64, b: f64| {
                 let expected = a * factor;
-                expected.is_finite() && b.is_finite()
+                expected.is_finite()
+                    && b.is_finite()
                     && (expected - b).abs() <= 64. * f64::EPSILON * expected.abs()
             };
             let planar = match (before, after) {
@@ -326,10 +332,7 @@ impl Change {
             return Err("LOSSY_WRITE_REFUSED: delete lost".into());
         }
         if let Operation::MoveInsert { delta, .. } | Operation::Move { delta, .. } = self.action {
-            if let Some(i) = original
-                .get_entity(self.handle)
-                .and_then(cad_kernel::as_insert)
-            {
+            if let Some(i) = cad_kernel::as_insert(&self.before) {
                 let p = i.insert_point;
                 let q = read
                     .get_entity(self.handle)

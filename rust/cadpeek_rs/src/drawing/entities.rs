@@ -68,7 +68,7 @@ pub(super) fn add_item(
     item: Item,
     owner: Option<Handle>,
     index: usize,
-) -> Result<(), String> {
+) -> Result<Handle, String> {
     let layer = item.layer.unwrap_or_else(|| "0".into());
     let layer = doc
         .layers
@@ -88,7 +88,22 @@ pub(super) fn add_item(
             from: [x, y],
             to: [u, v],
         } => polyline(vec![[x, y], [u, y], [u, v], [x, v]], true)?,
-        Polyline { points, closed } => polyline(points, closed)?,
+        Polyline {
+            points,
+            closed,
+            bulges,
+        } => {
+            let mut e = polyline(points, closed)?;
+            if let (EntityType::LwPolyline(p), Some(bs)) = (&mut e, bulges) {
+                if bs.len() != p.vertices.len() || (!closed && bs.last() != Some(&0.)) {
+                    return Err("bulges must match vertices; open last bulge must be zero".into());
+                }
+                for (v, b) in p.vertices.iter_mut().zip(bs) {
+                    v.bulge = b;
+                }
+            }
+            e
+        }
         Circle { center, radius } => {
             EntityType::Circle(acadrust::entities::Circle::from_center_radius(
                 point(center),
@@ -120,6 +135,7 @@ pub(super) fn add_item(
             value,
             height,
             rotation_deg,
+            justify,
         } => {
             if value.trim().is_empty()
                 || value.contains(char::is_control)
@@ -127,11 +143,13 @@ pub(super) fn add_item(
             {
                 return Err("text requires 1..255 printable UTF-16 units".into());
             }
-            EntityType::Text(
-                acadrust::Text::with_value(value, point(at))
-                    .with_height(positive(height, "height")?)
-                    .with_rotation(rotation_deg.rem_euclid(360.).to_radians()),
-            )
+            let mut t = acadrust::Text::with_value(value, point(at))
+                .with_height(positive(height, "height")?)
+                .with_rotation(rotation_deg.rem_euclid(360.).to_radians());
+            if let Some(j) = justify {
+                super::properties::justify(&mut t, &j)?;
+            }
+            EntityType::Text(t)
         }
         Insert {
             block,
@@ -163,7 +181,27 @@ pub(super) fn add_item(
             degree,
             control_points,
         } => super::curves::spline(degree, control_points)?,
-        Hatch { points, holes } => super::curves::hatch(points, holes)?,
+        Hatch {
+            points,
+            holes,
+            pattern,
+            pattern_scale,
+            pattern_angle,
+            origin,
+        } => {
+            let mut hatch = super::curves::hatch(points, holes)?;
+            if let EntityType::Hatch(h) = &mut hatch {
+                super::properties::pattern(
+                    h,
+                    doc.header.insertion_units,
+                    pattern.as_deref(),
+                    pattern_scale,
+                    pattern_angle,
+                    origin,
+                )?;
+            }
+            hatch
+        }
         Mtext {
             at,
             value,
@@ -189,6 +227,7 @@ pub(super) fn add_item(
             EntityType::MText(Box::new(m))
         }
         Dimension {
+            text_override,
             style,
             from,
             to,
@@ -207,13 +246,14 @@ pub(super) fn add_item(
                 index,
                 &layer,
                 style.as_deref().unwrap_or("Standard"),
+                text_override,
             )?
         }
     };
+    super::properties::apply(doc, &mut e, item.lineweight, item.color, item.linetype)?;
     e.common_mut().layer = layer;
     if let Some(h) = owner {
         e.common_mut().owner_handle = h;
     }
-    doc.add_entity(e).map_err(|e| e.to_string())?;
-    Ok(())
+    doc.add_entity(e).map_err(|e| e.to_string())
 }

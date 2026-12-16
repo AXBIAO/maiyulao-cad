@@ -144,7 +144,7 @@ pub(crate) fn save_new(
     doc: &CadDocument,
     verify: impl FnOnce(&CadDocument) -> Result<(), String>,
     check_source: impl FnOnce() -> Result<(), String>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let path = stage_drawing(
         target,
         dwg,
@@ -159,8 +159,10 @@ pub(crate) fn save_new(
         },
         verify,
     )?;
+    let token = crate::cache_version::FileVersion::read(&path, None)?.token();
     check_source()?;
     crate::cache_version::check_cancelled()?;
     path.persist_noclobber(target)
-        .map_err(|e| format!("Drawing publication failed: {}", e.error))
+        .map_err(|e| format!("Drawing publication failed: {}", e.error))?;
+    Ok(token)
 }

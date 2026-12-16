@@ -1283,7 +1283,14 @@ fn query_with_context(args: &Value, file: &str) -> Result<Value, String> {
     let has_like = args.get("like_bbox").is_some_and(|v| !v.is_null())
         || args.get("sample_bbox").is_some_and(|v| !v.is_null());
     let has_text = opt_str(args, "text").or_else(|| opt_str(args, "pattern")).is_some();
-    let has_instances = opt_bool(args, "instances", false);
+    let types = ["types","type","entity_types","entity_type"].iter()
+        .map(|key| opt_string_list(args,key)).find(|v| !v.is_empty()).unwrap_or_default();
+    let group = opt_str(args,"group_by");
+    let aggregate = group.is_some() || opt_bool(args,"count_only",false);
+    let has_instances = crate::scene_ir::instance_mode(&types, opt_bool(args,"instances",false),group)?;
+    if aggregate && (has_text || has_like || args.get("source").is_some() || opt_usize(args,"offset",0)!=0) {
+        return Err("InvalidArgs: counts cannot combine with text, source, like_bbox or offset".into());
+    }
     let has_block = opt_str(args, "block_name").or_else(|| opt_str(args, "block")).is_some();
     if has_like && (has_text || has_instances || has_block) {
         return Err(
@@ -1313,7 +1320,7 @@ fn query_with_context(args: &Value, file: &str) -> Result<Value, String> {
     } else if has_like {
         tool_cad_match_symbol(args)?
     } else {
-        tool_cad_query_inner(args)?
+        tool_cad_query_inner(args, types, has_instances, aggregate)?
     };
     if let Some(ref tok) = snap_token {
         crate::verify_file_snapshot_version(Path::new(file), Some(tok.as_str()))?;
@@ -1344,7 +1351,7 @@ fn query_with_context(args: &Value, file: &str) -> Result<Value, String> {
     Ok(val)
 }
 
-fn tool_cad_query_inner(args: &Value) -> Result<Value, String> {
+fn tool_cad_query_inner(args: &Value, mut types: Vec<String>, is_instances: bool, aggregate: bool) -> Result<Value, String> {
     let file = req_str(args, "file")?;
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
@@ -1355,17 +1362,14 @@ fn tool_cad_query_inner(args: &Value) -> Result<Value, String> {
         layers = opt_string_list(args, "layer");
     }
     let block_name = opt_str(args, "block_name").or_else(|| opt_str(args, "block"));
-    let mut types = opt_string_list(args, "types");
-    if types.is_empty() {
-        types = opt_string_list(args, "type");
-    }
-    if types.is_empty() {
-        types = opt_string_list(args, "entity_types");
-    }
-    if types.is_empty() {
-        types = opt_string_list(args, "entity_type");
-    }
+    if is_instances { types.clear(); }
     let include_occluded = opt_bool(args, "include_occluded", false);
+    if aggregate {
+        let bbox = resolve_bbox_or_norm_cached_opts(args,file,layout,!no_rotate,true)?
+            .map(|(x,y,u,v)| [x,y,u,v]);
+        return QueryPage::counts(file,layout,!no_rotate,bbox,&layers,&types,block_name,
+            is_instances,include_occluded,opt_str(args,"group_by"));
+    }
 
     if let Some(pattern) = opt_str(args, "text").or_else(|| opt_str(args, "pattern")) {
         let is_regex = opt_bool(args, "regex", false);
@@ -1420,8 +1424,6 @@ fn tool_cad_query_inner(args: &Value) -> Result<Value, String> {
     }
 
     let include_points = opt_bool(args, "include_points", false);
-    let is_instances = opt_bool(args, "instances", false);
-
     if layout.eq_ignore_ascii_case("all") {
         let layout_names = list_target_layouts_for_all_file(file)?;
         return query_layouts_paged(

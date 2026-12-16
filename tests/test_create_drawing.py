@@ -57,7 +57,8 @@ def test_mcp_create_inline_and_conflicts(tmp_path):
         }) + "\n")["result"]
 
     schema = run("schema", "annotate")["drawing_schema"]
-    assert "entities" in schema["required"]
+    assert schema["required"] == ["units"]
+    assert schema["anyOf"] == [{"required": ["entities"]}, {"required": ["operations"]}]
     path = tmp_path / "new.dwg"
     args = {"out": str(path), "create": {"units": "m", "entities": [
         {"type": "circle", "center": [2, 2], "radius": 1.25},

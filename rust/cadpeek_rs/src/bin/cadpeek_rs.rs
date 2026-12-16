@@ -787,6 +787,12 @@ AI AGENT NOTES:
         /// Expand INSERT/MINSERT block instances with coordinates, rotation, scale & ATTRIBs
         #[arg(long)]
         instances: bool,
+        /// Count all matches before pagination without returning rows
+        #[arg(long)]
+        count_only: bool,
+        /// Count by layer, type or block_name (implies --count-only)
+        #[arg(long)]
+        group_by: Option<String>,
         /// Match-by-example template bbox (xmin,ymin,xmax,ymax) to find all similar exploded symbols
         #[arg(long, allow_hyphen_values = true)]
         like_bbox: Option<String>,
@@ -3063,6 +3069,8 @@ fn run() -> Result<(), String> {
             text,
             regex,
             instances,
+            count_only,
+            group_by,
             like_bbox,
             min_score,
             allow_scale,
@@ -3083,6 +3091,19 @@ fn run() -> Result<(), String> {
             } else {
                 None
             };
+            let kinds = parse_csv_list(&entity_type);
+            let instances = _rust_core::scene_ir::instance_mode(&kinds, instances, group_by.as_deref())?;
+            if count_only || group_by.is_some() {
+                if source.is_some() || text.is_some() || like_bbox.is_some() || offset != 0 {
+                    return Err("InvalidArgs: counts cannot combine with text, source, like_bbox or offset".into());
+                }
+                let bb = resolve_bbox_or_norm_opts(&file,&layout,!no_rotate,bbox.as_deref(),norm.as_deref(),true)?
+                    .map(|(x,y,u,v)| [x,y,u,v]);
+                let counts = QueryPage::counts(&file,&layout,!no_rotate,bb,&parse_csv_list(&layer),&kinds,
+                    block.as_deref(),instances,include_occluded,group_by.as_deref())?;
+                _rust_core::verify_file_snapshot_version(Path::new(&file),snap_token.as_deref())?;
+                return print_json_pretty(&counts);
+            }
             if let Some(id) = source {
                 use _rust_core::scene_ir::source::{run, Action};
                 let result = run(&file, &layout, !no_rotate, &id, Action::Query { offset, limit })?;
@@ -3259,7 +3280,7 @@ fn run() -> Result<(), String> {
                 let layout_names = list_target_layouts_for_all_file(&file)?;
                 let layers = parse_csv_list(&layer);
                 let mut val = query_layouts_paged(
-                    &file, &layout_names, !no_rotate, &layers, &parse_csv_list(&entity_type),
+                    &file, &layout_names, !no_rotate, &layers, if instances { &[] } else { &kinds },
                     block.as_deref(), None, instances, include_points, include_occluded, offset, limit,
                     |lay| {
                         Ok(resolve_bbox_or_norm_opts(

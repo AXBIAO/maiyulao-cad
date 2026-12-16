@@ -36,11 +36,17 @@ fn same_geometry(doc: &CadDocument, read: &CadDocument, a: &EntityType, b: &Enti
             x.is_closed == y.is_closed
                 && x.vertices.len() == y.vertices.len()
                 && x.vertices.iter().zip(&y.vertices).all(|(p, q)| {
-                    near(p.location.x, q.location.x) && near(p.location.y, q.location.y)
+                    near(p.location.x, q.location.x)
+                        && near(p.location.y, q.location.y)
+                        && near(p.bulge, q.bulge)
                 })
         }
         (Text(x), Text(y)) => {
             x.value == y.value
+                && x.horizontal_alignment == y.horizontal_alignment
+                && x.vertical_alignment == y.vertical_alignment
+                && x.alignment_point
+                    .is_none_or(|p| y.alignment_point.is_some_and(|q| pt(p, q)))
                 && pt(x.insertion_point, y.insertion_point)
                 && near(x.height, y.height)
                 && near(x.rotation, y.rotation)
@@ -55,6 +61,8 @@ fn same_geometry(doc: &CadDocument, read: &CadDocument, a: &EntityType, b: &Enti
                     .zip(read.block_records.get(&y.base.block_name))
                     .is_some_and(|(a, b)| a.handle == b.handle)
                     && x.base.style_name == y.base.style_name
+                    && x.base.text_override().unwrap_or("<>")
+                        == y.base.text_override().unwrap_or("<>")
                     && pt(x.base.text_middle_point, y.base.text_middle_point)
                     && pt(x.first_point, y.first_point)
                     && pt(x.second_point, y.second_point)
@@ -84,14 +92,30 @@ fn same_geometry(doc: &CadDocument, read: &CadDocument, a: &EntityType, b: &Enti
 pub(super) fn verify(doc: &CadDocument, read: &CadDocument) -> Result<(), String> {
     if read.version != doc.version
         || read.header.insertion_units != doc.header.insertion_units
-        || doc
-            .layers
-            .iter()
-            .any(|l| read.layers.get(&l.name).map(|r| r.color) != Some(l.color))
+        || doc.layers.iter().any(|l| {
+            read.layers.get(&l.name).is_none_or(|r| {
+                r.color != l.color
+                    || r.line_weight != l.line_weight
+                    || !r.line_type.eq_ignore_ascii_case(&l.line_type)
+                    || r.is_plottable != l.is_plottable
+            })
+        })
     {
         return Err("Drawing readback changed version, units or layers".into());
     }
     verify_settings(doc, read)?;
+    for lt in doc.line_types.iter().filter(|l| !l.elements.is_empty()) {
+        let saved = read.line_types.get(&lt.name).ok_or("missing line type")?;
+        if lt.elements.len() != saved.elements.len()
+            || lt
+                .elements
+                .iter()
+                .zip(&saved.elements)
+                .any(|(a, b)| (a.length - b.length).abs() > 1e-12 * a.length.abs())
+        {
+            return Err(format!("line type changed: {}", lt.name));
+        }
+    }
     let by_handle: std::collections::HashMap<_, _> =
         read.block_records.iter().map(|b| (b.handle, b)).collect();
     for block in doc
@@ -119,6 +143,12 @@ pub(super) fn verify(doc: &CadDocument, read: &CadDocument) -> Result<(), String
                 .ok_or_else(|| format!("Missing entity {h}"))?;
             if b.common().owner_handle != other.handle
                 || a.common().layer != b.common().layer
+                || a.common().line_weight != b.common().line_weight
+                || a.common().color != b.common().color
+                || !a
+                    .common()
+                    .linetype
+                    .eq_ignore_ascii_case(&b.common().linetype)
                 || !same_geometry(doc, read, a, b)
             {
                 return Err(format!(

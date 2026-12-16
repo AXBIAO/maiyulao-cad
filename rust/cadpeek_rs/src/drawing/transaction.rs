@@ -1,8 +1,5 @@
 //! Resolve against a single snapshot. Drop the working copy on any error.
-use super::{
-    new_target,
-    transforms::{Change, Operation},
-};
+use super::{batch::Batch, new_target};
 use crate::{
     cache_version::{check_cancelled, FileVersion},
     writeback,
@@ -15,7 +12,7 @@ use std::{collections::HashSet, path::Path};
 #[serde(deny_unknown_fields)]
 struct Edit {
     snapshot_version: String,
-    operations: Vec<Operation>,
+    operations: Vec<Value>,
 }
 
 pub fn edit(file: &str, spec: &Value, out: &str) -> Result<Value, String> {
@@ -58,52 +55,44 @@ pub fn edit(file: &str, spec: &Value, out: &str) -> Result<Value, String> {
     }
     let dwg = format == "dwg";
     writeback::check_encoding(original, dwg)?;
-    let mut seen = HashSet::new();
-    let mut actions = Vec::new();
-    for (i, op) in request.operations.into_iter().enumerate() {
-        check_cancelled()?;
-        actions.push(
-            Change::resolve(original, op, &mut seen)
-                .map_err(|e| format!("InvalidArgs: operations[{i}]: {e}"))?,
-        );
-    }
     let mut members = HashSet::new();
     for e in original.entities() {
         let h = e.common().handle;
-        if seen.contains(&h) && !members.insert(h) {
+        if !members.insert(h) {
             return Err("AmbiguousSource: duplicate entity handle".into());
         }
     }
-    if members != seen {
-        return Err("InvalidArgs: missing entity".into());
-    }
-    let deleted = actions.iter().filter_map(Change::deletion).collect::<HashSet<_>>();
-    let modified = actions.iter().filter_map(Change::modifies_original).collect::<HashSet<_>>();
-    writeback::check_references(original, &deleted, &modified)?;
+    drop(members);
     let estimate = crate::doc_loader::estimate_doc_bytes_for_doc(probe.file_size_bytes, original);
     let _budget = crate::memory_budget::reserve("edit clone & encode", estimate.saturating_mul(2))?;
     let mut working = (**original).clone();
-    let mut changes = Vec::new();
-    for (i, op) in actions.iter().enumerate() {
-        check_cancelled()?;
-        changes.push(
-            op.apply(&mut working)
-                .map_err(|e| format!("InvalidArgs: operations[{i}]: {e}"))?,
-        );
-    }
+    check_cancelled()?;
+    let mut batch = Batch::new();
+    batch.run(&mut working, request.operations, true)?;
+    // Check against the untouched source, after resolving all intra-batch aliases.
+    writeback::check_references(original, &batch.deleted, &batch.modified)?;
     // The document clone shares immutable entity images. A write to an
     // unrelated entity (including a COPY source) would detach that image.
     for entity in original.entities() {
         let h = entity.common().handle;
-        if !modified.contains(&h)
-            && !working.get_entity(h).is_some_and(|saved| std::ptr::eq(entity, saved))
+        if !batch.modified.contains(&h)
+            && !working
+                .get_entity(h)
+                .is_some_and(|saved| std::ptr::eq(entity, saved))
         {
             return Err(format!("LOSSY_WRITE_REFUSED: unintended edit at {h}"));
         }
     }
-    for block in original.block_records.iter().filter(|b| !b.is_model_space()) {
+    for block in original
+        .block_records
+        .iter()
+        .filter(|b| !b.is_model_space())
+    {
         if working.block_records.get(&block.name) != Some(block) {
-            return Err(format!("LOSSY_WRITE_REFUSED: unintended block edit at {}", block.handle));
+            return Err(format!(
+                "LOSSY_WRITE_REFUSED: unintended block edit at {}",
+                block.handle
+            ));
         }
     }
     // Expand the saved bounds for moved geometry without discarding hidden
@@ -121,7 +110,7 @@ pub fn edit(file: &str, spec: &Value, out: &str) -> Result<Value, String> {
         max.x = max.x.max(x1);
         max.y = max.y.max(y1);
     }
-    writeback::save_new(
+    let output_version = writeback::save_new(
         target,
         dwg,
         &working,
@@ -132,8 +121,8 @@ pub fn edit(file: &str, spec: &Value, out: &str) -> Result<Value, String> {
             }
             super::validation::verify_settings(&working, read)
                 .map_err(|e| format!("LOSSY_WRITE_REFUSED: {e}"))?;
-            for op in &actions {
-                op.verify(original, read)?;
+            for op in &batch.actions {
+                op.verify(read)?;
             }
             Ok(())
         },
@@ -146,7 +135,8 @@ pub fn edit(file: &str, spec: &Value, out: &str) -> Result<Value, String> {
     )?;
     Ok(
         json!({"ok":true,"mode":"edit","out_path":out,"format":format,
-        "input_snapshot_version":request.snapshot_version,"changes":changes,
-        "readback_verified":true,"scope":if actions.iter().all(Change::legacy){"model_insert_only"}else{"model_entities"},"associations_updated":false}),
+        "input_snapshot_version":request.snapshot_version,"snapshot_version":output_version,
+        "changes":batch.changes,"entities":batch.entities(&working),
+        "readback_verified":true,"scope":if batch.changes.len()==batch.actions.len() && batch.actions.iter().all(|op|op.legacy()){"model_insert_only"}else{"model_entities"},"associations_updated":false}),
     )
 }

@@ -257,11 +257,25 @@ pub(crate) fn writeback_differences(expected: &CadDocument, actual: &CadDocument
     // DXF may materialize implicit sort keys, so compare effective order.
     let before_order = crate::rich_ir::SortOrderIndex::build(expected);
     let after_order = crate::rich_ir::SortOrderIndex::build(actual);
+    // DWG can renumber the *D display blocks. Match only anonymous dimension
+    // graphics by persistent identity; ordinary named definitions stay strict.
+    let dimension_blocks: std::collections::HashMap<_,_> = actual.block_records.iter()
+        .filter(|b| b.is_anonymous() && b.name.starts_with("*D") && !b.handle.is_null())
+        .map(|b| (b.handle, b)).collect();
+    let mut renumbered = std::collections::HashMap::new();
     for br in expected.block_records.iter() {
-        let Some(saved) = actual.block_records.get(&br.name) else {
+        let saved = if br.is_anonymous() && br.name.starts_with("*D") {
+            dimension_blocks.get(&br.handle).copied()
+        } else {
+            actual.block_records.get(&br.name)
+        };
+        let Some(saved) = saved else {
             blocks += 1;
             continue;
         };
+        if br.name != saved.name && br.is_anonymous() && br.name.starts_with("*D") {
+            renumbered.insert(br.name.as_str(), saved.name.as_str());
+        }
         if br.handle != saved.handle
             || br.entity_handles != saved.entity_handles
             || before_order.handle_view(br.handle,&br.entity_handles)
@@ -307,7 +321,18 @@ pub(crate) fn writeback_differences(expected: &CadDocument, actual: &CadDocument
         {
             common.record(handle);
         }
-        if !conservation::same_payload(e, saved) {
+        let same = if let EntityType::Dimension(dim) = e {
+            if let Some(name) = renumbered.get(dim.base().block_name.as_str()) {
+                let mut normalized = dim.clone();
+                normalized.base_mut().block_name = (*name).into();
+                conservation::same_payload(&EntityType::Dimension(normalized), saved)
+            } else {
+                conservation::same_payload(e, saved)
+            }
+        } else {
+            conservation::same_payload(e, saved)
+        };
+        if !same {
             geometry.record(handle);
         }
         if !conservation::same_attributes(e, saved) {

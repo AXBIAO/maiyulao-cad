@@ -56,14 +56,30 @@ pub(super) fn create(doc: &mut CadDocument, sheets: Vec<Sheet>) -> Result<(), St
         for (i, view) in s.viewports.into_iter().enumerate() {
             let [x, y] = view.center;
             let [a, b] = view.size;
+            let height = match (view.view_height, view.scale) {
+                (Some(h), None) => h,
+                (None, Some(n)) => {
+                    b * n
+                        / match doc.header.insertion_units {
+                            4 => 1.,
+                            5 => 10.,
+                            6 => 1000.,
+                            1 => 25.4,
+                            2 => 304.8,
+                            _ => return Err("unknown model units".into()),
+                        }
+                }
+                _ => return Err("viewport needs exactly one of scale or view_height".into()),
+            };
             if a <= 0.
                 || b <= 0.
-                || view.view_height <= 0.
+                || height <= 0.
+                || !height.is_finite()
                 || x < a / 2.
                 || x + a / 2. > w
                 || y < b / 2.
                 || y + b / 2. > h
-                || !(b / view.view_height).is_finite()
+                || !(b / height).is_finite()
             {
                 return Err(
                     "viewport needs positive size and view height, fully inside paper".into(),
@@ -72,8 +88,8 @@ pub(super) fn create(doc: &mut CadDocument, sheets: Vec<Sheet>) -> Result<(), St
             let mut v = Viewport::with_size(point(view.center), a, b);
             v.id = (i + 2) as i16;
             v.view_center = point(view.view_center);
-            v.view_height = view.view_height;
-            v.custom_scale = b / view.view_height;
+            v.view_height = height;
+            v.custom_scale = b / height;
             doc.add_entity_to_layout(EntityType::Viewport(Box::new(v)), &s.name)
                 .map_err(|e| e.to_string())?;
         }

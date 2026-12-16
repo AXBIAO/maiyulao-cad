@@ -42,9 +42,77 @@ spec = json.loads(Path("examples/apartment.json").read_text(encoding="utf-8"))
 print(create_drawing(spec, "apartment.dxf"))
 ```
 
+## Draw an opening and edit it without a query
+
+```sh
+maiyulao-cad annotate --create examples/opening.json -o opening.dxf --json
+maiyulao-cad query opening.dxf --group-by layer --layout Model --json
+```
+
+[opening.json](opening.json) constructs two 6000 mm lines 240 mm apart, cuts a
+900 mm opening and dimensions it. `create` takes `entities`, `operations`, or
+both, in that order. `edit` takes the preceding output's `snapshot_version`
+and `operations`. Use the **new output file** as the next input. A failed
+operation publishes nothing. MCP clients must check `result.isError` before
+using the JSON in `result.content[0].text`; a tool error is not a transport
+exception.
+
+```python
+from pathlib import Path
+import json
+from cadpeek import create_drawing, edit_drawing
+
+spec = json.loads(Path("examples/opening.json").read_text())
+r = create_drawing(spec, "first.dxf")
+h = {e["id"]: e["handle_hex"] for e in r["entities"]}
+start = {"snap": "endpoint", "of": h["door_right"], "end": "start"}
+end = {**start, "end": "end"}
+operations = [
+    {"op": "move", "handle_hex": h["door_right"], "etype": "LINE", "delta": [100, 0]},
+    {"op": "set", "handle_hex": h["lower.1"], "from": start},
+    {"op": "set", "handle_hex": h["upper.1"], "from": end},
+    {"op": "set", "handle_hex": h["width"], "to": start, "offset": -600},
+]
+r2 = edit_drawing("first.dxf", {"snapshot_version": r["snapshot_version"],
+                              "operations": operations}, "wider.dxf")
+```
+
+`entities` lists surviving new Model entities, with zero-based input index,
+type and `handle_hex`. `changes` lists operations, including intermediate
+results. `id` aliases are request-local; `ref` names a previous result.
+In `edit`, use `handle_hex` for an existing target; `of`, `against`, `to`
+(extend) and `refs` also accept source handles. Use unambiguous non-hex aliases.
+All coordinates are original Model XY. A snap reads the current geometry
+once, **not** a persistent constraint. Shared block children and xrefs are
+not editable targets.
+
+| Command | Native operation |
+| --- | --- |
+| `add` | Entity fields as in `create`; optional `id` |
+| `offset` | LINE, positive `distance`, `side` left/right relative to drawing direction |
+| `trim` | LINE, `against` finite cutting lines and `pick` inside the interval to remove. First survivor retains the source handle. For a split, `result_handles` and aliases `id.0`, `id.1` follow source direction. |
+| `extend` | LINE to finite boundary LINE `to`; optional `end` start/end |
+| `join` | `refs` or `handles` in chain order, optional endpoint `tolerance` in drawing units. Compatible lines become one LWPOLYLINE, replacing the inputs. |
+| `set` | Layer, color, lineweight, linetype; LINE from/to; TEXT value. For a private, regenerable XY linear dimension: text_override, offset, from/to. Shared or nonstandard dimension graphics are refused. |
+
+Model points accept `[x,y]` or `{"snap":"midpoint","of":"edge"}` with optional
+XY `offset`. Use `endpoint` with `end` start/end or `near`; LINE/ARC `midpoint`;
+`intersection` with `of` two finite LINE references; LINE `perpendicular`
+with `base` (defaults to the line's resolved `from`); LINE/CIRCLE `nearest`
+with `near`; ARC/CIRCLE `center`; CIRCLE `quadrant` index 0..3 counterclockwise
+from +X; LWPOLYLINE `vertex` with zero-based `index`. Unsupported or ambiguous
+constructions fail the request rather than using display chords.
+
+For block counts, `types:["INSERT"]` alone is equivalent to `instances:true`,
+not a filter on expanded children. Do not mix it with other entity types.
+Use `limit:0` for all rows, `count_only:true` for totals, or `group_by` set to
+`layer`, `type` or `block_name` (implies instances). Counts use one layout,
+ignore the page size and do not accept offset, text, source or symbol search.
+Check `truncated` and `degraded` before relying on totals.
+
 ## Move a single block reference
 
-Query the source again for each revision. The snapshot identifies the document contents. The handle identifies one placement, even if several placements share a block definition. This example picks the door by its original position in the sample, then moves just that symbol by 300 mm.
+Query once if you do not already have a receipt. The snapshot identifies the document contents. The handle identifies one placement, even if several placements share a block definition. This example picks the door by its original position in the sample, then moves just that symbol by 300 mm.
 
 ```python
 import json
@@ -90,7 +158,7 @@ Use `query --layout Model --no-rotate --json` for primitive handles or `--instan
 | scale | center, factor | Uniform positive scale about center |
 | delete | none | Remove the selected entity from the new file |
 
-The supported independent Model types are LINE, LWPOLYLINE (including rectangles), ARC, CIRCLE, ELLIPSE, SPLINE, TEXT, MTEXT, non-associative solid HATCH and static INSERT. Changes that produce no representable difference are refused. Re-query the new file to perform another operation on the same handle. Dimensions and viewport entities are excluded from these transforms.
+The supported independent Model types are LINE, LWPOLYLINE (including rectangles), ARC, CIRCLE, ELLIPSE, SPLINE, TEXT, MTEXT, non-associative solid HATCH and static INSERT. Changes that produce no representable difference are refused. Use the output snapshot for further edits. Dimensions and viewport entities are excluded from these transforms.
 
 ## Draw a detail sheet
 
@@ -102,6 +170,18 @@ maiyulao-cad render detail.dwg --layout "Detail Sheet" -o detail.jpg --max-px 88
 The [sample](detail-sheet.json) defines a named dimension style in `dimension_styles` with `name`, `text_height`, optional `arrow_size` and `decimals` (0–8). Choose it via `style` on a dimension. Each `layouts` entry sets a name, `paper_mm` width and height, and one or more rectangular viewports. In a viewport, `center` and `size` are paper millimetres. The `view_center` and `view_height` are model coordinates and model height in drawing units. The writer maintains an overall paper viewport and assigns the visible views IDs starting at 2. Layout1 is the default CAD sheet and can be configured by name. Limits are 128 styles, 64 requested layouts and 256 user viewports per drawing.
 
 ## Geometry
+
+Layers take `plot`, `lineweight` (50 or `"0.50mm"`) and `linetype`. Define
+custom linetypes in `linetypes`, e.g. `[{"name":"DASHED","pattern":[12.7,-6.35]}]`.
+Entities may override color, lineweight and linetype. TEXT `justify` (alias
+`align`) takes L/C/R or TL/TC/TR, ML/MC/MR, BL/BC/BR. Polyline `bulges`
+has one number per vertex; the last must be zero for open paths. HATCH
+also accepts `pattern:"ANSI31"` with `pattern_scale`, `pattern_angle` in
+degrees **added** to 45 degrees, and `origin`. On dimensions, `text_override`
+does not change the measured distance. Use `chain:true` with `axis` to
+continue the most recent dimension on that axis or `continue_from` with its
+zero-based input index. A viewport accepts `scale:50` for 1:50 instead of
+`view_height`, accounting for model units.
 
 Set `units` to `mm`, `cm`, `m`, `in` or `ft`. Points use Model XY coordinates in those units. Angles run counterclockwise from positive X in degrees. The optional `layer` defaults to `0`. Declare other layers with a unique name and an AutoCAD color index from 1 to 255.
 

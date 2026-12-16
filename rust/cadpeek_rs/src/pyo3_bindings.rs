@@ -904,7 +904,7 @@ fn annotate_review_dxf_json(
 }
 
 #[pyfunction]
-#[pyo3(signature = (path, layout="auto", bbox=None, layers=None, types=None, block_name=None, include_points=false, limit=200, auto_rotate=true, offset=0, include_occluded=false, source=None))]
+#[pyo3(signature = (path, layout="auto", bbox=None, layers=None, types=None, block_name=None, include_points=false, limit=200, auto_rotate=true, offset=0, include_occluded=false, source=None, count_only=false, group_by=None))]
 #[allow(clippy::too_many_arguments)]
 fn query_file(
     py: Python<'_>,
@@ -920,6 +920,8 @@ fn query_file(
     offset: usize,
     include_occluded: bool,
     source: Option<String>,
+    count_only: bool,
+    group_by: Option<String>,
 ) -> PyResult<String> {
     if let Some(b) = bbox {
         if !(b.0.is_finite() && b.1.is_finite() && b.2.is_finite() && b.3.is_finite()) {
@@ -936,7 +938,7 @@ fn query_file(
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
             if let Some(selector) = source {
                 if bb.is_some() || !layer_vec.is_empty() || !type_vec.is_empty()
-                    || block_name.is_some() || include_points || include_occluded
+                    || block_name.is_some() || include_points || include_occluded || count_only || group_by.is_some()
                 {
                     return Err("InvalidArgs: source conflicts with query filters".into());
                 }
@@ -944,8 +946,17 @@ fn query_file(
                     scene_ir::source::Action::Query { offset, limit })?;
                 return serde_json::to_string(&value).map_err(|e| e.to_string());
             }
+            let instances = scene_ir::instance_mode(&type_vec,false,group_by.as_deref())?;
+            if count_only || group_by.is_some() {
+                if offset != 0 { return Err("InvalidArgs: counts do not accept offset".into()); }
+                return scene_ir::QueryPage::counts(&path,&layout_owned,auto_rotate,bb,&layer_vec,&type_vec,
+                    block_name.as_deref(),instances,include_occluded,group_by.as_deref()).map(|v|v.to_string());
+            }
             let query = scene_ir::QueryPage::load(&path, &layout_owned, auto_rotate, bb,
-                &layer_vec, &type_vec, block_name.as_deref(), None, false, offset, limit)?;
+                &layer_vec, if instances { &[] } else { &type_vec }, block_name.as_deref(), None, instances, offset, limit)?;
+            if instances {
+                return serde_json::to_string(&query.instances()?).map_err(|e|e.to_string());
+            }
             let page = query.entities(include_points, include_occluded)?;
             serde_json::to_string(&page).map_err(|e| e.to_string())
         }));

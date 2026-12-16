@@ -10,7 +10,12 @@ pub(super) struct Drawing {
     pub(super) layers: Vec<LayerSpec>,
     #[serde(default)]
     pub(super) blocks: Vec<Block>,
-    pub(super) entities: Vec<Item>,
+    #[serde(default)]
+    pub(super) entities: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub(super) operations: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub(super) linetypes: Vec<LineTypeSpec>,
     #[serde(default)]
     pub(super) dimension_styles: Vec<Style>,
     #[serde(default)]
@@ -23,6 +28,18 @@ pub(super) struct Drawing {
 pub(super) struct LayerSpec {
     pub(super) name: String,
     pub(super) color: u8,
+    pub lineweight: Option<super::properties::Weight>,
+    pub linetype: Option<String>,
+    pub plot: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct LineTypeSpec {
+    pub name: String,
+    pub pattern: Vec<f64>,
+    #[serde(default)]
+    pub description: String,
 }
 
 #[derive(Deserialize)]
@@ -35,6 +52,9 @@ pub(super) struct Block {
 #[derive(Deserialize)]
 pub(super) struct Item {
     pub(super) layer: Option<String>,
+    pub lineweight: Option<super::properties::Weight>,
+    pub color: Option<u8>,
+    pub linetype: Option<String>,
     #[serde(flatten)]
     pub(super) shape: Shape,
 }
@@ -52,6 +72,7 @@ pub(super) enum Shape {
     },
     Polyline {
         points: Vec<Point>,
+        bulges: Option<Vec<f64>>,
         #[serde(default)]
         closed: bool,
     },
@@ -71,6 +92,8 @@ pub(super) enum Shape {
         height: f64,
         #[serde(default)]
         rotation_deg: f64,
+        #[serde(alias = "align")]
+        justify: Option<String>,
     },
     Insert {
         block: String,
@@ -92,6 +115,10 @@ pub(super) enum Shape {
         points: Vec<Point>,
         #[serde(default)]
         holes: Vec<Vec<Point>>,
+        pattern: Option<String>,
+        pattern_scale: Option<f64>,
+        pattern_angle: Option<f64>,
+        origin: Option<Point>,
     },
     Mtext {
         at: Point,
@@ -102,6 +129,7 @@ pub(super) enum Shape {
         rotation_deg: f64,
     },
     Dimension {
+        text_override: Option<String>,
         style: Option<String>,
         from: Point,
         to: Point,
@@ -138,5 +166,6 @@ pub(super) struct View {
     pub center: Point,
     pub size: Point,
     pub view_center: Point,
-    pub view_height: f64,
+    pub view_height: Option<f64>,
+    pub scale: Option<f64>,
 }

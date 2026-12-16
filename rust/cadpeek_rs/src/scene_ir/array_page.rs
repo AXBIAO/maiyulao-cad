@@ -6,6 +6,21 @@ use cad_kernel::InsertCellSe3;
 
 pub(super) type Selection = FxHashMap<Handle, Vec<InsertCellSe3>>;
 
+pub fn instance_mode(
+    types: &[String],
+    explicit: bool,
+    group: Option<&str>,
+) -> Result<bool, String> {
+    let insert = |s: &String| s.eq_ignore_ascii_case("INSERT");
+    let instances = explicit || types.iter().any(insert) || group == Some("block_name");
+    if instances && !types.iter().all(insert) {
+        return Err(
+            "InvalidArgs: query INSERT instances separately from expanded entity types".into(),
+        );
+    }
+    Ok(instances)
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Request {
     instances: bool,
@@ -259,6 +274,105 @@ impl<'a> QueryPage<'a> {
         })
     }
 
+    /// Reuse the row filters, but do not build, rank or serialize matching rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn counts(
+        file: &str,
+        layout: &str,
+        rotate: bool,
+        bbox: Option<[f64; 4]>,
+        layers: &'a [String],
+        types: &'a [String],
+        block: Option<&'a str>,
+        instances: bool,
+        occluded: bool,
+        group: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
+        if layout.eq_ignore_ascii_case("all")
+            || !matches!(group, None | Some("layer" | "block_name" | "type"))
+        {
+            return Err(
+                "InvalidArgs: counts require one layout and group_by layer, type or block_name"
+                    .into(),
+            );
+        }
+        // Only ungrouped counts may skip entire grids using the page planner.
+        let offset = if group.is_none() { usize::MAX } else { 0 };
+        let page = Self::load(
+            file,
+            layout,
+            rotate,
+            bbox,
+            layers,
+            if instances { &[] } else { types },
+            block,
+            None,
+            instances,
+            offset,
+            0,
+        )?;
+        let scene = &page.scene;
+        let mut groups = BTreeMap::<&str, usize>::new();
+        let total = if let Some(n) = page.total {
+            n
+        } else if instances {
+            block_instance_page(
+                scene,
+                block,
+                bbox,
+                layers,
+                usize::MAX,
+                0,
+                |e| {
+                    if let Some(field) = group {
+                        let key = match field {
+                            "layer" => &*e.layer,
+                            "type" => "INSERT",
+                            _ => &*e.block_name,
+                        };
+                        *groups.entry(key).or_default() += 1;
+                    }
+                },
+                |_| (),
+            )
+            .total
+        } else {
+            entity_page(
+                scene,
+                bbox,
+                layers,
+                types,
+                block,
+                None,
+                occluded,
+                usize::MAX,
+                0,
+                |e| {
+                    if let Some(field) = group {
+                        *groups
+                            .entry(if field == "layer" { &e.layer } else { &e.etype })
+                            .or_default() += 1;
+                    }
+                },
+                |_, _| (),
+            )?
+            .total
+        };
+        let reasons = query_input_reasons(scene);
+        let mut out = serde_json::json!({"ok":true,"snapshot_version":scene.snapshot_version,
+            "active_layout":scene.active_layout,"total":total,"count_only":true,
+            "scope":if instances {"instances"} else {"entities"},"truncated":scene.truncated,
+            "degraded":!reasons.is_empty(),"degraded_reasons":reasons});
+        if let Some(field) = group {
+            out["group_by"] = serde_json::json!(field);
+            out["groups"] = groups
+                .into_iter()
+                .map(|(key, count)| serde_json::json!({(field):key,"count":count}))
+                .collect();
+        }
+        Ok(out)
+    }
+
     pub(super) fn entity_rows<'b, R>(
         &'b self,
         occluded: bool,
@@ -277,6 +391,7 @@ impl<'a> QueryPage<'a> {
             occluded,
             self.offset(),
             self.request.limit,
+            |_| {},
             project,
         )?;
         if let Some(total) = self.total {
@@ -305,6 +420,7 @@ impl<'a> QueryPage<'a> {
             self.layers,
             self.offset(),
             self.request.limit,
+            |_| {},
             project,
         );
         if let Some(total) = self.total {
