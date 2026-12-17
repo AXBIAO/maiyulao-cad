@@ -1704,6 +1704,34 @@ fn looks_like_topological_label_cell(
     }
 }
 
+/// Text-only shape check mirroring `looks_like_topological_label_cell`'s non-geometric
+/// constraints: short alphanumeric label-like cell (2..=12 non-space chars, not a pure
+/// number/scale/date). Used to distinguish table-header rows from genuine label->value rows.
+fn looks_like_short_label_text(raw: &str) -> bool {
+    let clean = raw
+        .trim()
+        .trim_end_matches([':', '：', ';', '；', '.'])
+        .trim();
+    let char_cnt = clean.chars().filter(|c| !c.is_whitespace()).count();
+    if !(2..=12).contains(&char_cnt) {
+        return false;
+    }
+    if parse_scale_bnf(clean).is_some()
+        || is_valid_date_bnf(clean)
+        || clean.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '/' | ':'))
+    {
+        return false;
+    }
+    true
+}
+
+/// A cell is data-shaped when it carries content but is neither a canonical label nor a
+/// short label-shaped token (e.g. revision marks `A`/`1`, long descriptions, company names).
+fn looks_like_data_cell_text(raw: &str, lookup: TbLabelLookup) -> bool {
+    let t = raw.trim();
+    !t.is_empty() && lookup(t).is_none() && !looks_like_short_label_text(t)
+}
+
 fn is_label_or_kv(raw: &str, lookup: TbLabelLookup) -> bool {
     let trimmed = raw.trim();
     // Structural form-prompt marker (language-agnostic): a cell ending in a trailing colon
@@ -2655,7 +2683,22 @@ pub fn extract_pslg_title_block(
                             looks_like_topological_label_cell(line, f.bbox, faces[rj].bbox)
                         {
                             let v = faces[rj].lines.join(" ").trim().to_string();
-                            if !v.is_empty() && !is_grid_label_or_kv(&v) {
+                            // Table-header-row rejection (#55): in a revision/record table the
+                            // header row (`No. | Description | Date`) mimics label->value
+                            // adjacency, but unlike a genuine label->value row both cells sit
+                            // directly above data rows in their own columns. Require both
+                            // bottom-neighbors to be data-shaped before rejecting, so stacked
+                            // label columns (`SCALE` over `DATE`) never false-trigger.
+                            let header_row = {
+                                let below_key_is_data = find_bottom_neighbor(fi)
+                                    .map(|bj| looks_like_data_cell_text(&faces[bj].lines.join(" "), exact_grid_tb_label))
+                                    .unwrap_or(false);
+                                let below_val_is_data = find_bottom_neighbor(rj)
+                                    .map(|bj| looks_like_data_cell_text(&faces[bj].lines.join(" "), exact_grid_tb_label))
+                                    .unwrap_or(false);
+                                below_key_is_data && below_val_is_data
+                            };
+                            if !v.is_empty() && !is_grid_label_or_kv(&v) && !header_row {
                                 fields.entry(key_str.clone()).or_insert_with(|| v.clone());
                                 raw_cells.push((key_str, v));
                                 used_as_kv_face.insert(fi);
