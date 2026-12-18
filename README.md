@@ -69,6 +69,12 @@ If it saved you from installing a multi-gigabyte CAD suite, or helped your AI re
 
 Maiyulao CAD · 卖鱼佬看图王 · maiyulao-cad · DWG viewer · DWG editor · DWG reader · CAD viewer · AutoCAD alternative · DWG quantity takeoff · drawing quantity takeoff · block counting · pipe length measurement · AI drawing review · fake dimension audit · DWG revision diff · DWG to PDF · CAD MCP · DWG MCP · MCP server for CAD · AI agent CAD tool · enterprise on-premise deployment · private deployment · commercial support · custom development
 
+## Acknowledgments
+
+Special thanks to our collaborator [@tqsJohn](https://github.com/tqsJohn) for his significant contributions and ongoing support to `maiyulao-cad`.
+
+Thanks also to the [LINUX DO](https://linux.do) community for feedback and support.
+
 ## License
 
-[MIT](./LICENSE) — free for commercial and private use. Thanks to the [LINUX DO](https://linux.do) community for feedback and support.
+[MIT](./LICENSE) — free for commercial and private use.

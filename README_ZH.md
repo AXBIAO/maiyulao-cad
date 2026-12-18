@@ -69,6 +69,12 @@ MIT 协议，个人和商用都免费，可私有化部署，核心引擎一直�
 
 Maiyulao CAD · 卖鱼佬看图王 · maiyulao-cad · AI读DWG图纸 · DWG查看器 · DWG编辑器 · 免装CAD看图 · AutoCAD替代 · DWG算量 · 图纸算量 · 工程量统计 · 图块统计 · 管线长度统计 · AI审图 · 假尺寸检查 · 图纸版本对比 · DWG转PDF · CAD MCP · DWG MCP · AI Agent CAD工具 · 企业私有化部署 · 内网部署 · 商业支持 · 定制开发
 
+## 致谢
+
+特别感谢项目协作者 [@tqsJohn](https://github.com/tqsJohn) 对 `maiyulao-cad` 的重要贡献与持续支持！
+
+同时感谢 [LINUX DO](https://linux.do) 社区的反馈与支持。
+
 ## 许可证
 
-[MIT](./LICENSE)，可免费商用和私有部署。感谢 [LINUX DO](https://linux.do) 社区的反馈与支持。
+[MIT](./LICENSE)，可免费商用和私有部署。
