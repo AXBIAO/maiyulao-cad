@@ -1803,7 +1803,8 @@ pub(crate) fn grid_col_has_multi_data_rows(
 }
 
 /// True when two horizontally adjacent cells `(r, c)` and `(r, nc)` form adjacent column headers
-/// of a data table (both columns hold data cells beneath row `r`, #55/#117).
+/// of a data table (both columns hold distinct data cells beneath row `r`, and the right cell
+/// itself is header-shaped rather than a long value like a company name, #55/#117).
 pub(crate) fn grid_is_header_row_pair(
     grid: &[Vec<String>],
     r: usize,
@@ -1811,13 +1812,23 @@ pub(crate) fn grid_is_header_row_pair(
     nc: usize,
     lookup: TbLabelLookup,
 ) -> bool {
+    // If the right cell is already data-shaped (e.g. a company name or drawing title value),
+    // this pair is a genuine label -> value row, never two adjacent table column headers.
+    if grid
+        .get(r)
+        .and_then(|row| row.get(nc))
+        .is_some_and(|s| looks_like_data_cell_text(s, lookup))
+    {
+        return false;
+    }
     let immediate_both = r + 1 < grid.len()
         && grid[r + 1]
             .get(c)
             .is_some_and(|s| looks_like_data_cell_text(s, lookup))
         && grid[r + 1]
             .get(nc)
-            .is_some_and(|s| looks_like_data_cell_text(s, lookup));
+            .is_some_and(|s| looks_like_data_cell_text(s, lookup))
+        && grid[r + 1].get(c).map(|s| s.trim()) != grid[r + 1].get(nc).map(|s| s.trim());
     if immediate_both {
         return true;
     }
@@ -2700,10 +2711,23 @@ pub fn extract_pslg_title_block(
         count
     };
     let is_pslg_header_row_pair = |left_fi: usize, right_fi: usize| -> bool {
-        let below_key_is_data = find_bottom_neighbor(left_fi)
+        let right_txt = faces[right_fi].lines.join(" ");
+        // A long/numeric value cell on the right (e.g. company name "华东水利勘测设计研究院")
+        // is already value-shaped, never an adjacent column header.
+        if looks_like_data_cell_text(&right_txt, exact_grid_tb_label) {
+            return false;
+        }
+        let below_left = find_bottom_neighbor(left_fi);
+        let below_right = find_bottom_neighbor(right_fi);
+        // Sharing the exact same merged face underneath (e.g. a full-width drawing title box
+        // directly below `设计单位 | 公司名`) is a classic title-block layout, not a 2-column list.
+        if below_left.is_some() && below_left == below_right {
+            return false;
+        }
+        let below_key_is_data = below_left
             .map(|bj| looks_like_data_cell_text(&faces[bj].lines.join(" "), exact_grid_tb_label))
             .unwrap_or(false);
-        let below_val_is_data = find_bottom_neighbor(right_fi)
+        let below_val_is_data = below_right
             .map(|bj| looks_like_data_cell_text(&faces[bj].lines.join(" "), exact_grid_tb_label))
             .unwrap_or(false);
         if below_key_is_data && below_val_is_data {
