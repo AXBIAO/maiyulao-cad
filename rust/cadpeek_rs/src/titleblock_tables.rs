@@ -1676,6 +1676,15 @@ pub(crate) fn score_title_block_candidate_unified(
         None
     };
 
+    let grid_structure = crate::cad_protocol::classify_grid_structure(
+        tb_grid,
+        gt_opt.map(|gt| gt.cells.as_slice()),
+        crate::cad_protocol::exact_grid_tb_label,
+    );
+    if grid_structure.is_pure_columnar_record_table {
+        return None;
+    }
+
     let mut best: Option<(TitleCandidate, f64, f64)> = None;
     for (r, c, rs, cs, area_ratio, hint_h, txt) in cells {
         let trimmed = txt.trim();
@@ -1791,21 +1800,12 @@ pub(crate) fn score_title_block_candidate_unified(
             }
         }
 
-        // 6. Multi-row column-header rejection (#117): an unmerged cell sitting directly above
-        //    >= 2 aligned data rows in the same column (e.g. drawing-index / schedule table
-        //    headers such as `图纸规格`, `备注`, `SHEET SIZE`) is a column header, never a
-        //    sheet drawing title.
-        if rs == 1
-            && cs == 1
-            && crate::cad_protocol::grid_col_has_multi_data_rows(
-                tb_grid,
-                r,
-                c,
-                crate::cad_protocol::exact_grid_tb_label,
-            )
-        {
+        // 6. Columnar record band rejection (#117): cells belonging to a homogeneous multi-row
+        //    columnar record band (e.g. an attached revision/schedule/index table) are never
+        //    sheet-level drawing title candidates.
+        if rs == 1 && cs == 1 && grid_structure.row_in_columnar_band(r) {
             score -= 4.5;
-            reasons.push("penalize_column_header_above_data_rows".to_string());
+            reasons.push("penalize_columnar_record_band".to_string());
         }
 
         // Clean whitespace inside candidate text while preserving meaningful spaces;
@@ -1883,6 +1883,14 @@ pub(crate) fn extract_title_block_rs(
         if !covers_most_of_bbox && in_center_only {
             continue;
         }
+        let gt_struct = crate::cad_protocol::classify_grid_structure(
+            &gt.grid,
+            Some(gt.cells.as_slice()),
+            crate::cad_protocol::exact_grid_tb_label,
+        );
+        if gt_struct.is_pure_columnar_record_table {
+            continue;
+        }
         let sc = if !ablated {
             let kw = crate::cad_protocol::count_tb_label_hits_via_hook(
                 gt.grid.iter().flat_map(|row| row.iter().map(String::as_str)),
@@ -1944,10 +1952,18 @@ pub(crate) fn extract_title_block_rs(
 
     let mut tb_grid: Vec<Vec<String>> = Vec::new();
     if let Some(gt) = best_gt {
+        let gt_structure = crate::cad_protocol::classify_grid_structure(
+            &gt.grid,
+            Some(gt.cells.as_slice()),
+            exact_key_label,
+        );
         tb_bbox = gt.bbox;
         raw_rows = gt.rows.clone();
         tb_grid = gt.grid.clone();
         for r_idx in 0..gt.grid.len() {
+            if gt_structure.row_in_columnar_band(r_idx) {
+                continue;
+            }
             let row = &gt.grid[r_idx];
             let mut c = 0usize;
             while c < row.len() {
@@ -2017,7 +2033,7 @@ pub(crate) fn extract_title_block_rs(
                         if is_any_key_label(v) {
                             break;
                         }
-                        if crate::cad_protocol::grid_is_header_row_pair(
+                        if crate::cad_protocol::is_stacked_grid_header_pair(
                             &gt.grid,
                             r_idx,
                             c,
@@ -2034,19 +2050,13 @@ pub(crate) fn extract_title_block_rs(
                         filled_left = true;
                         break;
                     }
-                    // Only canonical labels may borrow a value vertically. A grid-only
-                    // alias at a row end is not evidence of a stacked form, and a multi-row
-                    // list column header (>= 2 data rows beneath it) must not steal row 1 (#117).
+                    // Only canonical labels may borrow a value vertically, and never across a
+                    // multi-row columnar record band.
                     if !filled_left
                         && r_idx + 1 < gt.grid.len()
                         && c < gt.grid[r_idx + 1].len()
                         && cad_protocol::exact_tb_label(cell_txt).is_some()
-                        && !crate::cad_protocol::grid_col_has_multi_data_rows(
-                            &gt.grid,
-                            r_idx,
-                            c,
-                            exact_key_label,
-                        )
+                        && !gt_structure.row_in_columnar_band(r_idx + 1)
                         && row.iter().all(|v| v.trim().is_empty() || is_any_key_label(v.trim()))
                     {
                         let below = gt.grid[r_idx + 1][c].trim();
