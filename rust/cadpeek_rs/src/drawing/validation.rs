@@ -22,6 +22,21 @@ fn same_geometry(doc: &CadDocument, read: &CadDocument, a: &EntityType, b: &Enti
         | (Ellipse(_), Ellipse(_))
         | (Hatch(_), Hatch(_))
         | (Spline(_), Spline(_)) => crate::writeback::same_geometry_payload(a, b),
+        (Wipeout(x), Wipeout(y)) => {
+            let norm = |w: &acadrust::entities::Wipeout| {
+                let mut vs = w.world_boundary_vertices();
+                if vs.len() >= 2 && pt(*vs.first().unwrap(), *vs.last().unwrap()) {
+                    vs.pop();
+                }
+                vs
+            };
+            let vx = norm(x);
+            let vy = norm(y);
+            vx.len() == vy.len()
+                && x.clip_type == y.clip_type
+                && x.flags == y.flags
+                && vx.iter().zip(&vy).all(|(p, q)| pt(*p, *q))
+        }
         (Viewport(x), Viewport(y)) => {
             x.id == y.id
                 && x.is_locked() == y.is_locked()
@@ -217,6 +232,9 @@ pub(super) fn verify_settings(doc: &CadDocument, read: &CadDocument) -> Result<(
         || !near(doc.header.point_display_size, read.header.point_display_size)
     {
         return Err("point display settings changed".into());
+    }
+    if doc.wipeout_frame() != read.wipeout_frame() {
+        return Err("wipeout frame setting changed".into());
     }
     for style in doc.dim_styles.iter() {
         let saved = read

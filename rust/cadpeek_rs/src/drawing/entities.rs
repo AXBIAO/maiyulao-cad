@@ -79,6 +79,48 @@ pub(super) fn add_item(
     use Shape::*;
     let mut e = match item.shape {
         Point { at } => EntityType::Point(acadrust::entities::Point::at(point(at))),
+        Wipeout {
+            mut points,
+            show_frame,
+        } => {
+            if points.len() >= 2 && points.first() == points.last() {
+                points.pop();
+            }
+            if !(3..=4096).contains(&points.len())
+                || points
+                    .iter()
+                    .any(|p| !p[0].is_finite() || !p[1].is_finite())
+                || points.windows(2).any(|w| w[0] == w[1])
+            {
+                return Err("wipeout requires 3..4096 distinct finite boundary vertices".into());
+            }
+            let mut min_x = f64::INFINITY;
+            let mut min_y = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            let mut max_y = f64::NEG_INFINITY;
+            let mut twice_area = 0.0_f64;
+            for i in 0..points.len() {
+                let a = points[i];
+                let b = points[(i + 1) % points.len()];
+                min_x = min_x.min(a[0]);
+                min_y = min_y.min(a[1]);
+                max_x = max_x.max(a[0]);
+                max_y = max_y.max(a[1]);
+                twice_area += a[0] * b[1] - b[0] * a[1];
+            }
+            if (max_x - min_x) <= 1e-9 || (max_y - min_y) <= 1e-9 || twice_area.abs() <= 1e-9 {
+                return Err("wipeout boundary must enclose non-zero area".into());
+            }
+            let mut ring: Vec<Vector2> = points
+                .into_iter()
+                .map(|[x, y]| Vector2::new(x, y))
+                .collect();
+            ring.push(ring[0]);
+            if let Some(show) = show_frame {
+                doc.set_wipeout_frame(if show { 1 } else { 0 });
+            }
+            EntityType::Wipeout(acadrust::entities::Wipeout::polygonal(&ring, 0.0))
+        }
         Line { from, to } => {
             if from == to {
                 return Err("zero-length line".into());
@@ -338,6 +380,10 @@ pub(super) fn add_item(
             from,
             to,
             axis,
+            rotation_deg,
+            dim_line_point,
+            text_middle_point,
+            ext_line_rotation_deg,
             offset,
         } => dimension(
             doc,
@@ -346,6 +392,10 @@ pub(super) fn add_item(
             from,
             to,
             axis,
+            rotation_deg,
+            dim_line_point,
+            text_middle_point,
+            ext_line_rotation_deg,
             offset,
             index,
             &layer,

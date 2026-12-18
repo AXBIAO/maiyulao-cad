@@ -28,6 +28,7 @@ pub(super) struct Drawing {
     pub(super) dimension_height: Option<f64>,
     pub(super) point_display_mode: Option<i16>,
     pub(super) point_display_size: Option<f64>,
+    pub(super) wipeout_frame: Option<i16>,
 }
 
 #[derive(Deserialize)]
@@ -81,6 +82,11 @@ pub(super) struct Item {
 pub(super) enum Shape {
     Point {
         at: Point,
+    },
+    Wipeout {
+        points: Vec<Point>,
+        #[serde(default)]
+        show_frame: Option<bool>,
     },
     Line {
         from: Point,
@@ -188,7 +194,16 @@ pub(super) enum Shape {
         to: Point,
         axis: Option<Axis>,
         #[serde(default)]
+        rotation_deg: Option<f64>,
+        #[serde(default)]
+        dim_line_point: Option<Point>,
+        #[serde(default)]
+        text_middle_point: Option<Point>,
+        #[serde(default)]
+        ext_line_rotation_deg: Option<f64>,
+        #[serde(default)]
         mode: DimensionMode,
+        #[serde(default)]
         offset: f64,
     },
 }
