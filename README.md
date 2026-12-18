@@ -1,3 +1,5 @@
+<p align="center"><img src="./assets/logo-400.png" width="160" alt="Maiyulao CAD"></p>
+
 # 🐟 Maiyulao CAD (卖鱼佬看图王)
 
 ### Let any AI open, read, edit and measure DWG/DXF drawings — without AutoCAD
@@ -10,12 +12,18 @@ No AutoCAD installed and a DWG file you cannot open? Need to count doors and val
 
 One small file of about 21 MB. No AutoCAD, no ODA, no license fee — MIT, free for commercial use. Fully local and offline; drawings never leave your machine.
 
+![Maiyulao CAD live renders from real DWG drawings](./docs/showcase_public.jpg)
+
 ## See it in action
 
 - **One sentence → a 180 m² three-bedroom floor plan**, drawn and measured by AI: [Zhihu video](https://www.zhihu.com/pin/2116471745997809290)
 - **One sentence → a motorcycle engine split into 6 engineering drawings**: [Xiaohongshu video](https://www.xiaohongshu.com/explore/6b21f6cc000000000f03074a)
 
 Both run locally, driven by a Chinese model (DeepSeek).
+
+| Quantity takeoff: block counts, pipe lengths, net room areas | Fake dimension audit: labeled 1500, drawn 1200 — caught | Revision diff: every change as redlines |
+| --- | --- | --- |
+| ![Quantity takeoff](./docs/screenshots/takeoff_area_showcase.jpg) | ![Fake dimension audit](./docs/screenshots/audit_tamper_showcase.jpg) | ![Revision diff redlines](./docs/screenshots/diff_redline_showcase.jpg) |
 
 ## Install: one sentence to your AI
 

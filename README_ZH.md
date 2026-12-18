@@ -1,3 +1,5 @@
+<p align="center"><img src="./assets/logo-400.png" width="160" alt="Maiyulao CAD 卖鱼佬看图王"></p>
+
 # 🐟 Maiyulao CAD（卖鱼佬看图王）
 
 ### 免装 AutoCAD，让任何 AI 直接打开、读懂、修改和测量 DWG/DXF 图纸
@@ -10,12 +12,18 @@
 
 就一个约 21MB 的小文件。免 AutoCAD、免 ODA、免授权费，MIT 商用免费。全本地离线运行，图纸不出你的机器。
 
+![Maiyulao CAD 实测渲染：真实 DWG 图纸直接打开、算量、审图](./docs/showcase_public_zh.jpg)
+
 ## 先看实录
 
 - **一句话画出 180㎡ 三室一厅户型图**，画完直接算量：[知乎视频](https://www.zhihu.com/pin/2116471745997809290)
 - **一句话把摩托车发动机拆成 6 张工程图纸**：[小红书视频](https://www.xiaohongshu.com/explore/6b21f6cc000000000f03074a)
 
 两个都是本地运行、国产模型 DeepSeek 驱动。
+
+| 自动算量：图块数量、管线长度、房间净面积 | 抓假尺寸：标 1500 实际画 1200，当场圈出 | 版本对比：改了什么出红线图 |
+| --- | --- | --- |
+| ![自动算量实测](./docs/screenshots/takeoff_area_showcase_zh.jpg) | ![假尺寸检查实测](./docs/screenshots/audit_tamper_showcase_zh.jpg) | ![版本对比红线实测](./docs/screenshots/diff_redline_showcase_zh.jpg) |
 
 ## 安装：丢给 AI 一句话
 
