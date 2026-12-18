@@ -978,13 +978,13 @@ pub(super) struct ViewportRows {
 }
 
 #[derive(serde::Serialize)]
-pub(crate) struct XrefIssue {
-    pub(crate) source_document_id: usize,
-    pub(crate) block_name: String,
-    pub(crate) reason: &'static str,
+pub(super) struct XrefIssue {
+    pub(super) source_document_id: usize,
+    pub(super) block_name: String,
+    pub(super) reason: &'static str,
     // Count INSERT visits like missing_xrefs_count, not MINSERT cells.
-    pub(crate) count: usize,
-    pub(crate) first_insert_handle_path: Vec<String>,
+    pub(super) count: usize,
+    pub(super) first_insert_handle_path: Vec<String>,
 }
 
 pub struct NormalizedScene {
@@ -1015,7 +1015,7 @@ pub struct NormalizedScene {
     pub invalid_entities_skipped: usize,
     pub missing_xrefs_count: usize,
     pub missing_xref_blocks: Vec<String>,
-    pub(crate) xref_issues: Vec<XrefIssue>,
+    pub(super) xref_issues: Vec<XrefIssue>,
     pub occluded_entities_count: usize,
     pub calibrated_scale: Option<crate::CalibratedScale>,
     pub(super) spline_errors: Vec<String>,
@@ -1047,6 +1047,14 @@ impl NormalizedScene {
                 reasons.push(reason.clone());
             }
         }
+    }
+
+    pub(crate) fn xref_cycle_count(&self) -> usize {
+        self.xref_issues
+            .iter()
+            .filter(|i| i.reason == "cycle")
+            .map(|i| i.count)
+            .sum()
     }
 
     pub(crate) fn query_enrich(&self) -> Option<&Arc<crate::v7_bridge::CachedQueryEnrich>> {

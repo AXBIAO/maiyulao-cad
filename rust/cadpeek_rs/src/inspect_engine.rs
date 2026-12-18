@@ -1803,12 +1803,7 @@ fn inspect_with_rows(
             &mut deps,
         ) {
             occluded_entities_count = scene.occluded_entities_count;
-            xref_cycle_cnt = scene
-                .xref_issues
-                .iter()
-                .filter(|i| i.reason == "cycle")
-                .map(|i| i.count)
-                .sum();
+            xref_cycle_cnt = scene.xref_cycle_count();
             if !include_occluded && occluded_entities_count > 0 {
                 let occ_ents: Vec<&scene_ir::SceneEntity> = scene
                     .entities

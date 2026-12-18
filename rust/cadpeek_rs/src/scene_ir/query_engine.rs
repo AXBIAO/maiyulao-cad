@@ -690,12 +690,7 @@ pub(crate) fn query_input_reasons(scene: &NormalizedScene) -> Vec<String> {
     if scene.missing_xrefs_count > 0 {
         reasons.push(crate::DegradedReasonKind::MissingXrefs.format_with_count(scene.missing_xrefs_count));
     }
-    let xref_cycle_count = scene
-        .xref_issues
-        .iter()
-        .filter(|i| i.reason == "cycle")
-        .map(|i| i.count)
-        .sum::<usize>();
+    let xref_cycle_count = scene.xref_cycle_count();
     if xref_cycle_count > 0 {
         reasons.push(
             crate::DegradedReasonKind::XrefCycleTruncated.format_with_count(xref_cycle_count),
