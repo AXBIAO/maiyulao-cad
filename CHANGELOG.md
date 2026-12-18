@@ -2,6 +2,10 @@
 
 All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are documented here.
 
+## [11.4.1] - 2026-12-17
+
+- Report unit conflicts in lengths-only measurement, report source widths for 2D polylines, and correct line-frame title-block labels, narrow MTEXT dates, and table-header row pairing.
+
 ## [11.4.0] - 2026-12-17
 
 **精准构面、原生关联编辑与全管线安全加固 · Exact Curve Topology, Associative Editing & Cross-Pipeline Hardening**
