@@ -445,20 +445,19 @@ pub fn decode_binary_tarch_fields(
         scan_raw_positions(matches!(kind, TarchEntityKind::Elevation), false)
             .and_then(|v: Vec<crate::domains::tarch_binary::TchRawPoint>| v.first().copied());
     // T20 multileader payloads come in two storage families. The compressed
-    // BitDouble-triple family (seen in the cemetery reference drawing) decodes
-    // through `binary_points` above. The raw-double family (seen in the
-    // firewater reference drawing) stores the anchor as adjacent uncompressed
-    // f64 pairs — x at bit N, y at bit N+64 — in two near-duplicate copies
-    // (arrow-tip and text-landing neighborhoods), the second copy immediately
-    // followed by the paper text height as a compressed BitDouble. Validated
-    // by bit-diffing same-text copies: all varying bits cluster in the two
-    // coordinate blocks, and the second copy's start+128 reads exactly 3.0.
+    // BitDouble-triple family decodes through `binary_points` above. The
+    // raw-double family stores the anchor as adjacent uncompressed f64 pairs
+    // — x at bit N, y at bit N+64 — in two near-duplicate copies (arrow-tip
+    // and text-landing neighborhoods), the second copy immediately followed by
+    // the paper text height as a compressed BitDouble. Validated by bit-diffing
+    // same-text copies: all varying bits cluster in the two coordinate blocks,
+    // and the second copy's start+128 reads the stored paper height (e.g. 3.0).
     // Prefer the last large-magnitude candidate whose trailing height is a
     // plausible paper height; small-value scan artifacts in the string stream
     // fail either the magnitude or the height gate.
-    let raw_ml_sel: Option<(crate::domains::tarch_binary::TchRawPoint, bool)> =
+    let raw_ml_point: Option<crate::domains::tarch_binary::TchRawPoint> =
         scan_raw_positions(dxf_name.eq_ignore_ascii_case("TCH_MULTILEADER"), true).and_then(
-            |v: Vec<crate::domains::tarch_binary::TchRawPoint>| -> Option<(crate::domains::tarch_binary::TchRawPoint, bool)> {
+            |v: Vec<crate::domains::tarch_binary::TchRawPoint>| {
                 let mut large: Vec<_> = v
                     .into_iter()
                     .filter(|p| {
@@ -475,11 +474,9 @@ pub fn decode_binary_tarch_fields(
                     let floor = max_mag * 1.0e-3;
                     large.retain(|p| p.x.abs().max(p.y.abs()) >= floor);
                 }
-                large.last().map(|p| (*p, false))
+                large.last().copied()
             },
         );
-    let _raw_ml_corroborated = raw_ml_sel.map(|(_, c)| c).unwrap_or(false);
-    let raw_ml_point = raw_ml_sel.map(|(p, _)| p);
     // The raw-double pair is the position's native storage (validated by
     // bit-diffing identical-text copies: every varying bit lives in the two
     // coordinate blocks). Compressed-triple scan hits in these payloads are
@@ -492,21 +489,18 @@ pub fn decode_binary_tarch_fields(
         .or_else(|| raw_elevation_point.map(|p| [p.x, p.y]));
     let second = points.get(1).map(|p| [p.x, p.y]);
     let label = if dxf_name.eq_ignore_ascii_case("TCH_MULTILEADER") && payload.text_items.len() > 1 {
-        // Multileader annotations are multi-line callouts (e.g. "挡墙1H=4M" over
-        // "L=33.95m"); keep every payload line instead of only the longest one.
+        // Multileader annotations are multi-line callouts (stacked top/bottom lines);
+        // keep every payload line instead of only the longest one.
         Some(normalize_tarch_label_text(&payload.text_items.join("\n")))
     } else {
         choose_binary_label(kind, &payload.text_items).map(|s| normalize_tarch_label_text(&s))
     };
     let raw_ml_height = || {
         // Raw-family multileader: the stored height is the paper height in
-        // millimetres (3.0 in every validated sample), so unlike the
-        // compressed-triple family — whose field is already in final drawing
-        // units — it must be scaled by the drawing annotation scale.
-        // The stored height is the paper height; the drawing's own $DIMSCALE
-        // converts it to final units. Validated on both reference drawings:
-        // firewater $DIMSCALE=80 (3.0 -> 240mm, matching the printed sheet) and
-        // the cemetery site plan $DIMSCALE=1 (3.0 -> 3.0 final units).
+        // millimetres, so unlike the compressed-triple family — whose field is
+        // already in final drawing units — it must be scaled by the drawing's
+        // own `$DIMSCALE` (e.g. `$DIMSCALE=80` maps 3.0 mm -> 240 drawing units,
+        // while `$DIMSCALE=1` keeps 3.0).
         let paper = raw_ml_point.and_then(|p| p.height_after)?;
         // Sub-unit annotation scales are legal (`$DIMSCALE` 0.5 halves the final
         // text height); only non-positive or non-finite values fall back to 1.0.
@@ -697,11 +691,10 @@ pub fn decode_binary_tarch_fields(
         // T20 v9 pipes carry the outer diameter and wall thickness as native
         // uncompressed f64 fields in the fixed binary header — bit 488 and bit
         // 574 respectively — rather than as string values in the property
-        // stream (validated against the firewater reference drawing: the values
-        // at these positions reproduce the Chinese national standard series for
-        // galvanised steel pipe, outer 33.7/42.4/48.3/60.3/76.1/88.9/114.3/139.7/
-        // 168.3mm and thickness 3.2/3.5/3.8/4.0/4.5mm, matching each pipe's DN
-        // label). Range gates keep misaligned families from reporting garbage.
+        // stream (reproducing the GB/T galvanised & seamless steel pipe series:
+        // outer 33.7/42.4/48.3/60.3/76.1/88.9/114.3/139.7/168.3 mm and thickness
+        // 3.2/3.5/3.8/4.0/4.5 mm, matching each pipe's DN label). Range gates
+        // keep misaligned families from reporting garbage.
         // The field pair shifts by family (observed 488/574 and 344/430 — a constant
         // 144-bit header-length difference), but the outer→thick spacing is always 86
         // bits. Scan the pre-stream header for the pair instead of fixed positions.
@@ -1052,11 +1045,10 @@ pub fn synthesize_tarch_primitives(
 
 /// The Tianzheng custom object enabler plugin (`enabler-tarch`).
 ///
-/// Decode notes for this API surface: the plugin interface carries no document
-/// context, so `$DIMSCALE` scaling defaults to 1.0 and `entity_mode` is unknown;
-/// annotations sizes in `semantic_props` are the unscaled paper-space values.
-/// The kernel hook adapter (`decode_binary_tarch_entity_scaled`) remains the
-/// document-aware path and shares the exact same decode core.
+/// Consumes `CustomEntityRawView` (DXF group codes or raw DWG binary bytes,
+/// optional `$DIMSCALE` and `entity_mode`) and emits canonical primitives plus
+/// structured `semantic_props` (including `tarch_rich` and `decoded_from`)
+/// through the shared `EnablerRegistry` production dispatch path.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct TarchEnabler;
 

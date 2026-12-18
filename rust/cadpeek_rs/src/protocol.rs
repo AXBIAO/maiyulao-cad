@@ -39,7 +39,7 @@ pub struct TarchDecodedEntity {
     pub kind: TarchEntityKind,
     pub layer: String,
     pub has_proxy_graphics: bool,
-    #[serde(skip)]
+    #[serde(skip_deserializing, default)]
     pub decoded_from: &'static str,
     pub experimental_heuristic: bool,
     pub start: Option<[f64; 2]>,
