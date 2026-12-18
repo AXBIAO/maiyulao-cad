@@ -3214,3 +3214,93 @@ fn test_issue76_canonical_block_expand_parity_across_pipelines() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_issue75_scene_ir_scale_invariance_micro_to_macro() {
+    use acadrust::entities::{EntityType, LwPolyline, LwVertex, Wipeout};
+    use acadrust::types::Vector2;
+    use acadrust::CadDocument;
+
+    // Test across 10 orders of magnitude: micro (1e-4), meters (1.0), mm (1e3), GIS/macro (1e6)
+    for &s in &[1e-4_f64, 1.0, 1e3, 1e6] {
+        // 1. Scale-relative point_in_polygon: square [0, s] x [0, s]
+        let poly = [[0.0, 0.0], [s, 0.0], [s, s], [0.0, s]];
+        assert!(
+            scene_ir::point_in_polygon(0.5 * s, 0.5 * s, &poly),
+            "scale {s}: center must be inside"
+        );
+        assert!(
+            !scene_ir::point_in_polygon(1.01 * s, 0.5 * s, &poly),
+            "scale {s}: point 1% outside must NOT be inside"
+        );
+        // Point outside by 2e-3 * s (which at s=1e-4 is 2e-7 < old hardcoded 1e-6!) MUST be outside
+        assert!(
+            !scene_ir::point_in_polygon(1.002 * s, 0.5 * s, &poly),
+            "scale {s}: point 0.2% outside must NOT be swallowed by absolute 1e-6 tolerance"
+        );
+
+        // 2. Disjoint bbox partitioning at micro & macro scales: two squares separated by 0.05 * s
+        let boxes = vec![
+            [0.0, 0.0, s, s],
+            [1.05 * s, 0.0, 2.05 * s, s],
+        ];
+        let groups = scene_ir::partition_disjoint_bbox_components(&boxes, 1e-4);
+        assert_eq!(
+            groups.len(),
+            2,
+            "scale {s}: disjoint squares must stay in 2 separate components"
+        );
+
+        // 3. Full NormalizedScene + WIPEOUT occlusion + closed-loop area conservation across scales
+        let mut doc = CadDocument::new();
+        // Bottom square [0, 10s] x [0, 10s], area = 100 * s^2 (will be occluded by wipeout)
+        let mut hidden_sq = LwPolyline::new();
+        hidden_sq.is_closed = true;
+        for (x, y) in [
+            (0.0, 0.0),
+            (10.0 * s, 0.0),
+            (10.0 * s, 10.0 * s),
+            (0.0, 10.0 * s),
+        ] {
+            hidden_sq.vertices.push(LwVertex::new(Vector2::new(x, y)));
+        }
+        doc.add_entity(EntityType::LwPolyline(hidden_sq)).unwrap();
+
+        // Higher-draw-order WIPEOUT covering [-s, 11s] x [-s, 11s]
+        let ring = [
+            Vector2::new(-s, -s),
+            Vector2::new(11.0 * s, -s),
+            Vector2::new(11.0 * s, 11.0 * s),
+            Vector2::new(-s, 11.0 * s),
+            Vector2::new(-s, -s),
+        ];
+        doc.add_entity(EntityType::Wipeout(Wipeout::polygonal(&ring, 0.0)))
+            .unwrap();
+
+        // Visible unoccluded square [30s, 40s] x [0, 10s], area = 100 * s^2
+        let mut vis_sq = LwPolyline::new();
+        vis_sq.is_closed = true;
+        for (x, y) in [
+            (30.0 * s, 0.0),
+            (40.0 * s, 0.0),
+            (40.0 * s, 10.0 * s),
+            (30.0 * s, 10.0 * s),
+        ] {
+            vis_sq.vertices.push(LwVertex::new(Vector2::new(x, y)));
+        }
+        doc.add_entity(EntityType::LwPolyline(vis_sq)).unwrap();
+
+        let scene = scene_ir::build_normalized_scene(&doc, "Model", &[]).expect("scene");
+        assert_eq!(
+            scene.occluded_entities_count, 1,
+            "scale {s}: WIPEOUT must occlude exactly 1 entity across micro/macro scales"
+        );
+        let loops = scene.closed_loops_all();
+        let net = loops.total_net_area.expect("net area");
+        let norm_area = net / (s * s);
+        assert!(
+            (norm_area - 100.0).abs() < 1e-3,
+            "scale {s}: expected normalized net area 100.0, got {norm_area}"
+        );
+    }
+}
