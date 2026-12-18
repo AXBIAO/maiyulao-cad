@@ -756,7 +756,7 @@ AI AGENT NOTES:
         #[arg(value_name = "PATH")]
         file: String,
         /// List native instances by hex handle or resolve a native or viewport source_ref
-        #[arg(long, conflicts_with_all = ["text","instances","block","like_bbox","layer","entity_type","bbox","norm","include_points","with_axes"])]
+        #[arg(long, conflicts_with_all = ["text","instances","include_blocks","block","like_bbox","layer","entity_type","bbox","norm","include_points","with_axes"])]
         source: Option<String>,
         /// Layout name (default: auto)
         #[arg(long, default_value = "auto")]
@@ -794,6 +794,9 @@ AI AGENT NOTES:
         /// Expand INSERT/MINSERT block instances with coordinates, rotation, scale & ATTRIBs
         #[arg(long)]
         instances: bool,
+        /// With --instances: include referenced block definitions (base_point, attdefs, local entities)
+        #[arg(long)]
+        include_blocks: bool,
         /// Count all matches before pagination without returning rows
         #[arg(long)]
         count_only: bool,
@@ -1804,12 +1807,18 @@ fn print_query_page<T: serde::Serialize>(
     field: &'static str,
     pattern: Option<&str>,
     axes: Option<(&str, bool)>,
+    block_defs: Option<Vec<Value>>,
     file: &str,
     source_file: Option<&Path>,
     pack: &cad_plugin_api::RulePack,
     expected: Option<&str>,
 ) -> Result<(), String> {
     let mut val = serde_json::to_value(metadata).map_err(|e| e.to_string())?;
+    if let Some(blocks) = block_defs {
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("blocks".into(), Value::Array(blocks));
+        }
+    }
     if let Some(pattern) = pattern {
         val["query"] = json!(pattern);
         val["hit_count"] = val["total"].clone();
@@ -3200,6 +3209,7 @@ fn run() -> Result<(), String> {
             text,
             regex,
             instances,
+            include_blocks,
             count_only,
             group_by,
             suggest_links,
@@ -3229,6 +3239,7 @@ fn run() -> Result<(), String> {
                     || text.is_some()
                     || regex
                     || instances
+                    || include_blocks
                     || count_only
                     || group_by.is_some()
                     || like_bbox.is_some()
@@ -3251,6 +3262,12 @@ fn run() -> Result<(), String> {
                 return print_json_pretty(&res);
             }
             let instances = _rust_core::scene_ir::instance_mode(&kinds, instances, group_by.as_deref())?;
+            if include_blocks && (!instances || count_only || group_by.is_some()) {
+                return Err(
+                    "InvalidArgs: --include-blocks requires --instances (without --count-only or --group-by)"
+                        .into(),
+                );
+            }
             if count_only || group_by.is_some() {
                 if source.is_some() || text.is_some() || like_bbox.is_some() || offset != 0 {
                     return Err("InvalidArgs: counts cannot combine with text, source, like_bbox or offset".into());
@@ -3435,7 +3452,7 @@ fn run() -> Result<(), String> {
                         let rows = std::mem::take(&mut res.entities);
                         print_query_page(
                             &res, &rows, "entities", Some(pattern), with_axes.then_some((&layout, !no_rotate)),
-                            &file, eff_src, &pack, snapshot_version.as_deref(),
+                            None, &file, eff_src, &pack, snapshot_version.as_deref(),
                         )?;
                     } else {
                         println!(
@@ -3472,6 +3489,32 @@ fn run() -> Result<(), String> {
                     );
                 }
                 if json {
+                    if instances && include_blocks {
+                        let ref_names: Vec<String> = val
+                            .get("instances")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|row| {
+                                        row.get("raw_block_name")
+                                            .or_else(|| row.get("block_name"))
+                                            .and_then(Value::as_str)
+                                            .filter(|s| !s.is_empty())
+                                            .map(str::to_string)
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if let Ok(cached) = load_cad_doc_cached(&file) {
+                            if let Some(obj) = val.as_object_mut() {
+                                v7_bridge::attach_query_instances_blocks(
+                                    obj,
+                                    &cached.doc,
+                                    &ref_names,
+                                );
+                            }
+                        }
+                    }
                     let doc_id = finalize_query_json(&mut val, &file, instances, source_file.as_deref(), &pack, snapshot_version.as_deref())?;
                     v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
                     attach_agent_fields(&mut val, doc_id.as_deref());
@@ -3503,9 +3546,29 @@ fn run() -> Result<(), String> {
                         };
                         let eff_src = saved.as_deref().or(source_file.as_deref());
                         let rows = std::mem::take(&mut res.instances);
+                        let block_defs = if include_blocks {
+                            let ref_names: Vec<String> = rows
+                                .iter()
+                                .map(|r| {
+                                    if !r.raw_block_name.is_empty() {
+                                        r.raw_block_name.clone()
+                                    } else {
+                                        r.block_name.clone()
+                                    }
+                                })
+                                .collect();
+                            load_cad_doc_cached(&file).ok().map(|cached| {
+                                v7_bridge::extract_referenced_block_definitions(
+                                    &cached.doc,
+                                    &ref_names,
+                                )
+                            })
+                        } else {
+                            None
+                        };
                         print_query_page(
                             &res, &rows, "instances", None, with_axes.then_some((&layout, !no_rotate)),
-                            &file, eff_src, &pack, snapshot_version.as_deref(),
+                            block_defs, &file, eff_src, &pack, snapshot_version.as_deref(),
                         )?;
                     } else {
                         execute_instances_cmd_paged(
@@ -3536,7 +3599,7 @@ fn run() -> Result<(), String> {
                         let rows = std::mem::take(&mut res.entities);
                         print_query_page(
                             &res, &rows, "entities", None, with_axes.then_some((&layout, !no_rotate)),
-                            &file, eff_src, &pack, snapshot_version.as_deref(),
+                            None, &file, eff_src, &pack, snapshot_version.as_deref(),
                         )?;
                     } else {
                         println!(

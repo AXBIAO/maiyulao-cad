@@ -64,6 +64,8 @@ pub(super) struct LineTypeSpec {
 #[serde(deny_unknown_fields)]
 pub(super) struct Block {
     pub(super) name: String,
+    #[serde(default)]
+    pub(super) base_point: Option<Point>,
     pub(super) entities: Vec<Item>,
 }
 
@@ -141,6 +143,10 @@ pub(super) enum Shape {
         #[serde(default)]
         rotation_deg: f64,
         scale: Option<f64>,
+        #[serde(default)]
+        scale_x: Option<f64>,
+        #[serde(default)]
+        scale_y: Option<f64>,
     },
     Ellipse {
         center: Point,

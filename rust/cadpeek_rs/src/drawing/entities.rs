@@ -226,18 +226,34 @@ pub(super) fn add_item(
             at,
             rotation_deg,
             scale,
+            scale_x,
+            scale_y,
         } => {
             if !valid_name(&block) {
                 return Err(format!("invalid block {block}"));
             }
+            if scale.is_some() && (scale_x.is_some() || scale_y.is_some()) {
+                return Err("use either scale or scale_x/scale_y on insert, not both".into());
+            }
             let name = &resolve_block_record(doc, &block)
                 .ok_or("unknown block")?
                 .name;
-            let scale = positive(scale.unwrap_or(1.), "scale")?;
+            let (sx, sy) = if scale_x.is_some() || scale_y.is_some() {
+                let sx = scale_x.unwrap_or(1.);
+                let sy = scale_y.unwrap_or(1.);
+                if !sx.is_finite() || !sy.is_finite() || sx == 0. || sy == 0. {
+                    return Err("scale_x and scale_y must be finite and nonzero".into());
+                }
+                (sx, sy)
+            } else {
+                let s = positive(scale.unwrap_or(1.), "scale")?;
+                (s, s)
+            };
             let mut reference = acadrust::entities::Insert::new(name, point(at))
-                .with_uniform_scale(scale)
+                .with_scale(sx, sy, 1.)
                 .with_rotation(rotation_deg.rem_euclid(360.).to_radians());
-            if reference.x_scale() != scale {
+            if (reference.x_scale() - sx).abs() > 1e-12 || (reference.y_scale() - sy).abs() > 1e-12
+            {
                 return Err("scale is below the CAD writer minimum".into());
             }
             super::attributes::attach(doc, &mut reference, attributes)?;

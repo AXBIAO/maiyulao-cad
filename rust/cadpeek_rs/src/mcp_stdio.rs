@@ -1725,7 +1725,7 @@ fn tool_cad_match_symbol(args: &Value, offset: Option<usize>) -> Result<Value, S
 
 fn source_action(args: &Value, action: crate::scene_ir::source::Action<'_>) -> Result<Value,String> {
     for name in ["bbox","norm","layer","layers","types","type","entity_type","entity_types",
-        "instances","loops","line_faces","mixed_faces","block","block_name","text","pattern",
+        "instances","include_blocks","loops","line_faces","mixed_faces","block","block_name","text","pattern",
         "like_bbox","sample_bbox","include_points","with_axes","tiles","preview","split_frames",
         "export_cad_dir","ctb","grid","labels_json","scale","unit","csv_dir"] {
         if args.get(name).is_some_and(|v| !v.is_null() && v != false) {
@@ -1801,6 +1801,13 @@ fn query_with_context(args: &Value, file: &str) -> Result<Value, String> {
                 .to_string(),
         );
     }
+    let include_blocks = opt_bool(args, "include_blocks", false);
+    if include_blocks && (!has_instances || aggregate) {
+        return Err(
+            "InvalidArgs: `include_blocks=true` requires `instances=true` (without `count_only` or `group_by`)"
+                .to_string(),
+        );
+    }
     let snapshot_version = opt_str(args, "snapshot_version");
     let mut val = if args.get("source").is_some_and(|v| !v.is_null()) {
         source_action(args, crate::scene_ir::source::Action::Query {
@@ -1825,6 +1832,28 @@ fn query_with_context(args: &Value, file: &str) -> Result<Value, String> {
     if !Path::new(file).is_dir() {
         if with_axes {
             crate::domains::attach_axis_locations_for_layout_or_all(&mut val, file, layout, !no_rotate);
+        }
+        if has_instances && include_blocks {
+            let ref_names: Vec<String> = val
+                .get("instances")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|row| {
+                            row.get("raw_block_name")
+                                .or_else(|| row.get("block_name"))
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Ok(cached) = load_cad_doc_cached(file) {
+                if let Some(obj) = val.as_object_mut() {
+                    v7_bridge::attach_query_instances_blocks(obj, &cached.doc, &ref_names);
+                }
+            }
         }
         let cached_enrich = if !layout.eq_ignore_ascii_case("all") {
             crate::scene_ir::peek_cached_query_enrich(file, layout, !no_rotate)

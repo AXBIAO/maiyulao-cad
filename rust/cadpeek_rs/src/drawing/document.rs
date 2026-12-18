@@ -130,6 +130,15 @@ pub(super) fn build(d: Drawing) -> Result<(CadDocument, Batch), String> {
             return Err(format!("invalid, empty or duplicate block {}", block.name));
         }
         let owner = block_record(&mut doc, &block.name, false)?;
+        if let Some(bp) = block.base_point {
+            if !bp[0].is_finite() || !bp[1].is_finite() {
+                return Err(format!("block {} base_point must be finite", block.name));
+            }
+            doc.block_records
+                .get_mut(&block.name)
+                .ok_or("missing block")?
+                .base_point = point(bp);
+        }
         let mut tags = HashSet::new();
         let mut depth = 1;
         let mut cost = 0usize;

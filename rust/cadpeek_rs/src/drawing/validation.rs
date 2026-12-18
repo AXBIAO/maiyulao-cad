@@ -196,6 +196,14 @@ pub(super) fn verify(doc: &CadDocument, read: &CadDocument) -> Result<(), String
         if block.entity_handles.len() != other.entity_handles.len() {
             return Err(format!("Changed entity count in {}", block.name));
         }
+        if !block.flags.anonymous {
+            let near = |x: f64, y: f64| (x - y).abs() <= 1e-10 * x.abs().max(y.abs()).max(1.);
+            if !near(block.base_point.x, other.base_point.x)
+                || !near(block.base_point.y, other.base_point.y)
+            {
+                return Err(format!("Changed base_point in {}", block.name));
+            }
+        }
         for &h in &block.entity_handles {
             let a = doc.get_entity(h).ok_or("missing source entity")?;
             let b = read

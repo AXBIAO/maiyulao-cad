@@ -804,6 +804,7 @@ const QUERY_ARGS: &[ArgSpec] = &[
     flg("text", "--text", None, ArgType::String, false, None, &[], "Optional substring or regex pattern to search texts, tables & notes (or catalog directory)"),
     flg("regex", "--regex", None, ArgType::Boolean, false, Some("false"), &[], "Treat text pattern as case-insensitive regular expression"),
     flg("instances", "--instances", None, ArgType::Boolean, false, Some("false"), &[], "Expand INSERT/MINSERT block instances with coordinates, rotation, scale & ATTRIBs"),
+    flg("include_blocks", "--include-blocks", None, ArgType::Boolean, false, Some("false"), &[], "With --instances: include referenced block definitions (base_point, attdefs, local entities) for lossless block-level rebuild"),
     flg("count_only", "--count-only", None, ArgType::Boolean, false, Some("false"), &[], "Count matches in one layout before pagination, without rows"),
     flg("group_by", "--group-by", None, ArgType::String, false, None, &["layer","type","block_name"], "Group counts by layer, type or block_name (instances). No offset, source, text or like_bbox."),
     flg("suggest_links","--suggest-links",None,ArgType::String,false,None,&[],"Read-only: give a Model linear DIMENSION handle to preview a width binding. No filters. Review evidence and submit proposal separately to annotate edit."),
@@ -1104,7 +1105,7 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
             "truncated", "next_offset", "snapshot_version", "entities", "hits", "instances", "matches", "elicitation",
             "missing_shx_fonts", "depth_truncated_count", "cycle_refs_count", "invalid_entities_skipped",
             "occluded_entities_count", "degraded", "degraded_reasons", "degraded_hints", "query", "hit_count", "returned_hits",
-            "dynamic_blocks", "multi_layout", "layout_count",
+            "dynamic_blocks", "blocks", "multi_layout", "layout_count",
             "count_only", "scope", "groups", "group_by", "const_width", "has_varying_width",
             "width_space", "width_unavailable_reason", "status", "proposal", "evidence", "reason",
             "handle_hex", "value", "optional_attributes", "attributes_truncated", "witnesses", "tolerance",
@@ -1998,7 +1999,7 @@ fn typed_output_properties(tool: &str) -> Map<String, Value> {
             put(json!({ "type": ["integer", "null"] }), &["next_offset"]);
             put(
                 json!({ "type": "array" }),
-                &["entities", "hits", "instances", "dynamic_blocks"],
+                &["entities", "hits", "instances", "dynamic_blocks", "blocks"],
             );
         }
         "cad_measure" => {
