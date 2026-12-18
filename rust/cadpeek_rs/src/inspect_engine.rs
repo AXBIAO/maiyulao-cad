@@ -230,6 +230,11 @@ fn inspect_with_rows(
     crate::cad_trace!("inspect.extract", "retain_rows" => retain_rows);
     let _inspection = crate::memory_budget::reserve("inspect", doc.entities().count().saturating_mul(512))?;
     let path = Path::new(path_str);
+    // XREFs resolve from the scene's host path under the same sandbox policy, so the texts
+    // and the document identity derived from the tracked dependencies match the scene.
+    let host = scene_ir::scene_host_path(path);
+    let policy = fidelity_ext::current_xref_sandbox_policy(&host);
+    let mut deps = fidelity_ext::XrefDependencies::default();
     let decode_ctx = decode_ctx::DocDecodeCtx::from_doc(doc, Some(path));
     let layer_states = build_layer_states(doc);
     let text_styles = build_text_style_map(doc);
@@ -1778,12 +1783,14 @@ fn inspect_with_rows(
         .map(|b| b.name.to_ascii_lowercase())
         .collect();
     if scene_ir::doc_has_any_wipeout_or_xref(doc) {
-        if let Ok(scene) = scene_ir::build_normalized_scene_with_opts(
+        if let Ok(scene) = scene_ir::build_normalized_scene_tracked(
             doc,
-            Some(path),
+            &host,
             &raw_layout,
             auto_rotate,
             &[],
+            &policy,
+            &mut deps,
         ) {
             occluded_entities_count = scene.occluded_entities_count;
             if !include_occluded && occluded_entities_count > 0 {
@@ -2901,9 +2908,19 @@ fn inspect_with_rows(
             .or_insert(0) += undecodable_percent_codes;
     }
 
+    // Inside a request for this path string: the version the request loaded (or parsed) the
+    // host at, plus the dependencies tracked above. An identity already recorded wins.
+    let doc_id = match crate::doc_loader::request_host_version(path_str) {
+        Some(version) => Some(
+            crate::doc_loader::derive_request_identity(path_str, version, &deps, &policy, &host)?.0,
+        ),
+        None => None,
+    };
+
     crate::cache_version::check_cancelled()?;
     Ok(InspectOutput {
         ok: true,
+        doc_id,
         probe,
         active_layout: decode_ctx.decode_text(&raw_layout, ""),
         raw_layout,
@@ -2938,6 +2955,7 @@ fn inspect_with_rows(
         oda_fallback_reason,
         degraded,
         degraded_reasons,
+        degraded_hints: Vec::new(),
         calibrated_scale,
         warning_counts,
         warning_samples,
@@ -3123,11 +3141,15 @@ pub fn format_inspect_obj_value(
                 .filter(|s| !s.is_empty())
                 .collect();
             if !wanted.is_empty() {
+                let keep_degraded =
+                    wanted.contains("degraded_reasons") || wanted.contains("degraded_hints");
                 obj.retain(|k, _| {
                     k == "ok"
+                        || k == "doc_id"
                         || k.ends_with("_truncated")
                         || k.ends_with("_total")
                         || wanted.contains(k.as_str())
+                        || (keep_degraded && (k == "degraded_reasons" || k == "degraded_hints"))
                 });
             }
         }
@@ -3175,6 +3197,9 @@ pub fn attach_frames_to_inspect_obj(
                     arr.push(serde_json::json!(r));
                 }
             }
+        }
+        if obj.contains_key("degraded_hints") {
+            crate::agent_hints::attach_degraded_hints_map(obj);
         }
     }
     frames_map.insert("frames".into(), serde_json::json!(fr.frames));
@@ -3424,7 +3449,7 @@ pub fn apply_inspect_token_budget(
         if cur_len(obj) <= max_bytes {
             break;
         }
-        if obj.remove(opt_field).is_some() {
+        if obj.shift_remove(opt_field).is_some() {
             pruned.push(opt_field.to_string());
         }
     }
@@ -3515,11 +3540,12 @@ pub fn apply_inspect_token_budget(
 
     // Step 4: If still over max_bytes, compact zero-information boilerplate / empty secondary containers
     // while strictly preserving core agent invariants:
-    // (`ok`, `active_layout`, `bbox`, `sheet_bbox`, `extents_bbox`, `title_block`, `degraded`,
-    //  `degraded_reasons`, `needs_oda_fallback`, `calibrated_scale`, `other_layouts`, `frames`,
-    //  `design_notes`, `budget_tokens`, `budget_pruned`, `retrieval_hints`).
+    // (`ok`, `doc_id`, `active_layout`, `bbox`, `sheet_bbox`, `extents_bbox`, `title_block`,
+    //  `degraded`, `degraded_reasons`, `needs_oda_fallback`, `calibrated_scale`, `other_layouts`,
+    //  `frames`, `design_notes`, `budget_tokens`, `budget_pruned`, `retrieval_hints`).
     const PROTECTED_KEYS: &[&str] = &[
         "ok",
+        "doc_id",
         "multi_layout",
         "layout_count",
         "layouts_inspected",
@@ -3530,6 +3556,7 @@ pub fn apply_inspect_token_budget(
         "title_block",
         "degraded",
         "degraded_reasons",
+        "degraded_hints",
         "needs_oda_fallback",
         "calibrated_scale",
         "other_layouts",
@@ -3545,7 +3572,7 @@ pub fn apply_inspect_token_budget(
             if cur_len(obj) <= max_bytes {
                 break;
             }
-            if obj.remove(drop_k).is_some() {
+            if obj.shift_remove(drop_k).is_some() {
                 pruned.push(drop_k.to_string());
             }
         }
@@ -3566,7 +3593,7 @@ pub fn apply_inspect_token_budget(
             if cur_len(obj) <= max_bytes {
                 break;
             }
-            obj.remove(&k);
+            obj.shift_remove(&k);
         }
     }
     if cur_len(obj) > max_bytes {
@@ -3583,7 +3610,7 @@ pub fn apply_inspect_token_budget(
             if cur_len(obj) <= max_bytes {
                 break;
             }
-            obj.remove(&k);
+            obj.shift_remove(&k);
         }
     }
     if cur_len(obj) > max_bytes {

@@ -363,6 +363,7 @@ fn test_search_inspect_output_returns_all_table_rows_and_handles() {
     };
     let out = InspectOutput {
         ok: true,
+        doc_id: None,
         probe,
         active_layout: "Model".to_string(),
         raw_layout: "Model".to_string(),
@@ -461,6 +462,7 @@ fn test_search_inspect_output_returns_all_table_rows_and_handles() {
         oda_fallback_reason: None,
         degraded: false,
         degraded_reasons: Vec::new(),
+        degraded_hints: Vec::new(),
         calibrated_scale: None,
         warning_counts: BTreeMap::new(),
         warning_samples: BTreeMap::new(),
