@@ -1297,7 +1297,7 @@ pub(crate) fn estimate_doc_bytes_for_doc(file_size_bytes: u64, doc: &CadDocument
     let mut structural = doc
         .entities()
         .count()
-        .saturating_mul(std::mem::size_of::<EntityType>() + 448)
+        .saturating_mul(std::mem::size_of::<EntityType>() + 192)
         .saturating_add(doc.objects.len().saturating_mul(768))
         .saturating_add(doc.object_xdata.len().saturating_mul(160))
         .saturating_add(doc.block_records.len().saturating_mul(256))
@@ -1540,10 +1540,13 @@ fn load_versioned_doc_inner(
         let non_pageable_model_expanded = estimate_expanded_entities_with_clamped(&doc).1;
         if non_pageable_model_expanded > 0 {
             // Pre-flight admission for full Model materialization (`SceneEntity` + spatial R-trees)
-            // so non-pageable high-expansion drawings fail fast before allocating >1.5 GiB of rows.
+            // so non-pageable high-expansion drawings fail fast before allocating runaway rows.
+            // Calibrated to actual `estimate_scene_bytes` (~640 B/entity) plus headroom so a 1M
+            // flat drawing fits within the default 2048 MiB working-set budget alongside the cached
+            // `CadDocument`, while tight budgets (e.g. 36 MiB on medium DWGs) still reject early.
             let ws_bytes = usize::try_from(non_pageable_model_expanded)
                 .unwrap_or(usize::MAX)
-                .saturating_mul(1408);
+                .saturating_mul(768);
             let _ws_guard = crate::memory_budget::reserve("expanded scene workspace", ws_bytes)?;
         }
         let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(&doc, Some(path));
