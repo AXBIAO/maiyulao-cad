@@ -894,13 +894,15 @@ EXAMPLES:
   maiyulao-cad render drawing.dwg -o drawing.pdf --layout all --json
   maiyulao-cad render drawing.dwg -o drawing.svg --theme dark --json
   maiyulao-cad render multi.dwg -o ./frames_dir --split-frames --json
+  maiyulao-cad render multi.dwg -o ./frames_dir --split-frames --format pdf --json
   maiyulao-cad render map.dwg -o ./tiles --tiles --min-zoom 0 --max-zoom 4 --json
 AI AGENT NOTES:
-  Routes automatically by --tiles or -o file extension:
+  Routes automatically by --tiles, --split-frames, or -o file extension:
     * --tiles        -> Slippy XYZ or Deep-Zoom tile pyramid + tilemap.json + Leaflet viewer
-    * -o *.pdf       -> searchable vector PDF (supports --layout all & --split-frames)
+    * --split-frames -> -o is ALWAYS an output directory; use --format jpg (default) or --format pdf (writes per-frame PDFs + <out>/frames_all.pdf)
+    * -o *.pdf       -> searchable vector PDF (supports --layout all)
     * -o *.svg       -> layer-grouped vector SVG
-    * -o *.jpg/.png  -> VLM-optimized raster crop (or per-frame JPEGs when --split-frames)")]
+    * -o *.jpg/.png  -> VLM-optimized raster crop")]
     Render(Box<RenderArgs>),
     /// Extract closed planar polygon loops with exact area, $INSUNITS m2 conversion & contained text
     #[command(hide = true, after_long_help = "\
@@ -3949,17 +3951,77 @@ fn run() -> Result<(), String> {
                         res.active_layout, res.frame_count, export_cad_dir
                     );
                 }
+            } else if split_frames {
+                let ext = Path::new(&out)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase());
+                if matches!(ext.as_deref(), Some("pdf" | "jpg" | "jpeg" | "png" | "svg" | "glb")) {
+                    return Err(format!(
+                        "InvalidArgs: --split-frames expects --out (-o) to be an output directory, not a file path '{out}'; use '-o <dir> --split-frames --format pdf' for per-frame PDFs and <dir>/frames_all.pdf"
+                    ));
+                }
+                let export_pdf = match format.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+                    None | Some("jpg") | Some("jpeg") => false,
+                    Some("pdf") => true,
+                    Some(other) => {
+                        return Err(format!(
+                            "InvalidFormat: --split-frames supports --format jpg|jpeg|pdf (got '{other}')"
+                        ));
+                    }
+                };
+                let res = split_frames_export_with_shx_rs(
+                    &file,
+                    &out,
+                    &layout,
+                    !no_rotate,
+                    &theme,
+                    max_px,
+                    max_kb,
+                    export_pdf,
+                    ctb.as_deref(),
+                    font.as_deref(),
+                    grid,
+                    shx_dir.as_deref(),
+                )?;
+                if json {
+                    let mut val = serde_json::to_value(&res)
+                        .map_err(|e| format!("Failed serializing split-frames result: {e}"))?;
+                    finalize_render_json(&mut val, &file, v7_ctx)?;
+                    print_json_pretty(&val)?;
+                } else if export_pdf {
+                    println!(
+                        "Split Frames PDF -> {} ({} frames, combined={:?})",
+                        res.out_dir, res.frame_count, res.combined_pdf_path
+                    );
+                    for it in &res.items {
+                        println!(
+                            "  #{:>2} {} -> {:?}",
+                            it.index,
+                            it.drawing_no.as_deref().unwrap_or("-"),
+                            it.pdf_path
+                        );
+                    }
+                } else {
+                    println!(
+                        "Split Frames JPG -> {} ({} frames, layout={}, manifest={})",
+                        res.out_dir, res.frame_count, res.active_layout, res.frames_json_path
+                    );
+                    for it in &res.items {
+                        println!(
+                            "  #{:>2} {} {} -> {:?}",
+                            it.index,
+                            it.drawing_no.as_deref().unwrap_or("-"),
+                            it.drawing_title.as_deref().unwrap_or(""),
+                            it.jpg_path
+                        );
+                    }
+                }
             } else {
                 let ext = Path::new(&out)
                     .extension()
                     .and_then(|e| e.to_str())
                     .map(|e| e.to_ascii_lowercase());
-                if format.is_some() && split_frames {
-                    return Err(
-                        "InvalidFormat: --format does not apply to --split-frames output (per-frame JPEG/PDF); omit it"
-                            .to_string(),
-                    );
-                }
                 if format.is_some() && matches!(ext.as_deref(), Some("pdf" | "svg" | "glb")) {
                     return Err(
                         "InvalidFormat: --format (png/jpg/jpeg) only applies to raster render output; omit it for .pdf/.svg/.glb"

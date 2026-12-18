@@ -813,16 +813,21 @@ fn validate_mcp_enum_and_range_values(tool_name: &str, args: &Value) -> Result<(
     if let Some(s) = obj.get("format").and_then(Value::as_str) {
         let low = s.trim().to_ascii_lowercase();
         let is_tiles = tool_name == "cad_tile" || opt_bool(args, "tiles", false);
+        let is_split = opt_bool(args, "split_frames", false);
         let valid = if is_tiles {
             matches!(low.as_str(), "png" | "jpg" | "jpeg" | "geojson")
+        } else if is_split {
+            matches!(low.as_str(), "jpg" | "jpeg" | "pdf")
         } else {
             matches!(low.as_str(), "png" | "jpg" | "jpeg")
         };
         if !valid {
             return Err(format!(
-                "InvalidArgs: invalid 'format' '{s}' (expected {})",
+                "InvalidFormat: invalid 'format' '{s}' (expected {})",
                 if is_tiles {
                     "'png', 'jpg', 'jpeg', or 'geojson'"
+                } else if is_split {
+                    "'jpg', 'jpeg', or 'pdf'"
                 } else {
                     "'png', 'jpg', or 'jpeg'"
                 }
@@ -2111,6 +2116,18 @@ fn tool_cad_crop(
     policy::validate_mcp_output_path(out, out_kind, &[file], config)?;
 
     if split_frames {
+        let export_pdf = match opt_str(args, "format")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            None | Some("jpg") | Some("jpeg") => false,
+            Some("pdf") => true,
+            Some(other) => {
+                return Err(format!(
+                    "InvalidFormat: split_frames supports 'format' jpg|jpeg|pdf (got '{other}')"
+                ));
+            }
+        };
         let res = split_frames_export_with_shx_rs(
             file,
             out,
@@ -2119,7 +2136,7 @@ fn tool_cad_crop(
             theme,
             max_px,
             max_kb,
-            false,
+            export_pdf,
             ctb,
             font,
             grid,
@@ -2396,6 +2413,18 @@ fn tool_cad_render(
                 .map_err(|e| format!("Failed serializing split-frames CAD: {e}"))?,
             None,
         )
+    } else if opt_bool(args, "split_frames", false) {
+        let out = req_str(args, "out")?;
+        let ext = Path::new(out)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase());
+        if matches!(ext.as_deref(), Some("pdf" | "jpg" | "jpeg" | "png" | "svg" | "glb")) {
+            return Err(format!(
+                "InvalidArgs: split_frames expects 'out' to be an output directory, not a file path '{out}'; pass an output directory and format='pdf' for per-frame PDFs and <out>/frames_all.pdf"
+            ));
+        }
+        tool_cad_crop(args, config)?
     } else {
         let out = req_str(args, "out")?;
         let ext = Path::new(out)
@@ -2431,12 +2460,6 @@ fn tool_cad_render(
                 // extension so it matches the encoded bytes instead of
                 // silently ignoring `format`.
                 match opt_str(args, "format") {
-                    Some(_) if opt_bool(args, "split_frames", false) => {
-                        return Err(
-                            "InvalidFormat: 'format' does not apply to split_frames output (per-frame JPEG/PDF); omit it"
-                                .to_string(),
-                        );
-                    }
                     Some(format) => {
                         policy::validate_mcp_output_path(out, OutputTargetKind::File, &[file], config)?;
                         let resolved = resolve_raster_out_path(out, Some(format))?;
