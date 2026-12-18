@@ -54,6 +54,7 @@ pub(crate) fn owned_query_row(include_points: bool) -> impl Fn(usize, &SceneEnti
                 closed: src.closed,
                 height: src.height,
                 rotation_deg: src.rotation_deg,
+                custom_decoded_text: src.custom_decoded_text,
                 occluded_by_wipeout: src.occluded_by_wipeout,
                 nonplot_in_source: src.nonplot_in_source,
                 seg_curvatures: Vec::new(),
@@ -139,8 +140,16 @@ pub(crate) fn entity_page<'a, Row>(
         if !layer_set.is_empty() && !layer_set.contains(&ent.layer.to_ascii_lowercase()) {
             return;
         }
+        let type_filter_name = if ent.custom_decoded_text
+            && etype_set.contains("any_text")
+            && ent.text.as_ref().is_some_and(|t| !t.trim().is_empty())
+        {
+            "TEXT"
+        } else {
+            ent.etype.as_str()
+        };
         if !crate::entity_matches_type_filter_with_text(
-            &ent.etype,
+            type_filter_name,
             ent.text.as_deref(),
             &etype_set,
         ) {

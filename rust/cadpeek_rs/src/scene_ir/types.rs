@@ -189,6 +189,10 @@ pub struct SceneEntity {
     pub closed: bool,
     pub height: f64,
     pub rotation_deg: f64,
+    /// True when this text row was recovered from a decoded custom/proprietary object rather
+    /// than authored as a native text entity. Query type widening keys off this provenance flag
+    /// instead of treating every text anchor (notably ATTDEF templates) as physical TEXT.
+    pub custom_decoded_text: bool,
     /// True when this entity lies strictly behind a higher-draw-order `WIPEOUT` mask (`V6-16`).
     pub occluded_by_wipeout: bool,
     /// True when this entity originates from a non-plottable layer in its owning document / host

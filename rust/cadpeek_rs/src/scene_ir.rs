@@ -1342,6 +1342,43 @@ impl<'a> BuildCtx<'a> {
             }
             EntityType::Unknown(_) | EntityType::Extended(_) => {
                 if let Some(dec) = crate::protocol::decode_single_tarch_dxf_entity(e) {
+                    if matches!(dec.kind, crate::protocol::TarchEntityKind::Text) {
+                        if let (Some(center), Some(txt)) = (dec.center, dec.label.clone()) {
+                            if !txt.trim().is_empty() {
+                                if let Some(base_h) =
+                                    dec.height.filter(|v| v.is_finite() && *v > 0.0)
+                                {
+                                    let (wx, wy) = mat.apply(center[0], center[1]);
+                                    let h = base_h * mat.scale_est().max(1e-6);
+                                    let w = crate::estimate_cad_text_width(&txt, h.max(1e-4), 0.85);
+                                    let bbox = [wx, wy, wx + w.max(h * 0.5), wy + h.max(1e-4)];
+                                    self.push_entity(
+                                        SceneEntity {
+                                            representation: Representation::TextAnchor,
+                                            handle,
+                                            handle_hex,
+                                            etype: dec.dxf_class.clone(),
+                                            layer: eff_layer,
+                                            space: space.to_string(),
+                                            block_path: Arc::clone(block_path),
+                                            bbox,
+                                            text: Some(txt),
+                                            points: vec![[wx, wy]],
+                                            length: 0.0,
+                                            area: 0.0,
+                                            closed: false,
+                                            height: h,
+                                            rotation_deg: 0.0,
+                                            custom_decoded_text: true,
+                                            ..Default::default()
+                                        },
+                                        clips,
+                                    );
+                                    return Some(bbox);
+                                }
+                            }
+                        }
+                    }
                     if let Some(shape) = dec.outline() {
                         let pts: Vec<[f64;2]> = shape.points.into_iter()
                             .map(|[x,y]| mat.apply(x,y).into()).collect();
