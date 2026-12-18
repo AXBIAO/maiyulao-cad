@@ -284,11 +284,19 @@ fn linear_rotated(
     height: f64,
 ) -> Result<Dimension, String> {
     let (a, b) = (point(from), point(to));
-    let theta = rotation_deg.rem_euclid(360.0).to_radians();
+    let degrees = rotation_deg.rem_euclid(360.0);
+    // Floating-point remainder can round a tiny negative input to 360.0.
+    let theta = if degrees > 0.0 && degrees < 360.0 {
+        degrees.to_radians()
+    } else {
+        0.0
+    };
     let u = Vector3::new(theta.cos(), theta.sin(), 0.0);
     let n = Vector3::new(-theta.sin(), theta.cos(), 0.0);
-    let proj = (b - a).dot(&u);
-    if !proj.is_finite() || proj.abs() <= super::path::EPS {
+    let delta = b - a;
+    let span = delta.x.hypot(delta.y);
+    let proj = delta.dot(&u);
+    if !span.is_finite() || !proj.is_finite() || proj.abs() <= 8.0 * f64::EPSILON * span {
         return Err("rotated linear dimension needs a nonzero projection along rotation_deg".into());
     }
     let a_n = a.dot(&n);
