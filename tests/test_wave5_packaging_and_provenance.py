@@ -135,9 +135,15 @@ def test_workflow_least_privilege_permissions_and_checksum_publication() -> None
             "publish-recovered-arm": {"contents": "write", "id-token": "write"},
             "publish-pypi": {"contents": "read", "id-token": "write"},
             "publish-recovered-python": {"contents": "read", "id-token": "write"},
+            "sync-back": {"contents": "write"},
+            "publish-mcp-registry": {"contents": "read", "id-token": "write"},
         },
         "mcp-registry.yml": {
             "publish-mcp-registry": {"contents": "read", "id-token": "write"},
+        },
+        "docker-publish.yml": {
+            "build": {"contents": "read", "packages": "write"},
+            "merge": {"contents": "read", "packages": "write"},
         },
         "ci.yml": {},
         "nightly.yml": {},
