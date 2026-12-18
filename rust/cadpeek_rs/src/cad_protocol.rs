@@ -2239,6 +2239,7 @@ pub fn extract_pslg_title_block(
             max_depth: 6,
             max_entities: 40_000,
             max_minsert_dim: 8,
+            ..Default::default()
         },
         &mut |_d, e, mat, _ly, _depth| {
             match e {
