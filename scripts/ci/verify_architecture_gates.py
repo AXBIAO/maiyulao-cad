@@ -493,6 +493,17 @@ def check_p2() -> list[str]:
         if sym not in prod_cadpeek_blob:
             errors.append(f"[P2-PLUGINS-WIRED] production rust/cadpeek_rs/src/ does not call `{sym}`")
 
+    # Single-source MultiLeader geometry parity guard (Phase 2.1):
+    # all 4 core consumers must route through entity_geom::leader::extract_multileader.
+    for rel in ("scene_ir.rs", "geometry_core.rs", "rich_ir/normalize.rs", "domains/arrow_attr.rs"):
+        p = SRC_ROOT / rel
+        if p.exists():
+            prod_text = "\n".join(code for _, code in strip_tests_and_comments(p.read_text(encoding="utf-8")))
+            if "entity_geom::leader::extract_multileader" not in prod_text:
+                errors.append(
+                    f"[P2-SINGLE-MULTILEADER] {rel} must consume crate::entity_geom::leader::extract_multileader"
+                )
+
     return errors
 
 

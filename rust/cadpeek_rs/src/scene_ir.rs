@@ -3001,207 +3001,13 @@ impl<'a> BuildCtx<'a> {
                 );
             }
             EntityType::MultiLeader(ml) => {
-                use acadrust::entities::{
-                    LeaderContentType, LeaderLinePropertyOverrideFlags, TextAttachmentPointType,
-                };
-                let mat_scale = mat.scale_est().abs();
-                let content_type = match ml.content_type {
-                    LeaderContentType::None => "none",
-                    LeaderContentType::Block => "block",
-                    LeaderContentType::MText => "mtext",
-                    LeaderContentType::Tolerance => "tolerance",
-                };
-                let is_block_content = matches!(ml.content_type, LeaderContentType::Block);
-                let is_none_content = matches!(ml.content_type, LeaderContentType::None);
-                let txt = if is_block_content || is_none_content {
-                    String::new()
-                } else {
-                    self.decode_ctx.strip_mtext(&ml.context.text_string, "")
-                };
-                let has_text = !is_block_content
-                    && !is_none_content
-                    && (ml.context.has_text_contents || !txt.is_empty());
-                let has_block = is_block_content
-                    && (ml.context.has_block_contents || ml.context.block_content_handle.is_some());
-                let content_at = if has_text {
-                    let p = ml.context.text_location;
-                    let (wx, wy) = mat.apply(p.x, p.y);
-                    (wx.is_finite() && wy.is_finite()).then_some([wx, wy])
-                } else if has_block {
-                    let p = ml.context.block_content_location;
-                    let (wx, wy) = mat.apply(p.x, p.y);
-                    (wx.is_finite() && wy.is_finite()).then_some([wx, wy])
-                } else {
-                    None
-                };
-                let attachment_point = has_text.then_some(match ml.context.text_attachment_point {
-                    TextAttachmentPointType::TopLeft => "top_left",
-                    TextAttachmentPointType::TopCenter => "top_center",
-                    TextAttachmentPointType::TopRight => "top_right",
-                    TextAttachmentPointType::MiddleLeft => "middle_left",
-                    TextAttachmentPointType::MiddleCenter => "middle_center",
-                    TextAttachmentPointType::MiddleRight => "middle_right",
-                    TextAttachmentPointType::BottomLeft => "bottom_left",
-                    TextAttachmentPointType::BottomCenter => "bottom_center",
-                    TextAttachmentPointType::BottomRight => "bottom_right",
-                });
-                let base_arrow_size = if ml.context.arrowhead_size.is_finite()
-                    && ml.context.arrowhead_size > 0.0
-                {
-                    ml.context.arrowhead_size * mat_scale
-                } else if ml.arrowhead_size.is_finite() && ml.arrowhead_size > 0.0 {
-                    ml.arrowhead_size * mat_scale
-                } else {
-                    0.0
-                };
-                let mut pts: Vec<[f64; 2]> = Vec::new();
-                let mut leaders: Vec<Vec<[f64; 2]>> = Vec::new();
-                let mut roots: Vec<MultiLeaderRootGeometry> = Vec::new();
-                let mut arrowheads: Vec<MultiLeaderArrowhead> = Vec::new();
-                let mut total_len = 0.0f64;
-                for root in &ml.context.leader_roots {
-                    let conn_raw = mat.apply(root.connection_point.x, root.connection_point.y);
-                    let conn = [conn_raw.0, conn_raw.1];
-                    let conn_valid = conn[0].is_finite() && conn[1].is_finite();
-                    let dir_len = root.direction.x.hypot(root.direction.y);
-                    let ld = root.landing_distance;
-                    let landing_end = if conn_valid
-                        && ld.is_finite()
-                        && ld.abs() > 1e-6
-                        && dir_len.is_finite()
-                        && dir_len > 1e-9
-                    {
-                        let end_raw = mat.apply(
-                            root.connection_point.x + root.direction.x * ld,
-                            root.connection_point.y + root.direction.y * ld,
-                        );
-                        (end_raw.0.is_finite() && end_raw.1.is_finite())
-                            .then_some([end_raw.0, end_raw.1])
-                    } else {
-                        None
-                    };
-                    if let Some(end) = landing_end {
-                        total_len += (end[0] - conn[0]).hypot(end[1] - conn[1]);
-                    }
-                    let mut root_lines: Vec<Vec<[f64; 2]>> = Vec::new();
-                    for line in &root.lines {
-                        let mut lpts: Vec<[f64; 2]> = line
-                            .points
-                            .iter()
-                            .filter_map(|p| {
-                                let (lx, ly) = mat.apply(p.x, p.y);
-                                (lx.is_finite() && ly.is_finite()).then_some([lx, ly])
-                            })
-                            .collect();
-                        if !lpts.is_empty() && conn_valid {
-                            let last = lpts[lpts.len() - 1];
-                            if (last[0] - conn[0]).hypot(last[1] - conn[1]) > 1e-6 {
-                                lpts.push(conn);
-                            }
-                        }
-                        if lpts.is_empty() {
-                            continue;
-                        }
-                        for w in lpts.windows(2) {
-                            total_len += (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
-                        }
-                        if lpts.len() >= 2 {
-                            let tip = lpts[0];
-                            let nxt = lpts[1];
-                            let dx = nxt[0] - tip[0];
-                            let dy = nxt[1] - tip[1];
-                            let dlen = dx.hypot(dy);
-                            if dlen > 1e-9 {
-                                let line_arrow_size = if line
-                                    .override_flags
-                                    .contains(LeaderLinePropertyOverrideFlags::ARROWHEAD_SIZE)
-                                    && line.arrowhead_size.is_finite()
-                                    && line.arrowhead_size > 0.0
-                                {
-                                    line.arrowhead_size * mat_scale
-                                } else {
-                                    base_arrow_size
-                                };
-                                arrowheads.push(MultiLeaderArrowhead {
-                                    tip,
-                                    direction: [dx / dlen, dy / dlen],
-                                    size: line_arrow_size,
-                                });
-                            }
-                        }
-                        let mut full_leader = lpts.clone();
-                        if let Some(end) = landing_end {
-                            if let Some(&last) = full_leader.last() {
-                                if (last[0] - end[0]).hypot(last[1] - end[1]) > 1e-6 {
-                                    full_leader.push(end);
-                                }
-                            }
-                        }
-                        pts.extend_from_slice(&full_leader);
-                        leaders.push(full_leader);
-                        root_lines.push(lpts);
-                    }
-                    if root_lines.is_empty() && conn_valid {
-                        if let Some(end) = landing_end {
-                            pts.push(conn);
-                            pts.push(end);
-                        }
-                    }
-                    if conn_valid {
-                        roots.push(MultiLeaderRootGeometry {
-                            leader_index: root.leader_index,
-                            connection_point: conn,
-                            landing_end,
-                            landing_distance: if ld.is_finite() { ld.abs() * mat_scale } else { 0.0 },
-                            lines: root_lines,
-                        });
-                    }
-                }
-                if pts.is_empty() {
-                    if let Some(c) = content_at {
-                        pts.push(c);
-                    }
-                }
-                let mut bbox = bbox_from_points(&pts)?;
-                if let Some(c) = content_at {
-                    bbox = [
-                        bbox[0].min(c[0]),
-                        bbox[1].min(c[1]),
-                        bbox[2].max(c[0]),
-                        bbox[3].max(c[1]),
-                    ];
-                }
-                if has_text {
-                    if let Some(corners) = crate::geometry_core::leader_text_box(ml, &txt) {
-                        for (x, y) in corners {
-                            let (x, y) = mat.apply(x, y);
-                            bbox = [
-                                bbox[0].min(x),
-                                bbox[1].min(y),
-                                bbox[2].max(x),
-                                bbox[3].max(y),
-                            ];
-                        }
-                    }
-                }
-                let text_height = if has_text
-                    && ml.context.text_height.is_finite()
-                    && ml.context.text_height > 0.0
-                {
-                    ml.context.text_height * mat_scale
-                } else {
-                    0.0
-                };
-                let ml_geom = MultiLeaderGeometry {
-                    content_type,
-                    leaders,
-                    roots,
-                    arrowheads,
-                    content_at,
-                    attachment_point,
-                    text_height,
-                    arrowhead_size: base_arrow_size,
-                };
+                let ex = crate::entity_geom::leader::extract_multileader(
+                    ml,
+                    &self.decode_ctx,
+                    mat.scale_est(),
+                    |x, y| mat.apply(x, y),
+                )?;
+                let bbox = ex.bbox;
                 self.push_entity(
                     SceneEntity {
                         representation: Representation::Leader,
@@ -3212,13 +3018,13 @@ impl<'a> BuildCtx<'a> {
                         space: space.to_string(),
                         block_path: Arc::clone(block_path),
                         bbox,
-                        text: if txt.is_empty() { None } else { Some(txt) },
-                        points: pts,
-                        multileader: Some(Box::new(ml_geom)),
-                        length: total_len,
+                        text: if ex.text.is_empty() { None } else { Some(ex.text) },
+                        points: ex.points,
+                        multileader: Some(Box::new(ex.geom)),
+                        length: ex.total_length,
                         area: 0.0,
                         closed: false,
-                        height: text_height,
+                        height: ex.text_height,
                         rotation_deg: 0.0,
                         ..Default::default()
                     },
