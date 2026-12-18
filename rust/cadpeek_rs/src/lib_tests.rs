@@ -3067,3 +3067,150 @@ fn test_issue117_frameless_corner_drawing_no_cross_validated_by_index_table() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_issue76_canonical_block_expand_parity_across_pipelines() {
+    use acadrust::entities::{EntityType, Insert, Line, Text};
+    use acadrust::tables::{BlockRecord, Layer};
+    use acadrust::types::Vector3;
+    use acadrust::{CadDocument, DxfWriter};
+    use std::collections::BTreeSet;
+    use std::fs;
+
+    let dir = std::env::temp_dir().join(format!("cadpeek_issue76_parity_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let dxf_path = dir.join("deep_cycle_frozen.dxf");
+
+    let mut doc = CadDocument::new();
+    let mut frozen = Layer::new("FROZEN_LY");
+    frozen.flags.frozen = true;
+    doc.layers.add(frozen).unwrap();
+
+    // 1. 66-level nested chain B_0 -> B_1 -> ... -> B_65 (exceeds MAX_BLOCK_DEPTH = 64)
+    let depth_levels = MAX_BLOCK_DEPTH + 2;
+    let mut blk_handles = Vec::with_capacity(depth_levels);
+    for i in 0..depth_levels {
+        let mut br = BlockRecord::new(format!("CHAIN_{i}"));
+        br.handle = doc.allocate_handle();
+        let h = br.handle;
+        doc.block_records.add(br).unwrap();
+        blk_handles.push(h);
+    }
+    for i in 0..depth_levels {
+        let mut txt = Text::default();
+        txt.value = format!("LVL_{i}");
+        txt.insertion_point = Vector3::new(i as f64 * 10.0, 0.0, 0.0);
+        txt.height = 3.0;
+        txt.common.owner_handle = blk_handles[i];
+        doc.add_entity(EntityType::Text(txt)).unwrap();
+
+        let mut ln = Line::default();
+        ln.start = Vector3::new(i as f64 * 10.0, 5.0, 0.0);
+        ln.end = Vector3::new(i as f64 * 10.0 + 1.0, 5.0, 0.0);
+        ln.common.owner_handle = blk_handles[i];
+        doc.add_entity(EntityType::Line(ln)).unwrap();
+
+        if i + 1 < depth_levels {
+            let mut sub = Insert::new(format!("CHAIN_{}", i + 1), Vector3::ZERO);
+            sub.common.owner_handle = blk_handles[i];
+            doc.add_entity(EntityType::Insert(sub)).unwrap();
+        }
+    }
+    doc.add_entity(EntityType::Insert(Insert::new("CHAIN_0", Vector3::ZERO)))
+        .unwrap();
+
+    // 2. Mutual 2-block cycle CYC_A <-> CYC_B
+    let mut cyc_a = BlockRecord::new("CYC_A");
+    cyc_a.handle = doc.allocate_handle();
+    let cyc_a_h = cyc_a.handle;
+    doc.block_records.add(cyc_a).unwrap();
+    let mut cyc_b = BlockRecord::new("CYC_B");
+    cyc_b.handle = doc.allocate_handle();
+    let cyc_b_h = cyc_b.handle;
+    doc.block_records.add(cyc_b).unwrap();
+
+    let mut ct = Text::default();
+    ct.value = "CYC_TEXT".to_string();
+    ct.insertion_point = Vector3::new(0.0, 100.0, 0.0);
+    ct.height = 3.0;
+    ct.common.owner_handle = cyc_a_h;
+    doc.add_entity(EntityType::Text(ct)).unwrap();
+    let mut a_to_b = Insert::new("CYC_B", Vector3::ZERO);
+    a_to_b.common.owner_handle = cyc_a_h;
+    doc.add_entity(EntityType::Insert(a_to_b)).unwrap();
+    let mut b_to_a = Insert::new("CYC_A", Vector3::ZERO);
+    b_to_a.common.owner_handle = cyc_b_h;
+    doc.add_entity(EntityType::Insert(b_to_a)).unwrap();
+    doc.add_entity(EntityType::Insert(Insert::new("CYC_A", Vector3::ZERO)))
+        .unwrap();
+
+    // 3. Frozen-layer INSERT must be excluded identically across pipelines
+    let mut fblk = BlockRecord::new("FROZEN_BLK");
+    fblk.handle = doc.allocate_handle();
+    let fblk_h = fblk.handle;
+    doc.block_records.add(fblk).unwrap();
+    let mut ft = Text::default();
+    ft.value = "HIDDEN_FROZEN_TEXT".to_string();
+    ft.insertion_point = Vector3::new(0.0, 200.0, 0.0);
+    ft.height = 3.0;
+    ft.common.owner_handle = fblk_h;
+    doc.add_entity(EntityType::Text(ft)).unwrap();
+    let mut fins = Insert::new("FROZEN_BLK", Vector3::ZERO);
+    fins.common.layer = "FROZEN_LY".to_string();
+    doc.add_entity(EntityType::Insert(fins)).unwrap();
+
+    DxfWriter::new(&doc).write_to_file(&dxf_path).unwrap();
+    let pstr = dxf_path.to_str().unwrap();
+
+    // inspect_impl vs scene_ir query MUST agree 100% on expanded levels, cycles, and frozen exclusions
+    let ins = inspect_impl(pstr, "Model", false).expect("inspect deep+cycle+frozen");
+    assert!(ins.depth_truncated_count >= 1, "expected depth truncation in inspect");
+    assert!(ins.cycle_refs_count >= 1, "expected cycle detection in inspect");
+    let ins_lvl: BTreeSet<String> = ins
+        .texts
+        .iter()
+        .filter(|t| t.text.starts_with("LVL_"))
+        .map(|t| t.text.clone())
+        .collect();
+    assert_eq!(
+        ins_lvl.len(),
+        MAX_BLOCK_DEPTH,
+        "inspect must expand exactly MAX_BLOCK_DEPTH ({MAX_BLOCK_DEPTH}) nested levels, got {}",
+        ins_lvl.len()
+    );
+    assert!(!ins.texts.iter().any(|t| t.text == "HIDDEN_FROZEN_TEXT"));
+    assert!(ins.texts.iter().any(|t| t.text == "CYC_TEXT"));
+
+    let q = scene_ir::query_scene_entities_rs(
+        pstr,
+        "Model",
+        None,
+        &[],
+        &["ANY_TEXT".to_string()],
+        None,
+        false,
+        500,
+    )
+    .expect("query ANY_TEXT deep+cycle+frozen");
+    let q_lvl: BTreeSet<String> = q
+        .entities
+        .iter()
+        .filter_map(|e| e.text.clone())
+        .filter(|s| s.starts_with("LVL_"))
+        .collect();
+    assert_eq!(
+        ins_lvl, q_lvl,
+        "inspect and query diverged on MAX_BLOCK_DEPTH boundary (#76)"
+    );
+    assert!(!q
+        .entities
+        .iter()
+        .any(|e| e.text.as_deref() == Some("HIDDEN_FROZEN_TEXT")));
+
+    // doc_loader estimator must also remain bounded and deterministic
+    let (est, _, _) = doc_loader::estimate_expanded_entities_with_clamped(&doc);
+    assert!(est >= MAX_BLOCK_DEPTH as u64 && est < 10_000, "unexpected estimate {est}");
+
+    let _ = fs::remove_dir_all(&dir);
+}

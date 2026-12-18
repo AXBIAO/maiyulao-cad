@@ -117,7 +117,7 @@ pub(crate) fn extract_grid_tables_rs(
         out: &mut Vec<((f64, f64), (f64, f64), bool)>,
         out_oblique: &mut Vec<((f64, f64), (f64, f64))>,
     ) {
-        if depth > MAX_BLOCK_DEPTH || out.len() > SEGMENT_LIMIT || out_oblique.len() > SEGMENT_LIMIT {
+        if out.len() > SEGMENT_LIMIT || out_oblique.len() > SEGMENT_LIMIT {
             return;
         }
         let eff_ly = cad_kernel::effective_child_layer(e.common().layer.as_str(), parent_layer, depth);

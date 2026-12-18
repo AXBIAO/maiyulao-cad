@@ -72,16 +72,16 @@ pub(crate) fn count_block_limits_rec(
     steps: &mut usize,
 ) -> (usize, usize, Option<usize>) {
     const MAX_LIMIT_SCAN_STEPS: usize = 250_000;
-    if block_name.is_empty() {
-        return (0, 0, None);
-    }
-    if depth >= MAX_BLOCK_DEPTH {
-        return (1, 0, None);
+    match cad_kernel::check_block_expand(depth, block_name, stack) {
+        cad_kernel::BlockExpandGuard::EmptyName => return (0, 0, None),
+        cad_kernel::BlockExpandGuard::DepthExceeded => return (1, 0, None),
+        cad_kernel::BlockExpandGuard::CycleDetected => {
+            let cycle_idx = stack.iter().position(|s| s.eq_ignore_ascii_case(block_name));
+            return (0, 1, cycle_idx);
+        }
+        cad_kernel::BlockExpandGuard::Allow => {}
     }
     let key = block_name.to_ascii_lowercase();
-    if let Some(cycle_idx) = stack.iter().position(|s| s == &key) {
-        return (0, 1, Some(cycle_idx));
-    }
     let rem = MAX_BLOCK_DEPTH - depth;
     if let Some(&(t, c)) = memo.get(&(key.clone(), rem)) {
         return (t, c, None);
@@ -674,11 +674,7 @@ fn inspect_with_rows(
         table_non_finite_bbox_count: &mut usize,
         visit_budget: &mut usize,
     ) {
-        if *visit_budget == 0
-            || depth > MAX_BLOCK_DEPTH
-            || bname.is_empty()
-            || stack.iter().any(|s| s.eq_ignore_ascii_case(bname))
-        {
+        if *visit_budget == 0 || bname.is_empty() {
             return;
         }
         *visit_budget -= 1;
@@ -1073,6 +1069,11 @@ fn inspect_with_rows(
                     );
                     if truncated {
                         *minsert_cells_truncated += 1;
+                    }
+                    if cad_kernel::check_block_expand(depth, &sub.block_name, stack)
+                        != cad_kernel::BlockExpandGuard::Allow
+                    {
+                        continue;
                     }
                     for cell in cells {
                         let next_mat = affine_mul(parent_mat, cell.mat2d());
@@ -1581,6 +1582,11 @@ fn inspect_with_rows(
                 );
                 if truncated {
                     minsert_cells_truncated += 1;
+                }
+                if cad_kernel::check_block_expand(0, &ins.block_name, &blk_stack)
+                    != cad_kernel::BlockExpandGuard::Allow
+                {
+                    continue;
                 }
                 for cell in cells {
                     let mat = cell.mat2d();
@@ -2482,6 +2488,11 @@ fn inspect_with_rows(
                         );
                         if truncated {
                             minsert_cells_truncated += 1;
+                        }
+                        if cad_kernel::check_block_expand(0, &ins.block_name, &ps_stack)
+                            != cad_kernel::BlockExpandGuard::Allow
+                        {
+                            continue;
                         }
                         for cell in cells {
                             let mat = cell.mat2d();

@@ -2456,7 +2456,7 @@ pub fn detect_unit_mismatch_for_doc(
         stack: &mut Vec<String>,
         out: &mut Vec<String>,
     ) {
-        if depth > MAX_BLOCK_DEPTH || out.len() >= 2000 {
+        if out.len() >= 2000 {
             return;
         }
         let eff_ly =

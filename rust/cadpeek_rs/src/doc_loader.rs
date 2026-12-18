@@ -329,18 +329,20 @@ pub(crate) fn estimate_expanded_entities_with_clamped(doc: &CadDocument) -> (u64
         stack: &mut Vec<String>,
         steps: &mut usize,
     ) -> (u64, usize, Option<usize>) {
-        if name.is_empty() {
-            return (0, 0, None);
-        }
-        if depth >= MAX_BLOCK_DEPTH {
-            // Depth truncation depends purely on `remaining_depth == 0`, never on ancestor
-            // identity; keep memoization enabled for all `(block_key, remaining_depth)` ancestors.
-            return (1, 0, None);
+        match cad_kernel::check_block_expand(depth, name, stack) {
+            cad_kernel::BlockExpandGuard::EmptyName => return (0, 0, None),
+            cad_kernel::BlockExpandGuard::DepthExceeded => {
+                // Depth truncation depends purely on `remaining_depth == 0`, never on ancestor
+                // identity; keep memoization enabled for all `(block_key, remaining_depth)` ancestors.
+                return (1, 0, None);
+            }
+            cad_kernel::BlockExpandGuard::CycleDetected => {
+                let cycle_idx = stack.iter().position(|s| s.eq_ignore_ascii_case(name));
+                return (1, 0, cycle_idx);
+            }
+            cad_kernel::BlockExpandGuard::Allow => {}
         }
         let key = name.to_ascii_lowercase();
-        if let Some(cycle_idx) = stack.iter().position(|s| s == &key) {
-            return (1, 0, Some(cycle_idx));
-        }
         let rem = MAX_BLOCK_DEPTH - depth;
         if let Some(&(v, c)) = memo.get(&(key.clone(), rem)) {
             return (v, c, None);

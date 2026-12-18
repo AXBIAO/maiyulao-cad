@@ -2069,10 +2069,10 @@ pub fn extract_referenced_block_definitions(
     referenced_names: &[String],
 ) -> Vec<Value> {
     let mut visited: HashSet<String> = HashSet::new();
-    let mut visiting: HashSet<String> = HashSet::new();
+    let mut stack: Vec<String> = Vec::with_capacity(crate::MAX_BLOCK_DEPTH + 1);
     let mut out: Vec<Value> = Vec::new();
     for raw_name in referenced_names {
-        collect_block_def_postorder(doc, raw_name, 0, &mut visited, &mut visiting, &mut out);
+        collect_block_def_postorder(doc, raw_name, 0, &mut visited, &mut stack, &mut out);
     }
     out
 }
@@ -2082,10 +2082,12 @@ fn collect_block_def_postorder(
     raw_name: &str,
     depth: usize,
     visited: &mut HashSet<String>,
-    visiting: &mut HashSet<String>,
+    stack: &mut Vec<String>,
     out: &mut Vec<Value>,
 ) {
-    if depth > crate::MAX_BLOCK_DEPTH {
+    if cad_kernel::check_block_expand(depth, raw_name, stack)
+        != cad_kernel::BlockExpandGuard::Allow
+    {
         return;
     }
     let Some(br) = crate::expander::resolve_block_record(doc, raw_name) else {
@@ -2095,11 +2097,10 @@ fn collect_block_def_postorder(
     if upper == "*MODEL_SPACE"
         || upper.starts_with("*PAPER_SPACE")
         || visited.contains(&upper)
-        || visiting.contains(&upper)
     {
         return;
     }
-    visiting.insert(upper.clone());
+    stack.push(br.name.clone());
 
     // First recurse into nested INSERTs so child definitions precede parents in `blocks[]`.
     for &h in &br.entity_handles {
@@ -2110,7 +2111,7 @@ fn collect_block_def_postorder(
                     &ins.block_name,
                     depth + 1,
                     visited,
-                    visiting,
+                    stack,
                     out,
                 );
             }
@@ -2322,7 +2323,7 @@ fn collect_block_def_postorder(
         "skipped_entity_types": skipped_entity_types,
     }));
 
-    visiting.remove(&upper);
+    stack.pop();
     visited.insert(upper);
 }
 
