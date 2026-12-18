@@ -86,4 +86,5 @@ Thanks also to the [LINUX DO](https://linux.do) community for feedback and suppo
 [MIT](./LICENSE) — free for commercial and private use.
 
 [![MCP Badge](https://lobehub.com/badge/mcp/daugf2527-maiyulao-cad)](https://lobehub.com/mcp/daugf2527-maiyulao-cad)
+[![MCPRush](https://mcprush.com/badge/cad-dwg-dxf-viewer-bom-audit-maiyulao-cad-mcp/card.svg)](https://mcprush.com/to/cad-dwg-dxf-viewer-bom-audit-maiyulao-cad-mcp?ref=badge)
 
