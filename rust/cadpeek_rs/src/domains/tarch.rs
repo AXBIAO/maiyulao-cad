@@ -417,6 +417,41 @@ fn binary_points(
     points
 }
 
+/// Landing tolerance measured in text heights: the leader's landing endpoint
+/// meets its callout text, so it lies within one character height of the anchor.
+const LEADER_LANDING_TEXT_HEIGHTS: f64 = 1.0;
+
+/// Leader reach measured in text heights: about 300 mm of paper at the common
+/// 3 mm annotation height. A vertex farther from its own callout text than that
+/// is not part of the leader but a misread neighbour field.
+const LEADER_REACH_TEXT_HEIGHTS: f64 = 100.0;
+
+/// Structural check for a scanned multileader leader run. A genuine leader ends
+/// at its callout: one endpoint (the landing) lies within one text height of the
+/// decoded text anchor, and no vertex strays beyond the leader reach. Both
+/// tolerances scale with the decoded text height, so the check is independent of
+/// drawing units and of where the drawing sits in world space. Without a decoded
+/// anchor and text height there is no scale to judge adjacency, so no leader is
+/// accepted: a missing leader is preferable to a false one.
+fn multileader_leader_is_anchored(
+    verts: &[[f64; 2]],
+    anchor: Option<[f64; 2]>,
+    text_height: Option<f64>,
+) -> bool {
+    let (Some(anchor), Some(h)) = (anchor, text_height) else {
+        return false;
+    };
+    if !(h.is_finite() && h > 0.0) || !anchor.iter().all(|v| v.is_finite()) {
+        return false;
+    }
+    let (Some(head), Some(tail)) = (verts.first(), verts.last()) else {
+        return false;
+    };
+    let dist = |p: &[f64; 2]| (p[0] - anchor[0]).hypot(p[1] - anchor[1]);
+    let landed = dist(head).min(dist(tail)) <= h * LEADER_LANDING_TEXT_HEIGHTS;
+    landed && verts.iter().all(|p| dist(p) <= h * LEADER_REACH_TEXT_HEIGHTS)
+}
+
 fn read_bit_double_at(raw: &[u8], bit: i64) -> Option<f64> {
     crate::domains::tarch_binary::TchBitReader::new(raw, bit).read_bit_double()
 }
@@ -843,7 +878,14 @@ pub fn decode_binary_tarch_fields(
                     }
                     (x1 - x0).hypot(y1 - y0)
                 };
-                if span > 1e-6 {
+                // The pair shape alone is not evidence of a leader: transposed
+                // reads and equidistant format runs pass it too. A leader is only
+                // emitted when it is structurally tied to the decoded anchor.
+                // Payloads without a decoded text height (the compressed-triple
+                // family today) therefore emit no leader at all; a non-positive
+                // `$DIMSCALE` falling back to 1.0 shrinks the tolerance and fails
+                // closed the same way.
+                if span > 1e-6 && multileader_leader_is_anchored(&verts, first, height) {
                     polyline = verts.clone();
                     (verts.first().copied(), verts.last().copied(), first)
                 } else {
@@ -1812,6 +1854,124 @@ mod tests {
                 decode_text_height(&raw.bytes, "TCH_TEXT", mode, point, None),
                 Some(expected)
             );
+        }
+    }
+
+    fn raw_double(out: &mut TestBitWriter, value: f64) {
+        for byte in value.to_le_bytes() {
+            out.bits(byte as u64, 8);
+        }
+    }
+
+    /// 2007+ raw-family multileader payload: a contiguous leader run stored as
+    /// raw y,x pairs, then the raw x,y text anchor followed by its compressed
+    /// paper text height, then the trailing string stream. Zero gaps keep the
+    /// fields from chaining into one another under the bit scans.
+    fn multileader_payload(run: &[[f64; 2]], anchor: [f64; 2], paper_height: f64) -> Vec<u8> {
+        let mut raw = TestBitWriter::new();
+        raw.bits(0, 32);
+        for [x, y] in run {
+            raw_double(&mut raw, *y);
+            raw_double(&mut raw, *x);
+        }
+        raw.bits(0, 40);
+        raw_double(&mut raw, anchor[0]);
+        raw_double(&mut raw, anchor[1]);
+        raw.bit_double(paper_height);
+        raw.bits(0, 40);
+        append_tarch_string_stream(&mut raw, &["LEADER NOTE"]);
+        raw.bytes
+    }
+
+    fn decode_multileader(raw: &[u8]) -> TarchDecodedEntity {
+        decode_binary_tarch_fields("TCH_MULTILEADER", raw, Some(2), 100.0)
+            .expect("binary TCH_MULTILEADER should decode")
+    }
+
+    const ML_ANCHOR: [f64; 2] = [52000.0, 31000.0];
+
+    #[test]
+    fn test_multileader_anchored_leader_survives() {
+        // Text height 3.0 paper x DIMSCALE 100 = 300 drawing units; the landing
+        // vertex sits 100 units from the anchor, the arrow tip well within reach.
+        let run = [[50500.0, 29800.0], [51400.0, 30700.0], [52100.0, 31000.0]];
+        let dec = decode_multileader(&multileader_payload(&run, ML_ANCHOR, 3.0));
+        assert_eq!(dec.center, Some(ML_ANCHOR));
+        assert_eq!(dec.height, Some(300.0));
+        assert_eq!(dec.points, run.to_vec());
+        assert_eq!(dec.start, Some(run[0]));
+        assert_eq!(dec.end, Some(run[2]));
+    }
+
+    #[test]
+    fn test_multileader_rejects_transposed_outlier_run() {
+        // The y,x read of a run stored the other way round: every vertex lands
+        // at million-scale coordinates nowhere near the callout.
+        let anchor = [610000.0, 2450000.0];
+        let run = [[2450001.3, 609999.2], [2450000.6, 610000.4]];
+        let dec = decode_multileader(&multileader_payload(&run, anchor, 3.0));
+        assert_eq!(dec.center, Some(anchor));
+        assert!(dec.points.is_empty(), "transposed run must not become a leader");
+        assert_eq!(dec.start, None);
+        assert_eq!(dec.end, None);
+    }
+
+    #[test]
+    fn test_multileader_rejects_equidistant_run_away_from_anchor() {
+        // Format data decoded as a long, perfectly equidistant pair run: it has
+        // the stride shape but no endpoint at the callout.
+        let run: Vec<[f64; 2]> = (0..8)
+            .map(|i| [30000.0 + 7.5 * i as f64, 51000.0 + 11.25 * i as f64])
+            .collect();
+        let dec = decode_multileader(&multileader_payload(&run, ML_ANCHOR, 3.0));
+        assert_eq!(dec.center, Some(ML_ANCHOR));
+        assert!(dec.points.is_empty(), "equidistant noise run must not become a leader");
+        assert_eq!(dec.start, None);
+    }
+
+    #[test]
+    fn test_multileader_rejects_anchored_run_with_outlier_vertex() {
+        // A real landing does not vouch for the whole run: the tail lands 50
+        // units from the anchor (within one text height), but a misread
+        // neighbour field at million scale heads the run and must still reject it.
+        let run = [[5_200_000.0, 31000.0], [51400.0, 30700.0], [52050.0, 31000.0]];
+        let dec = decode_multileader(&multileader_payload(&run, ML_ANCHOR, 3.0));
+        assert_eq!(dec.center, Some(ML_ANCHOR));
+        assert_eq!(dec.height, Some(300.0));
+        assert!(dec.points.is_empty(), "outlier vertex must reject the whole run");
+        assert_eq!(dec.start, None);
+    }
+
+    #[test]
+    fn test_multileader_without_text_height_emits_no_leader() {
+        // A zero paper height fails the raw anchor's height gate, so the raw
+        // anchor is not taken and whatever fallback position remains carries no
+        // decoded text height for this class: with no scale to measure adjacency
+        // against, the otherwise well-landed run emits no leader.
+        let run = [[51400.0, 30700.0], [52000.0, 31000.0]];
+        let dec = decode_multileader(&multileader_payload(&run, ML_ANCHOR, 0.0));
+        assert_eq!(dec.height, None);
+        assert!(dec.points.is_empty());
+        assert_eq!(dec.start, None);
+    }
+
+    #[test]
+    fn test_multileader_anchor_check_is_scale_invariant() {
+        let anchor = [520.0, 310.0];
+        let landed = [[505.0, 298.0], [514.0, 307.0], [521.0, 310.0]];
+        let detached = [[505.0, 298.0], [514.0, 307.0], [516.0, 309.0]];
+        // Lands on the anchor but a middle vertex strays 400 units (> 100 text
+        // heights of 3) away: the reach clause alone must reject it.
+        let overreach = [[505.0, 298.0], [920.0, 310.0], [521.0, 310.0]];
+        for k in [1e-3, 1.0, 1e3] {
+            let scale = |pts: &[[f64; 2]]| pts.iter().map(|p| [p[0] * k, p[1] * k]).collect::<Vec<_>>();
+            let a = Some([anchor[0] * k, anchor[1] * k]);
+            let h = Some(3.0 * k);
+            assert!(multileader_leader_is_anchored(&scale(&landed), a, h), "k={k}");
+            assert!(!multileader_leader_is_anchored(&scale(&detached), a, h), "k={k}");
+            assert!(!multileader_leader_is_anchored(&scale(&overreach), a, h), "k={k}");
+            assert!(!multileader_leader_is_anchored(&scale(&landed), a, None), "k={k}");
+            assert!(!multileader_leader_is_anchored(&scale(&landed), None, h), "k={k}");
         }
     }
 
