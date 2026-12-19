@@ -200,29 +200,20 @@ def test_win7_target_synced_across_all_installers_and_sync_versions(tmp_path: Pa
         assert win7_asset in content, f"{rel} missing {win7_asset}"
         assert win7_sha in content, f"{rel} missing pinned SHA-256 for {win7_asset}"
 
-    # Verify future --bump and --sync-release-sha256 compatibility on a sandboxed repo copy
+    # Verify future --bump and --sync-release-sha256 compatibility on a sandboxed repo copy.
+    # Derive the file list from sync_versions.ALL_MANAGED_FILES so newly managed manifests
+    # can never silently drift out of sync with this test sandbox.
+    import importlib.util
+
+    sv_spec = importlib.util.spec_from_file_location(
+        "cadpeek_sync_versions", REPO_ROOT / "scripts" / "ci" / "sync_versions.py"
+    )
+    assert sv_spec is not None and sv_spec.loader is not None
+    sv_mod = importlib.util.module_from_spec(sv_spec)
+    sv_spec.loader.exec_module(sv_mod)
+
     sandbox = tmp_path / "repo"
-    for rel in (
-        "scripts/ci/sync_versions.py",
-        "Formula/maiyulao-cad.rb",
-        "install.sh",
-        "install.ps1",
-        "npm/scripts/postinstall.js",
-        "pyproject.toml",
-        "package.json",
-        "server.json",
-        "gemini-extension.json",
-        ".claude-plugin/plugin.json",
-        ".claude-plugin/marketplace.json",
-        ".codex-plugin/plugin.json",
-        ".cursor-plugin/plugin.json",
-        "rust/cadpeek_rs/Cargo.toml",
-        "rust/crates/cad-kernel/Cargo.toml",
-        "rust/crates/cad-plugin-api/Cargo.toml",
-        "rust/crates/cad-enablers/Cargo.toml",
-        "rust/crates/cad-standards/Cargo.toml",
-        "rust/crates/cad-sidecar/Cargo.toml",
-    ):
+    for rel in ("scripts/ci/sync_versions.py", *sv_mod.ALL_MANAGED_FILES):
         dst = sandbox / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPO_ROOT / rel, dst)
