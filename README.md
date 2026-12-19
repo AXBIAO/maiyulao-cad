@@ -73,7 +73,7 @@ If it saved you from installing a multi-gigabyte CAD suite, or helped your AI re
 
 ## Keywords
 
-Maiyulao CAD · 卖鱼佬看图王 · maiyulao-cad · DWG viewer · DWG editor · DWG reader · CAD viewer · AutoCAD alternative · DWG quantity takeoff · drawing quantity takeoff · block counting · pipe length measurement · AI drawing review · fake dimension audit · DWG revision diff · DWG to PDF · CAD MCP · DWG MCP · MCP server for CAD · AI agent CAD tool · enterprise on-premise deployment · private deployment · commercial support · custom development
+Maiyulao CAD · 卖鱼佬看图王 · maiyulao-cad · text to CAD · text to DWG · AI CAD drawing · AI floor plan generator · one sentence drawing · DWG viewer · DWG editor · DWG reader · read DWG without AutoCAD · AutoCAD alternative · quantity takeoff · construction takeoff · automatic quantity takeoff · block counting · pipe length measurement · room area measurement · BOM extraction · AI drawing review · fake dimension audit · drawing revision diff · redline comparison · sheet splitting · batch DWG to PDF · searchable PDF · CAD MCP · DWG MCP · MCP server for CAD · AI agent CAD tool · free CAD tool · local offline · drawings never upload · enterprise on-premise deployment · private deployment · commercial support · custom development
 
 ## Acknowledgments
 

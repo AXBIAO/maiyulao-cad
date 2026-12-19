@@ -71,7 +71,7 @@ MIT 协议，个人和商用都免费，可私有化部署，核心引擎一直�
 
 ## 关键词
 
-Maiyulao CAD · 卖鱼佬看图王 · maiyulao-cad · AI读DWG图纸 · DWG查看器 · DWG编辑器 · 免装CAD看图 · AutoCAD替代 · DWG算量 · 图纸算量 · 工程量统计 · 图块统计 · 管线长度统计 · AI审图 · 假尺寸检查 · 图纸版本对比 · DWG转PDF · CAD MCP · DWG MCP · AI Agent CAD工具 · 企业私有化部署 · 内网部署 · 商业支持 · 定制开发
+Maiyulao CAD · 卖鱼佬看图王 · maiyulao-cad · AI画CAD · 一句话画图 · 一句话出图 · AI自动出图 · 户型图生成 · AI读DWG图纸 · AI读图纸 · DWG查看器 · DWG编辑器 · 免装CAD看图 · 手机看DWG · AutoCAD替代 · 自动算量 · AI自动算量 · DWG算量 · 图纸算量 · CAD算量 · 数门窗 · 图块统计 · 管线长度统计 · 房间面积测量 · 工程量清单 · 工程量统计 · AI审图 · 查假尺寸 · 假尺寸检查 · 图纸对比 · 红线对比 · 图纸拆分 · 图框拆分 · 批量转PDF · DWG转PDF · CAD MCP · DWG MCP · AI Agent CAD工具 · 免费CAD工具 · 本地运行 · 图纸不上传 · 企业私有化部署 · 内网部署 · 商业支持 · 定制开发
 
 ## 致谢
 
