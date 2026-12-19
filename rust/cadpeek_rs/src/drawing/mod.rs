@@ -2,6 +2,7 @@
 mod associative;
 mod attributes;
 mod batch;
+mod closed_world;
 mod curves;
 mod dependencies;
 mod derive;
@@ -9,6 +10,7 @@ mod dimensions;
 mod document;
 mod entities;
 mod evidence;
+mod expected;
 mod layouts;
 mod parameters;
 mod path;
