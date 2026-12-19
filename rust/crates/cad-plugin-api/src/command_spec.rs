@@ -908,6 +908,9 @@ const AUDIT_ARGS: &[ArgSpec] = &[
     flg("gap_tol", "--gap-tol", None, ArgType::Number, false, None, &[], "Optional endpoint snapping tolerance in CAD world units to close small open-segment drafting gaps"),
     flg("line_faces", "--line-faces", None, ArgType::Boolean, false, Some("false"), &[], "Single-layout LINE face summary before gap repair, hole deduction and area filters. CLI requires JSON."),
     mcp_prop("max_anomalies", ArgType::Integer, false, Some("150"), &[], "Maximum rows per dimension, anchor, or chain anomaly array per layout. Use 0 for totals without anomaly rows.", None),
+    flg("recursive", "--recursive", None, ArgType::Boolean, false, Some("true"), &[], "Recursively scan subdirectories when file is a directory (ignored for .dst sheet sets)"),
+    flg_cli_only("no_recursive", "--no-recursive", None, ArgType::Boolean, false, Some("false"), &[], "Disable recursive subdirectory scanning when file is a directory"),
+    flg("max_files", "--max-files", None, ArgType::Integer, false, None, &[], "Optional max drawings to check when file is a directory or .dst sheet set"),
     ARG_ALLOW_EXTERNAL_XREFS,
     ARG_CONTEXT,
     ARG_SAVE_CONTEXT,
@@ -1892,7 +1895,11 @@ fn mcp_tools_list(profile: McpProfile, output_schema: bool) -> Value {
 // MCP `outputSchema` of the 7 Core Tools (hand-written; checked against real CLI output)
 // ---------------------------------------------------------------------------
 
-const DOC_ID_DESC: &str = "Document identity. Equals the file version token (32 hex digits, a dash and the byte size) for drawings without external references, or v2: followed by 32 hex digits when external references are present. Null for directory and sheet-set roots. Project graph members (sheets of a sheet set, drawings in a directory or sheet-set audit) do not carry doc_id.";
+const DOC_ID_DESC: &str = "Document identity. Equals the file version token (32 hex digits, a dash and the byte size) for drawings without external references, or v2: followed by 32 hex digits when external references are present. Null for directory and sheet-set roots. Each project graph member (an entry of project_graph.sheets in directory and sheet-set results) carries its own doc_id as its first key; sheet-set entries without a loaded drawing have null.";
+
+const PROJECT_CONSISTENCY_DESC: &str = "Directory and .dst audits only: structural checks over the provided drawings (scope provided_inputs) - sheet index vs provided sheets, dangling references backed by field codes, attribute blocks or fraction texts (dangling_refs[].evidence_level is E1 (cached value of a sheet-set sheet-number field code), E2 (attribute value of a block insert with two or three attributes) or E3 (a whole text of the form label/sheet)), and title block project/company values grouped by value. Null when disabled.";
+
+const PROJECT_GRAPH_DESC: &str = "Directory and .dst inputs only. inspect and audit reduce project graph sheets the same way: each drawing is read with the automatic layout and rotation (the layout and no_rotate arguments of a directory inspect only affect its catalog rows), and .dst sheet sets in the directory or given as input apply their Number and Title, so drawing_no values agree between inspect and audit for the same drawings.";
 
 const DIFF_DOC_ID_DESC: &str = "Identity of file_b, the revised drawing, in the same format as other tools. The identity of file_a is not reported.";
 
@@ -1981,6 +1988,7 @@ fn typed_output_properties(tool: &str) -> Map<String, Value> {
                 &["needs_oda_fallback", "texts_truncated", "dims_truncated", "multi_layout"],
             );
             put(json!({ "type": "integer" }), &["texts_total", "dims_total", "layout_count"]);
+            put(json!({ "type": "object", "description": PROJECT_GRAPH_DESC }), &["project_graph"]);
         }
         "cad_query" => {
             put(json!({ "type": "string" }), &["active_layout", "query"]);
@@ -2035,14 +2043,26 @@ fn typed_output_properties(tool: &str) -> Map<String, Value> {
             put(json!({ "type": "string" }), &["domain", "active_layout", "mode"]);
             put(
                 json!({ "type": "integer" }),
-                &["total_dims", "dim_anomalies_total", "sheets_count"],
+                &["total_dims", "dim_anomalies_total", "sheets_count", "members_total", "members_checked"],
             );
             put(
                 json!({ "type": "array" }),
                 &["dim_anomalies", "leader_bindings", "area_checks", "layouts_data"],
             );
             put(json!({ "type": "boolean" }), &["dim_anomalies_truncated"]);
-            put(json!({ "type": "object" }), &["health", "project_graph"]);
+            put(json!({ "type": "object" }), &["health"]);
+            put(json!({ "type": "object", "description": PROJECT_GRAPH_DESC }), &["project_graph"]);
+            put(
+                json!({ "type": ["object", "null"], "description": PROJECT_CONSISTENCY_DESC }),
+                &["project_consistency"],
+            );
+            put(
+                json!({
+                    "type": ["string", "null"],
+                    "description": "disabled when MAIYULAO_DISABLE_PROJECT_CONSISTENCY=1 turned the checks off; null otherwise.",
+                }),
+                &["project_consistency_unavailable_reason"],
+            );
         }
         "cad_diff" => {
             put(json!({ "type": "string" }), &["file_a", "file_b", "layout"]);

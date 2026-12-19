@@ -35,6 +35,7 @@ pub mod health_annotate;
 pub mod lazy_font;
 pub mod mcp_stdio;
 pub mod pdf_export;
+pub mod project_audit;
 pub mod protocol;
 mod presentation;
 pub mod render;
@@ -84,6 +85,7 @@ pub(crate) fn ensure_domain_hooks_registered() {
                 is_proprietary_class_name: crate::domains::tarch::is_tarch_class_name,
             },
         );
+        crate::domains::project_lexicon::install_hooks();
     });
 }
 

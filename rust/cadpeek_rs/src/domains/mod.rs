@@ -13,6 +13,8 @@ pub mod component;
 pub mod aec_rooms;
 pub mod arrow_attr;
 pub mod mcad;
+pub mod project_consistency;
+pub mod project_lexicon;
 pub mod tarch;
 pub mod tarch_binary;
 pub mod titleblock;

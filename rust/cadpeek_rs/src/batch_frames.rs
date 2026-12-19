@@ -445,7 +445,7 @@ fn is_rect_vertices(pts: &[(f64, f64)]) -> Option<(f64, f64, f64, f64)> {
 }
 
 /// Optional domain hooks for localized border names and title-block CSV role columns,
-/// keeping `batch_frames.rs` strictly zero-lexicon and zero-import from `domains::*`.
+/// keeping `batch_frames.rs` strictly zero-lexicon and with no imports from the domain modules.
 pub type BorderNameHintFn = fn(&str) -> bool;
 pub type FrameTbCsvRolesFn = fn(Option<&TitleBlockInfo>) -> [String; 8];
 
@@ -3316,6 +3316,18 @@ fn should_skip_dir_name(name: &str) -> bool {
         || name.eq_ignore_ascii_case("__pycache__")
 }
 
+/// Project-walk extensions: an optional directory depth limit and `.dst` collection. The
+/// default leaves the catalog and directory-search walks unchanged.
+#[derive(Default)]
+struct ProjectWalk {
+    /// Subdirectories whose own depth (1 directly under the root) reaches this are skipped.
+    max_depth: Option<usize>,
+    /// `Some` collects `.dst` sheet sets as `(rel, path)` pairs.
+    dst_files: Option<Vec<(String, PathBuf)>>,
+    /// Set when `max_depth` skipped at least one subdirectory.
+    depth_limited: bool,
+}
+
 fn collect_cad_files_walk(
     root: &Path,
     cur: &Path,
@@ -3323,6 +3335,7 @@ fn collect_cad_files_walk(
     exclude: Option<&Path>,
     out: &mut Vec<(String, PathBuf)>,
     skipped_dirs: &mut Vec<SkippedDirEntry>,
+    walk: &mut ProjectWalk,
 ) -> Result<(), String> {
     let entries = match fs::read_dir(cur) {
         Ok(rd) => rd,
@@ -3382,36 +3395,59 @@ fn collect_cad_files_walk(
                 if exclude.is_some_and(|dir| path.canonicalize().as_deref().ok() == Some(dir)) {
                     continue;
                 }
-                collect_cad_files_walk(root, &path, recursive, exclude, out, skipped_dirs)?;
+                let depth = path.strip_prefix(root).map_or(0, |rel| rel.components().count());
+                if walk.max_depth.is_some_and(|max| depth >= max) {
+                    walk.depth_limited = true;
+                    continue;
+                }
+                collect_cad_files_walk(root, &path, recursive, exclude, out, skipped_dirs, walk)?;
             }
             continue;
         }
         if !ft.is_file() || name_str.starts_with('.') {
             continue;
         }
-        let is_cad = path
-            .extension()
-            .and_then(|e| e.to_str())
+        let ext = path.extension().and_then(|e| e.to_str());
+        let is_cad = ext
             .map(|ext| ext.eq_ignore_ascii_case("dwg") || ext.eq_ignore_ascii_case("dxf"))
             .unwrap_or(false);
-        if is_cad {
+        let is_dst = ext.is_some_and(|ext| ext.eq_ignore_ascii_case("dst"));
+        if is_cad || (is_dst && walk.dst_files.is_some()) {
             let rel = path
                 .strip_prefix(root)
                 .unwrap_or(&path)
                 .to_string_lossy()
                 .replace('\\', "/");
-            out.push((rel, path));
+            match walk.dst_files.as_mut() {
+                Some(dst_files) if is_dst => dst_files.push((rel, path)),
+                _ => out.push((rel, path)),
+            }
         }
     }
     Ok(())
 }
 
+/// Sorted (and possibly `max_files`-truncated) discovery result; `total_found` is the
+/// count before truncation so callers can report how many drawings were skipped.
+pub(crate) struct DiscoveredCadFiles {
+    pub(crate) files: Vec<(String, PathBuf)>,
+    pub(crate) skipped_dirs: Vec<SkippedDirEntry>,
+    pub(crate) total_found: usize,
+    /// `.dst` sheet sets (collected by [`discover_project_files`] and a directory inspect).
+    pub(crate) dst_files: Vec<(String, PathBuf)>,
+    /// Whether the depth limit of [`discover_project_files`] skipped a subdirectory.
+    pub(crate) depth_limited: bool,
+}
+
+/// With `collect_dst`, `.dst` sheet sets are also collected, sorted by relative path and never
+/// truncated by `max_files`.
 fn discover_cad_files(
     input_dir: &str,
     out_root: &Path,
     recursive: bool,
     max_files: Option<usize>,
-) -> Result<(Vec<(String, PathBuf)>, Vec<SkippedDirEntry>), String> {
+    collect_dst: bool,
+) -> Result<DiscoveredCadFiles, String> {
     let root = Path::new(input_dir);
     if !root.exists() || !root.is_dir() {
         return Err(format!("Input directory does not exist: {input_dir}"));
@@ -3419,13 +3455,59 @@ fn discover_cad_files(
     let mut files = Vec::new();
     let mut skipped_dirs = Vec::new();
     let exclude = out_root.canonicalize().ok().filter(|p| root.canonicalize().as_ref().ok() != Some(p));
-    collect_cad_files_walk(root, root, recursive, exclude.as_deref(), &mut files, &mut skipped_dirs)?;
+    let mut walk = ProjectWalk { dst_files: collect_dst.then(Vec::new), ..ProjectWalk::default() };
+    collect_cad_files_walk(
+        root,
+        root,
+        recursive,
+        exclude.as_deref(),
+        &mut files,
+        &mut skipped_dirs,
+        &mut walk,
+    )?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
     skipped_dirs.sort_by(|a, b| a.path.cmp(&b.path));
+    let total_found = files.len();
     if let Some(limit) = max_files {
         files.truncate(limit);
     }
-    Ok((files, skipped_dirs))
+    let mut dst_files = walk.dst_files.unwrap_or_default();
+    dst_files.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(DiscoveredCadFiles { files, skipped_dirs, total_found, dst_files, depth_limited: false })
+}
+
+/// Project discovery for `audit <dir>`: the same walk as [`discover_cad_files`] (hidden,
+/// `node_modules`, `target`, `__pycache__` and symlinked directories skipped) plus `.dst`
+/// sheet sets, without descending into subdirectories whose depth reaches `max_depth`.
+/// Both lists are sorted by relative path and never truncated here.
+pub(crate) fn discover_project_files(
+    input_dir: &str,
+    recursive: bool,
+    max_depth: usize,
+) -> Result<DiscoveredCadFiles, String> {
+    let root = Path::new(input_dir);
+    if !root.is_dir() {
+        return Err(format!("Input directory does not exist: {input_dir}"));
+    }
+    let mut files = Vec::new();
+    let mut skipped_dirs = Vec::new();
+    let mut walk = ProjectWalk {
+        max_depth: Some(max_depth),
+        dst_files: Some(Vec::new()),
+        depth_limited: false,
+    };
+    collect_cad_files_walk(root, root, recursive, None, &mut files, &mut skipped_dirs, &mut walk)?;
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    skipped_dirs.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut dst_files = walk.dst_files.unwrap_or_default();
+    dst_files.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(DiscoveredCadFiles {
+        total_found: files.len(),
+        files,
+        skipped_dirs,
+        dst_files,
+        depth_limited: walk.depth_limited,
+    })
 }
 
 mod csv_export;
@@ -3599,8 +3681,25 @@ fn build_search_record(
     }
 }
 
-type CatalogRow = (CatalogEntry, CatalogSearchRecord, Option<cad_sidecar::project_graph::SheetSummary>);
+/// The third item is `None` without a project graph; `Some(Err)` means the member could not be
+/// reduced into the graph (including drawings that failed to load). A catalog row that fails
+/// only under the caller's layout or rotation still yields its reduced member.
+type CatalogRow = (
+    CatalogEntry,
+    CatalogSearchRecord,
+    Option<Result<crate::project_audit::ReducedMember, String>>,
+);
 
+/// Catalog inspect of one drawing under the caller's layout: the inspect, its frame count and
+/// its frame-detection error.
+type CatalogInspect = (InspectOutput, Option<usize>, Option<String>);
+
+/// Inspect one drawing for its catalog row (caller's `layout_arg` / `auto_rotate`) and, with
+/// `with_graph`, reduce it into the project graph through the shared member reduction of
+/// `project_audit` (`reduce_loaded_member`) under the project layout and rotation. The
+/// catalog inspect is reused when the caller's arguments equal the project ones; otherwise
+/// the project inspect runs in the same request scope, so the document identity is derived
+/// once per request.
 fn process_single_catalog_file(
     idx: usize,
     rel_path: &str,
@@ -3608,7 +3707,9 @@ fn process_single_catalog_file(
     layout_arg: &str,
     auto_rotate: bool,
     with_graph: bool,
+    dst: Option<&crate::project_audit::DstSheet>,
 ) -> CatalogRow {
+    use crate::project_audit::{PROJECT_AUTO_ROTATE, PROJECT_LAYOUT};
     let file_str = path.to_string_lossy().into_owned();
     let file_name = path
         .file_name()
@@ -3617,8 +3718,11 @@ fn process_single_catalog_file(
     let size_kb = fs::metadata(path)
         .map(|m| ((m.len() as f64 / 1024.0) * 100.0).round() / 100.0)
         .unwrap_or(0.0);
+    let reuse_catalog =
+        layout_arg.eq_ignore_ascii_case(PROJECT_LAYOUT) && auto_rotate == PROJECT_AUTO_ROTATE;
 
-    let res = panic::catch_unwind(AssertUnwindSafe(|| -> Result<_, String> {
+    type Loaded = (Result<CatalogInspect, String>, Option<Result<crate::project_audit::ReducedMember, String>>);
+    let res = panic::catch_unwind(AssertUnwindSafe(|| -> Result<Loaded, String> {
         crate::cache_version::check_cancelled()?;
         // Version reads around the uncached parse give each member its own request identity.
         let version = crate::cache_version::FileVersion::read(path, None)?;
@@ -3626,25 +3730,68 @@ fn process_single_catalog_file(
         if !version.unchanged(path) {
             return Err("InputChanged: drawing changed during request".into());
         }
-        let inspect = crate::doc_loader::with_request_version(&file_str, version, || {
-            inspect_doc_rs(&file_str, &doc, probe, layout_arg, auto_rotate)
-        })?;
-        let (frame_count, frame_error) =
-            match detect_frames_from_loaded(&file_str, &doc, &inspect, layout_arg, auto_rotate) {
-                Ok(f) => (Some(f.frame_count), None),
-                Err(err) => (None, Some(err)),
-            };
-        let vis = inspect.visible_entities;
+        let project_probe = with_graph.then(|| probe.clone());
+        let (catalog, project) = crate::doc_loader::with_request_version(&file_str, version, || {
+            let catalog = inspect_doc_rs(&file_str, &doc, probe, layout_arg, auto_rotate);
+            let project = project_probe
+                .filter(|_| !(reuse_catalog && catalog.is_ok()))
+                .map(|probe| crate::project_audit::project_inspect(&file_str, &doc, probe));
+            (catalog, project)
+        });
+        let catalog_frames = catalog
+            .as_ref()
+            .ok()
+            .map(|inspect| detect_frames_from_loaded(&file_str, &doc, inspect, layout_arg, auto_rotate));
         crate::cache_version::check_cancelled()?;
-        let summary = with_graph.then(|| cad_sidecar::project_graph::SheetSummary::from_document(rel_path, &doc));
+        // A failed reduction only keeps this member out of the project graph.
+        let member = with_graph.then(|| {
+            let project_frames;
+            let (inspect, frames) = match &project {
+                Some(project) => {
+                    let inspect = project.as_ref().map_err(Clone::clone)?;
+                    project_frames = detect_frames_from_loaded(
+                        &file_str,
+                        &doc,
+                        inspect,
+                        PROJECT_LAYOUT,
+                        PROJECT_AUTO_ROTATE,
+                    );
+                    (inspect, project_frames.as_ref().ok())
+                }
+                None => {
+                    let inspect = catalog.as_ref().map_err(Clone::clone)?;
+                    (inspect, catalog_frames.as_ref().and_then(|f| f.as_ref().ok()))
+                }
+            };
+            crate::project_audit::reduce_loaded_member(rel_path, &file_str, &doc, inspect, frames, dst, false)
+        });
+        let vis = catalog.as_ref().map_or(0, |inspect| inspect.visible_entities);
+        let catalog = catalog.map(|inspect| {
+            let (frame_count, frame_error) = match &catalog_frames {
+                Some(Ok(f)) => (Some(f.frame_count), None),
+                Some(Err(err)) => (None, Some(err.clone())),
+                None => (None, None),
+            };
+            (inspect, frame_count, frame_error)
+        });
+        drop(catalog_frames);
+        drop(project);
         drop(doc);
         maybe_trim_heap(vis);
-        Ok((inspect, frame_count, frame_error, summary))
+        Ok((catalog, member))
     }));
 
+    let (catalog, member) = match res {
+        Ok(Ok(loaded)) => loaded,
+        Ok(Err(err_msg)) => (Err(err_msg.clone()), with_graph.then(|| Err(err_msg))),
+        Err(_) => {
+            let err_msg = "Internal panic while parsing drawing".to_string();
+            (Err(err_msg.clone()), with_graph.then(|| Err(err_msg)))
+        }
+    };
     let elapsed_ms: Option<u64> = None;
-    match res {
-        Ok(Ok((inspect, frame_count, frame_error, summary))) => {
+    match catalog {
+        Ok((inspect, frame_count, frame_error)) => {
             let mut table_titles: Vec<String> = Vec::new();
             for gt in &inspect.grid_tables {
                 if let Some(t) = &gt.table_title {
@@ -3699,9 +3846,9 @@ fn process_single_catalog_file(
                 elapsed_ms,
                 keywords: build_keywords_for_inspect(&inspect),
             };
-            (entry, search_rec, summary)
+            (entry, search_rec, member)
         }
-        Ok(Err(err_msg)) => {
+        Err(err_msg) => {
             let entry = CatalogEntry {
                 index: idx + 1,
                 file: file_str.clone(),
@@ -3737,45 +3884,7 @@ fn process_single_catalog_file(
                 design_notes: Vec::new(),
                 texts: Vec::new(),
             };
-            (entry, rec, None)
-        }
-        Err(_) => {
-            let entry = CatalogEntry {
-                index: idx + 1,
-                file: file_str.clone(),
-                file_name,
-                rel_path: rel_path.to_string(),
-                size_kb,
-                version: None,
-                ok: false,
-                doc_id: None,
-                error: Some("Internal panic while parsing drawing".to_string()),
-                active_layout: String::new(),
-                visible_entities: 0,
-                text_count: 0,
-                table_count: 0,
-                frame_count: None,
-                frame_error: None,
-                design_note_count: 0,
-                title_block: None,
-                table_titles: Vec::new(),
-                design_notes_preview: Vec::new(),
-                needs_oda_fallback: false,
-                elapsed_ms,
-                keywords: Vec::new(),
-            };
-            let rec = CatalogSearchRecord {
-                file: file_str,
-                rel_path: rel_path.to_string(),
-                drawing_no: None,
-                drawing_title: None,
-                ok: false,
-                title_block_fields: Vec::new(),
-                tables: Vec::new(),
-                design_notes: Vec::new(),
-                texts: Vec::new(),
-            };
-            (entry, rec, None)
+            (entry, rec, member)
         }
     }
 }
@@ -3840,14 +3949,32 @@ fn catalog_impl(
     auto_rotate: bool, max_files: Option<usize>, with_graph: bool,
 ) -> Result<BatchCatalogOutcome, String> {
     crate::rule_telemetry::record_hit("batch_frames.batch_catalog");
-    let (files, skipped_dirs) =
-        discover_cad_files(input_dir, Path::new(out_dir), recursive, max_files)?;
+    let DiscoveredCadFiles { files, skipped_dirs, total_found, dst_files, .. } =
+        discover_cad_files(input_dir, Path::new(out_dir), recursive, max_files, with_graph)?;
     let out_root = Path::new(out_dir);
     fs::create_dir_all(out_root)
         .map_err(|e| format!("Failed creating output dir {out_dir}: {e}"))?;
 
     use crate::cache_version::{check_cancelled, wait_for_key};
     use tempfile::NamedTempFile;
+
+    // Sheet sets in the directory apply to the project graph only; one that cannot be parsed
+    // counts as a failed project file instead of failing the catalog.
+    let mut dst_sheets = Vec::new();
+    let mut dst_failed = 0usize;
+    if !dst_files.is_empty() {
+        let canon_root = Path::new(input_dir)
+            .canonicalize()
+            .map_err(|e| format!("Failed resolving input dir {input_dir}: {e}"))?;
+        for (rel, dst_path) in &dst_files {
+            check_cancelled()?;
+            match crate::project_audit::read_directory_dst(&canon_root, rel, dst_path) {
+                Ok(index) => dst_sheets.extend(index.sheets),
+                Err(_) => dst_failed += 1,
+            }
+        }
+    }
+    let dst_by_key = crate::project_audit::dst_sheets_by_key(&dst_sheets);
 
     check_cancelled()?;
     let search_tmp = NamedTempFile::new_in(out_root)
@@ -3858,6 +3985,8 @@ fn catalog_impl(
     let batch_size = pool.as_ref().map_or(1, |pool| pool.current_num_threads());
     let mut entries = Vec::with_capacity(files.len());
     let mut sheets = Vec::new();
+    let mut members = Vec::new();
+    let mut graph_failed = 0usize;
 
     // Discovery already sorted and truncated the list. Collect only one worker
     // window, preserving indexed Rayon order even when a later file finishes first.
@@ -3871,7 +4000,8 @@ fn catalog_impl(
         }).unwrap_or(window.len());
         let process = |i: usize| {
             let (rel, path) = &window[i];
-            process_single_catalog_file(first + i, rel, path, layout_arg, auto_rotate, with_graph)
+            let dst = dst_by_key.get(rel.as_str()).copied();
+            process_single_catalog_file(first + i, rel, path, layout_arg, auto_rotate, with_graph, dst)
         };
         let rows: Vec<CatalogRow> = if count == 0 {
             // Keep the large-file permit outside the Rayon pool and release it before I/O.
@@ -3885,14 +4015,21 @@ fn catalog_impl(
         } else {
             vec![process(0)]
         };
-        for (entry, record, sheet) in rows {
+        for (entry, record, member) in rows {
             check_cancelled()?;
             serde_json::to_writer(&mut search_out, &record)
                 .map_err(|e| format!("Failed writing search record: {e}"))?;
             search_out.write_all(b"\n")
                 .map_err(|e| format!("Failed writing newline to catalog_search.jsonl: {e}"))?;
             entries.push(entry);
-            sheets.extend(sheet);
+            match member {
+                Some(Ok(reduced)) => {
+                    sheets.push(reduced.summary);
+                    members.push(reduced.member);
+                }
+                Some(Err(_)) => graph_failed += 1,
+                None => {}
+            }
         }
     }
     search_out.flush().map_err(|e| format!("Failed flushing catalog_search.jsonl: {e}"))?;
@@ -3908,6 +4045,11 @@ fn catalog_impl(
     let mut degradation = cad_kernel::DegradationMeta::default();
     if !skipped_dirs.is_empty() {
         degradation.push(format!("skipped_unreadable_dirs({})", skipped_dirs.len()));
+    }
+    if let Some(limit) = max_files {
+        if total_found > limit {
+            degradation.push(format!("max_files_truncated(limit={limit},total={total_found})"));
+        }
     }
     let frame_errors = entries.iter().filter(|e| e.frame_error.is_some()).count();
     if frame_errors > 0 {
@@ -3968,7 +4110,8 @@ fn catalog_impl(
     drop(index_file);
     check_cancelled()?;
     let project_graph = with_graph.then(|| {
-        crate::v7_bridge::directory_graph_summary(cad_sidecar::ProjectGraph::from_summaries(sheets), failed)
+        let graph = crate::project_audit::join_project_graph(sheets, &dst_sheets);
+        crate::v7_bridge::directory_graph_summary(graph, &members, graph_failed + dst_failed)
     });
 
     // Stage all output before publication. Serialize competing writers in this
@@ -4748,7 +4891,15 @@ pub fn search_dir_or_catalog_paged_rs(
     }
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     let mut skipped_dirs: Vec<SkippedDirEntry> = Vec::new();
-    collect_cad_files_walk(root, root, true, None, &mut files, &mut skipped_dirs)?;
+    collect_cad_files_walk(
+        root,
+        root,
+        true,
+        None,
+        &mut files,
+        &mut skipped_dirs,
+        &mut ProjectWalk::default(),
+    )?;
     skipped_dirs.sort_by(|a, b| a.path.cmp(&b.path));
     if files.is_empty() {
         if explicit_layout && direct_index {
@@ -5823,6 +5974,39 @@ mod tests {
         assert_eq!(hits2.total_hits, 1);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn batch_catalog_has_no_project_graph() {
+        use acadrust::entities::{EntityType, Text};
+        use acadrust::types::Vector3;
+        let dir = tempfile::tempdir().unwrap();
+        let in_dir = dir.path().join("in");
+        fs::create_dir_all(&in_dir).unwrap();
+        let mut doc = CadDocument::new();
+        doc.add_entity(EntityType::Text(
+            Text::with_value("GRAPH_GATE".to_string(), Vector3::new(0.0, 0.0, 0.0)).with_height(5.0),
+        ))
+        .unwrap();
+        acadrust::DxfWriter::new(&doc).write_to_file(in_dir.join("sheet.dxf")).unwrap();
+        let input = in_dir.to_str().unwrap();
+
+        let batch_out = dir.path().join("batch");
+        let outcome = batch_catalog_rs(input, batch_out.to_str().unwrap(), true, "auto", true, Some(10))
+            .expect("batch catalog");
+        assert_eq!(outcome.succeeded, 1);
+        assert!(outcome.project_graph.is_none(), "batch catalogs never build a project graph");
+
+        // Directory inspect of the same input lists the member with its own doc_id first.
+        let inspect_out = dir.path().join("inspect");
+        let outcome = inspect_directory_rs(input, inspect_out.to_str().unwrap(), true, "auto", true, Some(10))
+            .expect("inspect directory");
+        let graph = outcome.project_graph.expect("directory inspect builds a project graph");
+        let sheets = graph["sheets"].as_array().expect("project_graph.sheets");
+        assert_eq!(sheets.len(), 1);
+        let first_key = sheets[0].as_object().and_then(|o| o.keys().next()).map(String::as_str);
+        assert_eq!(first_key, Some("doc_id"));
+        assert!(sheets[0]["doc_id"].is_string(), "member doc_id: {}", sheets[0]);
     }
 
     #[test]

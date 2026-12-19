@@ -270,7 +270,6 @@ version = "11.5.0"
 dependencies = [
  "acadrust",
  "cad-kernel",
- "regex",
  "rstar 0.14.0",
  "rustix",
  "serde",
