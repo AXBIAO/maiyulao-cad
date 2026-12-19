@@ -14,7 +14,7 @@ use crate::{
     advanced_tables, batch_frames, cad_protocol, cad_trace, ctb, curves, decode_ctx,
     expander, fidelity_ext, format_units, hatch_table, health_annotate, mcp_stdio, pdf_export,
     protocol, render, rich_ir, scene_ir, shx_font, svg_labels, symbol_match, tiles, topology,
-    transform, v7_bridge,
+    transform,
 };
 
 use crate::{
@@ -1659,6 +1659,16 @@ pub(crate) fn derive_request_identity(
     let (doc_id, legacy) = deps.identity(host, policy, host_path);
     record_request_identity(path_str, &doc_id, legacy.as_deref())?;
     Ok((doc_id, legacy))
+}
+
+/// The host `CachedCadDoc` already loaded and version-verified in the current
+/// `with_request_snapshot` scope, borrowed without re-hashing the file on disk.
+pub(crate) fn request_loaded_doc(path_str: &str) -> Option<Arc<CachedCadDoc>> {
+    REQUEST_SNAPSHOT.with_borrow(|slot| {
+        slot.as_ref()
+            .filter(|s| s.path == path_str)
+            .and_then(|s| s.loaded.as_ref().map(|(doc, _)| Arc::clone(doc)))
+    })
 }
 
 /// The host version the current request loaded for `path_str` (exact path string match,
