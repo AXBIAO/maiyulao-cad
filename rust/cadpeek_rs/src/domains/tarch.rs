@@ -391,6 +391,7 @@ fn binary_points(
     // observed native order is what makes the anchor deterministic.
     let _ = kind;
     points.retain(|p| p.order == "xyz");
+
     if let Some(stream_start) = stream_start {
         points.retain(|p| p.start_bit < stream_start);
     }
@@ -511,14 +512,27 @@ pub fn decode_binary_tarch_fields(
 ) -> Option<TarchDecodedEntity> {
     let kind = classify_tarch_class(dxf_name)?;
     let payload = crate::domains::tarch_binary::decode_binary_payload(raw);
-    let stream_start = payload.stream.as_ref().map(|s| s.start_bit);
+    // Trailing-stream layout (2007+) uses the stream start as the geometry
+    // boundary. The inline single-byte generation interleaves strings with
+    // geometry fields, so there is no boundary — positions and their trailing
+    // height fields are read anywhere in the payload.
+    let stream_start = if payload.inline_generation {
+        None
+    } else {
+        payload.stream.as_ref().map(|s| s.start_bit)
+    };
     if payload.stream.is_none() || (payload.text_items.is_empty() && payload.properties.is_empty())
     {
         return None;
     }
     let points = binary_points(&payload, stream_start, kind);
+    // Raw adjacent-double scanning is validated only on the 2007+ trailing-stream
+    // generation. In the inline single-byte generation the whole payload is dense
+    // binary without a stream boundary, and accidental adjacent f64 pairs decode
+    // into astronomic anchors that explode the drawing frame — so the scan stays
+    // off there until each class layout is mapped.
     let scan_raw_positions = |kind_matches: bool, even_if_triples: bool| {
-        if (!points.is_empty() && !even_if_triples) || !kind_matches {
+        if (!points.is_empty() && !even_if_triples) || !kind_matches || payload.inline_generation {
             return None;
         }
         Some(crate::domains::tarch_binary::scan_raw_xy_positions_before(
@@ -609,6 +623,16 @@ pub fn decode_binary_tarch_fields(
     };
     let mut polyline: Vec<[f64; 2]> = Vec::new();
     let (start, end, center) = match kind {
+        TarchEntityKind::Pipe if payload.inline_generation => {
+            // AC1018 inline-generation pipe geometry is intentionally not decoded in
+            // this revision: the vertex-chain/elevation-pair extraction needs
+            // synthetic bitstream tests and structural (non-hardcoded) gates before
+            // it meets the merge bar. It will return in a dedicated PR. No center
+            // either: a pipe whose run is undecoded has no measurable geometry, and
+            // reporting the first scan candidate as its centre would misreport it as
+            // precisely measurable downstream.
+            (None, None, None)
+        }
         TarchEntityKind::Pipe => {
             // T20 v9.0 pipe vertex order validated against network connectivity: vertex
             // candidates 2/3 coincide with other pipes' endpoints in 84%/65% of cases,
@@ -735,8 +759,17 @@ pub fn decode_binary_tarch_fields(
             // ±4..6 constant values in every payload (format boilerplate bytes
             // read at a shifted bit offset); those exact constants are rejected
             // pointwise so genuine vertices near the drawing origin survive.
+            // The contiguous-run vertex storage is viewer-validated on the 2007+
+            // generation only. Inline-generation payloads carry dense binary with
+            // no stream boundary, and annotation bytes satisfy the pair shape
+            // often enough to draw leader lines that do not exist — so the scan
+            // stays off there until the class layout is mapped.
             let scan_limit = stream_start.unwrap_or(raw.len() as i64 * 8);
-            let run = crate::domains::tarch_binary::scan_contiguous_xy_run_before(raw, scan_limit);
+            let run = if payload.inline_generation {
+                Vec::new()
+            } else {
+                crate::domains::tarch_binary::scan_contiguous_xy_run_before(raw, scan_limit)
+            };
             const BOILERPLATE: [f64; 6] = [4.000081, 4.187572, 5.750077, 5.875073, 4.375064, 3.781277];
             let is_boilerplate = |v: f64| BOILERPLATE.iter().any(|&c| (v.abs() - c).abs() < 1e-3);
             let mut verts: Vec<[f64; 2]> = run
