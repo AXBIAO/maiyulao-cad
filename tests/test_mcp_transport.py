@@ -1178,7 +1178,7 @@ def test_nested_xref_failure_scope(source_call, tmp_path):
     assert str(tmp_path) not in json.dumps([a, b])
     measured = source_call("measure", None, drawing=path)
     assert measured["degraded"]
-    assert measured["degraded_reasons"] == ["missing_xrefs(4)"]
+    assert measured["degraded_reasons"] == ["missing_xrefs(4)", "xref_cycle_truncated(2)"]
     audit = source_call("audit", None, drawing=path)
     assert "xref_blocked_by_sandbox" not in str(audit["degraded_reasons"])
 
