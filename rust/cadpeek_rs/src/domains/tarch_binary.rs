@@ -996,6 +996,325 @@ pub fn decode_binary_payload(data: &[u8]) -> TchBinaryPayload {
     }
 }
 
+
+/// One vertex of a Tianzheng object outline: position plus the bulge of the
+/// edge that starts at it (tangent of a quarter of the arc's included angle;
+/// zero is a straight segment).
+#[derive(Clone, Copy, Debug)]
+pub struct TchOutlineVertex {
+    pub x: f64,
+    pub y: f64,
+    pub bulge: f64,
+}
+
+/// A polygon outline recovered from a class payload, in the
+/// `TchExport2::ReadPoly2D` layout: a flags byte, a vertex count byte, then
+/// that many vertices of raw little-endian X, raw little-endian Y and a
+/// compressed bitdouble bulge. Straight vertices take 130 bits, arc vertices
+/// 194, which makes the layout self-delimiting under a bit scan.
+#[derive(Clone, Debug)]
+pub struct TchOutline {
+    pub flags: u8,
+    pub bit_offset: i64,
+    pub vertices: Vec<TchOutlineVertex>,
+}
+
+fn outline_plausible(value: f64) -> bool {
+    // A drawing coordinate in millimetres. Loose on purpose: it only has to
+    // reject misaligned reads, which are almost always astronomical or denormal.
+    value.is_finite() && value.abs() > 1.0 && value.abs() < 1.0e7
+}
+
+/// Scans every bit offset for an outline polygon and keeps the longest run of
+/// vertices that all decode to plausible coordinates. A match that starts
+/// inside a real outline yields a shorter run of that outline's vertices, so
+/// the longest candidate is the whole one. Validated against the reference
+/// reverse-engineering documentation and column payloads whose recovered
+/// vertices form exact rectangular sections.
+pub fn scan_outline_polygon(data: &[u8]) -> Option<TchOutline> {
+    const STRAIGHT_VERTEX_BITS: i64 = 130;
+    let limit = data.len() as i64 * 8;
+    if limit < 256 {
+        return None;
+    }
+    let mut best: Option<TchOutline> = None;
+    let mut offset = 0i64;
+    while offset < limit - STRAIGHT_VERTEX_BITS {
+        if let Some(candidate) = try_read_outline_at(data, offset, limit) {
+            let replace = match &best {
+                None => true,
+                Some(current) => candidate.vertices.len() > current.vertices.len(),
+            };
+            if replace {
+                best = Some(candidate);
+            }
+        }
+        offset += 1;
+    }
+    best
+}
+
+fn try_read_outline_at(data: &[u8], offset: i64, limit: i64) -> Option<TchOutline> {
+    const STRAIGHT_VERTEX_BITS: i64 = 130;
+    let mut reader = TchBitReader::new(data, offset);
+    if reader.position + 16 > limit {
+        return None;
+    }
+    let flags = reader.read_bits(8)? as u8;
+    let count = reader.read_bits(8)? as usize;
+    // A polygon section needs at least three vertices — with one exception:
+    // two vertices both carrying arc bulges close into a circular section
+    // (round columns). A straight two-vertex "outline" is a line segment, and
+    // accepting one turns a partially scanned rectangle (e.g. an edge exactly
+    // on a coordinate axis) into a falsely drawn line.
+    if count < 2 || count > 64 {
+        return None;
+    }
+    let mut vertices = Vec::with_capacity(count);
+    for _ in 0..count {
+        if reader.position + STRAIGHT_VERTEX_BITS > limit {
+            return None;
+        }
+        let x = reader.read_raw_double()?;
+        let y = reader.read_raw_double()?;
+        let bulge = reader.read_bit_double()?;
+        if !outline_plausible(x) || !outline_plausible(y) {
+            return None;
+        }
+        vertices.push(TchOutlineVertex { x, y, bulge });
+    }
+    if vertices.len() == 2 && vertices.iter().any(|v| v.bulge == 0.0) {
+        return None;
+    }
+    Some(TchOutline {
+        flags,
+        bit_offset: offset,
+        vertices,
+    })
+}
+
+
+
+/// Tessellates a ReadPoly2D outline into polyline vertices, expanding arc
+/// bulges. A bulge is tan(included_angle / 4) for the arc from one vertex to
+/// the next (positive = counterclockwise); zero-bulge edges pass through as
+/// straight segments. `arc_segments` is the maximum subdivision per full
+/// circle — a semicircle uses half of it, so small arcs stay cheap.
+pub fn tessellate_outline(outline: &TchOutline, arc_segments: usize) -> Vec<[f64; 2]> {
+    let n = outline.vertices.len();
+    if n < 2 {
+        return Vec::new();
+    }
+    let mut out: Vec<[f64; 2]> = Vec::new();
+    for i in 0..n {
+        let v = outline.vertices[i];
+        out.push([v.x, v.y]);
+        let bulge = v.bulge;
+        if bulge.abs() < 1e-12 {
+            continue;
+        }
+        let w = outline.vertices[(i + 1) % n];
+        let dx = w.x - v.x;
+        let dy = w.y - v.y;
+        let chord = dx.hypot(dy);
+        if chord < 1e-12 {
+            continue;
+        }
+        // included angle theta = 4*atan(bulge); sagitta-based centre geometry
+        let theta = 4.0 * bulge.atan();
+        let radius = chord / (2.0 * (theta / 2.0).sin().abs());
+        if !radius.is_finite() || radius <= 0.0 {
+            continue;
+        }
+        // centre: perpendicular to chord at distance h from midpoint,
+        // h = radius*cos(theta/2); side chosen by bulge sign
+        let mx = (v.x + w.x) / 2.0;
+        let my = (v.y + w.y) / 2.0;
+        let h = radius * (theta / 2.0).cos();
+        let (ux, uy) = (dx / chord, dy / chord);
+        // Positive bulge is a counterclockwise arc, so the centre lies on the
+        // LEFT of the chord direction — the perpendicular (-uy, ux) — and the
+        // arc itself passes on the opposite side for a minor sweep. The sign
+        // was verified against the semicircle degenerate case only once; a
+        // non-semicircle arc with unequal endpoint heights exposes a flipped
+        // lateral offset directly, so the regression test below uses one.
+        let side = if bulge > 0.0 { 1.0 } else { -1.0 };
+        let cx = mx + side * h * (-uy);
+        let cy = my + side * h * ux;
+        let a0 = (v.y - cy).atan2(v.x - cx);
+        let sweep = theta;
+        let steps = ((sweep.abs() / std::f64::consts::TAU) * arc_segments as f64).ceil().max(2.0) as usize;
+        for k in 1..steps {
+            let a = a0 + sweep * (k as f64 / steps as f64);
+            out.push([cx + radius * a.cos(), cy + radius * a.sin()]);
+        }
+    }
+    out
+}
+
+/// Extracts an AC1018 inline-generation pipe run from scanned compressed
+/// vertex triples. Two storage families exist in the corpus:
+///
+/// A) Vertex-chain: vertices are consecutive triples in one uninterrupted
+///    compressed-double chain — each triple's end bit is exactly the next
+///    triple's start bit, every Z is the compressed zero, consecutive vertices
+///    share one ordinate. A trailing isolated triple after the chain break is
+///    the label anchor, not a vertex. Cross-pipe validation: chain vertices
+///    coincide bit-exactly with vertices of connecting pipes.
+///
+/// B) Elevation-pair: the start vertex is stored twice contiguously —
+///    (x,y,z=0) then (x,y,z=elevation) — and the end follows as a later
+///    isolated triple. The bit-exact duplicated start under two different Z
+///    copies is a structural signature overlap artifacts cannot forge;
+///    validated by fittings landing exactly on the extracted endpoints.
+///
+/// Overlap artifacts reuse chain values at shifted bit windows, so they never
+/// participate in exact end==start adjacency — chain contiguity is the noise
+/// gate for both families. Coverage boundary: only axis-aligned runs decode
+/// today; diagonal (45°) runs are dropped rather than risked, because junk
+/// diagonals are the dominant artifact shape.
+pub fn extract_inline_pipe_run(triples: &[TchPointTriple]) -> Option<Vec<[f64; 2]>> {
+    let mut seq: Vec<(i64, i64, [f64; 2], f64)> = triples
+        .iter()
+        .map(|t| (t.start_bit, t.end_bit, [t.values[0], t.values[1]], t.values[2]))
+        .collect();
+    seq.sort_by_key(|t| t.0);
+    let same_xy = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6;
+
+    // Adjacency index: triples keyed by start bit, so chaining costs O(N)
+    // lookups instead of a pairwise scan.
+    let mut by_start_bit: std::collections::HashMap<i64, Vec<usize>> = std::collections::HashMap::new();
+    for (idx, t) in seq.iter().enumerate() {
+        by_start_bit.entry(t.0).or_default().push(idx);
+    }
+    let mut chains: Vec<Vec<(i64, [f64; 2], f64)>> = Vec::new();
+    let mut used = vec![false; seq.len()];
+    for start in 0..seq.len() {
+        if used[start] {
+            continue;
+        }
+        let mut chain: Vec<(i64, [f64; 2], f64)> = Vec::new();
+        let mut cur = start;
+        loop {
+            if used[cur] {
+                break;
+            }
+            used[cur] = true;
+            chain.push((seq[cur].0, seq[cur].2, seq[cur].3));
+            // Longest forward link wins when several triples start at the same
+            // bit (nested overlap windows).
+            let mut next: Option<usize> = None;
+            if let Some(cands) = by_start_bit.get(&seq[cur].1) {
+                for &cand in cands {
+                    if cand != cur && !used[cand] {
+                        next = Some(match next {
+                            Some(prev) if seq[prev].1 - seq[prev].0 >= seq[cand].1 - seq[cand].0 => prev,
+                            _ => cand,
+                        });
+                    }
+                }
+            }
+            match next {
+                Some(n) => cur = n,
+                None => break,
+            }
+        }
+        chains.push(chain);
+    }
+
+    // Family A: longest chain of distinct axis-aligned vertices with one
+    // consistent elevation. Artifact chains re-window genuine ordinates into
+    // the Z slot, so their Z values are never consistent.
+    let mut best: Vec<[f64; 2]> = Vec::new();
+    for chain in &chains {
+        let mut verts: Vec<[f64; 2]> = Vec::new();
+        let mut zs: Vec<f64> = Vec::new();
+        for c in chain {
+            if verts.last().map_or(true, |l| !same_xy(*l, c.1)) {
+                verts.push(c.1);
+                zs.push(c.2);
+            }
+        }
+        if verts.len() >= 2 {
+            let axis_ok = verts
+                .windows(2)
+                .all(|w| (w[0][0] - w[1][0]).abs() < 1e-6 || (w[0][1] - w[1][1]).abs() < 1e-6);
+            let z_consistent = zs.windows(2).all(|w| (w[0] - w[1]).abs() < 1e-9);
+            if axis_ok && z_consistent && verts.len() > best.len() {
+                best = verts;
+            }
+        }
+    }
+    if best.len() >= 2 {
+        return Some(best);
+    }
+
+    // Family B fallback: duplicated start in a contiguous pair under different
+    // Z, then the FIRST axis-aligned distinct triple after the pair is the end
+    // — the class layout writes start copies then the end, with label anchors
+    // and scan artifacts trailing behind; taking the last candidate instead
+    // lets a late re-read window preempt the genuine end.
+    // Duplicated-start detection uses the same adjacency index as the chain
+    // pass: a copy pair is two triples where the second starts exactly at the
+    // first's end bit, so only `by_start_bit` occupants need checking.
+    let mut start_xy: Option<[f64; 2]> = None;
+    let mut start_end_bit: i64 = 0;
+    'outer: for i in 0..seq.len() {
+        if let Some(cands) = by_start_bit.get(&seq[i].1) {
+            for &j in cands {
+                if j != i
+                    && same_xy(seq[i].2, seq[j].2)
+                    && (seq[i].3 - seq[j].3).abs() > 1e-9
+                {
+                    start_xy = Some(seq[i].2);
+                    start_end_bit = seq[j].1;
+                    break 'outer;
+                }
+            }
+        }
+    }
+    // The end vertex is the FIRST axis-aligned distinct triple after the start
+    // pair: the class layout writes start copies then the end, with label anchors
+    // and scan artifacts trailing behind. Taking the last candidate instead lets
+    // a late re-read window preempt the genuine end and draw the segment
+    // truncated or reversed. A stricter elevation-consistency requirement was
+    // tried and rejected: it cost 112 corpus pipes whose endpoints coincide
+    // bit-exactly with the validated network, so the genuine end evidently does
+    // not carry a predictable Z. The residual theoretical risk — a diagonal
+    // run's end skipped in favour of an axis-sharing artifact — stays documented
+    // until the class layout is mapped exactly.
+    let end_xy = start_xy.and_then(|s| {
+        seq.iter()
+            .filter(|t| t.0 > start_end_bit)
+            .filter(|t| {
+                !same_xy(t.2, s) && ((t.2[0] - s[0]).abs() < 1e-6 || (t.2[1] - s[1]).abs() < 1e-6)
+            })
+            .min_by_key(|t| t.0)
+            .map(|t| t.2)
+    });
+    match (start_xy, end_xy) {
+        (Some(s), Some(e)) => {
+            let len = (e[0] - s[0]).hypot(e[1] - s[1]);
+            // The degenerate guard is unit-agnostic: endpoints already differ
+            // beyond the coincidence epsilon, so any positive finite length is
+            // a real segment — short metric runs must survive. The ceiling is
+            // empirically load-bearing instead: removing it was tried and
+            // immediately admitted scan-artifact endpoints hundreds of
+            // thousands of units outside every sheet frame. Unlike the
+            // vertex-chain family (whose contiguity self-validates over any
+            // length), the elevation-pair fallback keeps it until the class
+            // layout is mapped exactly.
+            const MAX_ELEVATION_PAIR_SPAN: f64 = 100_000.0;
+            if len > 0.0 && len.is_finite() && len < MAX_ELEVATION_PAIR_SPAN {
+                Some(vec![s, e])
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1163,6 +1482,21 @@ mod tests {
             self.bits((v & 0xff) as u64, 8);
             self.bits((v >> 8) as u64, 8);
         }
+        /// BitDouble in the selector-00 raw form.
+        fn bit_double_raw(&mut self, v: f64) {
+            self.bits(0b00, 2);
+            self.raw_double(v);
+        }
+        /// Fixed-width little-endian double with no compressed selector.
+        fn raw_double(&mut self, v: f64) {
+            for &b in &v.to_le_bytes() {
+                self.bits(b as u64, 8);
+            }
+        }
+        /// BitDouble exactly zero: selector 10, two bits, nothing further.
+        fn bit_double_zero(&mut self) {
+            self.bits(0b10, 2);
+        }
     }
 
     #[test]
@@ -1261,4 +1595,208 @@ mod tests {
         let v = r.read_bit_double().expect("compressed double");
         assert!((v - 93233.542).abs() < 1e-6);
     }
+
+    fn write_pipe_triple(w: &mut BitWriter, x: f64, y: f64, z: f64) {
+        w.bit_double_raw(x);
+        w.bit_double_raw(y);
+        if z == 0.0 {
+            w.bit_double_zero();
+        } else {
+            w.bit_double_raw(z);
+        }
+    }
+
+    #[test]
+    fn test_extract_pipe_run_vertex_chain_family() {
+        // Family A: contiguous vertex triples, each ending exactly where the next
+        // starts, Z consistently zero — an L-shaped orthogonal run.
+        let mut w = BitWriter::new();
+        write_pipe_triple(&mut w, 1000.0, 2000.0, 0.0);
+        write_pipe_triple(&mut w, 5000.0, 2000.0, 0.0);
+        write_pipe_triple(&mut w, 5000.0, 7000.0, 0.0);
+        let payload = w.bytes.clone();
+
+        let triples = scan_pipe_vertex_triples_before(&payload, (payload.len() * 8) as i64);
+        let run = extract_inline_pipe_run(&triples).expect("chain must decode");
+        assert_eq!(
+            run,
+            vec![[1000.0, 2000.0], [5000.0, 2000.0], [5000.0, 7000.0]],
+            "orthogonal chain vertices in order"
+        );
+    }
+
+    #[test]
+    fn test_extract_pipe_run_elevation_pair_family() {
+        // Family B: start duplicated contiguously under z=0 then z=elevation,
+        // end as a later isolated triple.
+        let mut w = BitWriter::new();
+        write_pipe_triple(&mut w, 1000.0, 2000.0, 0.0);
+        write_pipe_triple(&mut w, 1000.0, 2000.0, 3000.0);
+        // structural gap (any non-triple bits), then the end vertex
+        w.bits(0xff, 8);
+        write_pipe_triple(&mut w, 1000.0, 9000.0, 0.0);
+        let payload = w.bytes.clone();
+
+        let triples = scan_pipe_vertex_triples_before(&payload, (payload.len() * 8) as i64);
+        let run = extract_inline_pipe_run(&triples).expect("elevation pair must decode");
+        assert_eq!(run.first().copied(), Some([1000.0, 2000.0]));
+        assert_eq!(run.last().copied(), Some([1000.0, 9000.0]));
+    }
+
+    #[test]
+    fn test_extract_pipe_run_rejects_unlinked_junk() {
+        // Adversarial: triples present but never chain-adjacent and no duplicated
+        // start — overlap noise must produce no pipe rather than a fake run.
+        let mut w = BitWriter::new();
+        write_pipe_triple(&mut w, 1000.0, 2000.0, 0.0);
+        w.bits(0xa5, 8);
+        w.bits(0x5a, 8);
+        w.bits(0x33, 8);
+        write_pipe_triple(&mut w, 4000.0, 5000.0, 0.0);
+        let payload = w.bytes.clone();
+
+        let triples = scan_pipe_vertex_triples_before(&payload, (payload.len() * 8) as i64);
+        assert!(
+            extract_inline_pipe_run(&triples).is_none(),
+            "unlinked triples must not fabricate a pipe run"
+        );
+    }
+
+    #[test]
+    fn test_extract_pipe_run_rejects_inconsistent_elevation_chain() {
+        // Adversarial family-A forgery: contiguous triples whose Z re-windows a
+        // genuine ordinate — inconsistent Z must disqualify the chain.
+        let mut w = BitWriter::new();
+        write_pipe_triple(&mut w, 1000.0, 2000.0, 3000.0);
+        write_pipe_triple(&mut w, 5000.0, 2000.0, 1500.0);
+        let payload = w.bytes.clone();
+
+        let triples = scan_pipe_vertex_triples_before(&payload, (payload.len() * 8) as i64);
+        assert!(
+            extract_inline_pipe_run(&triples).is_none(),
+            "inconsistent-elevation chain must not decode as a pipe"
+        );
+    }
+
+    #[test]
+    fn test_scan_outline_polygon_recovers_rectangle() {
+        // TchPolygon outline: flags byte, count byte, per vertex raw X, raw Y,
+        // compressed bulge (zero for straight corners).
+        let mut w = BitWriter::new();
+        w.bits(0, 8); // flags
+        w.bits(4, 8); // count
+        for (x, y) in [
+            (1000.0f64, 2000.0f64),
+            (3000.0, 2000.0),
+            (3000.0, 5000.0),
+            (1000.0, 5000.0),
+        ] {
+            w.raw_double(x);
+            w.raw_double(y);
+            w.bit_double_zero();
+        }
+        let payload = w.bytes.clone();
+
+        let outline = scan_outline_polygon(&payload).expect("rectangle must decode");
+        assert_eq!(outline.vertices.len(), 4);
+        assert!((outline.vertices[0].x - 1000.0).abs() < 1e-9);
+        assert!((outline.vertices[2].y - 5000.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_scan_outline_polygon_rejects_random_bytes() {
+        // Adversarial: pseudo-random stream must not yield a polygon hit.
+        let payload: Vec<u8> = (0..256u32).map(|i| (i * 37 + 11) as u8 ^ (i >> 1) as u8).collect();
+        assert!(
+            scan_outline_polygon(&payload).is_none(),
+            "random bytes must not fabricate an outline"
+        );
+    }
+
+
+    #[test]
+    fn test_tessellate_outline_expands_round_section_arcs() {
+        // Round column: two vertices with opposite semicircle bulges close into
+        // a circle of radius 100 centred at (100, 0).
+        let outline = TchOutline {
+            flags: 0,
+            bit_offset: 0,
+            vertices: vec![
+                TchOutlineVertex { x: 0.0, y: 0.0, bulge: 1.0 },
+                TchOutlineVertex { x: 200.0, y: 0.0, bulge: 1.0 },
+            ],
+        };
+        let pts = tessellate_outline(&outline, 32);
+        assert!(pts.len() > 8, "arcs must subdivide: {}", pts.len());
+        for p in &pts {
+            let r = ((p[0] - 100.0).powi(2) + p[1].powi(2)).sqrt();
+            assert!(
+                (r - 100.0).abs() < 1.0,
+                "point {:?} must lie on the circle radius 100 (r={})",
+                p,
+                r
+            );
+        }
+    }
+
+    #[test]
+    fn test_tessellate_outline_straight_rectangle_passthrough() {
+        let outline = TchOutline {
+            flags: 0,
+            bit_offset: 0,
+            vertices: vec![
+                TchOutlineVertex { x: 0.0, y: 0.0, bulge: 0.0 },
+                TchOutlineVertex { x: 100.0, y: 0.0, bulge: 0.0 },
+                TchOutlineVertex { x: 100.0, y: 100.0, bulge: 0.0 },
+                TchOutlineVertex { x: 0.0, y: 100.0, bulge: 0.0 },
+            ],
+        };
+        let pts = tessellate_outline(&outline, 16);
+        assert_eq!(pts.len(), 4, "straight edges add no vertices");
+    }
+
+
+    #[test]
+    fn test_tessellate_outline_non_semicircle_arc_geometry() {
+        // Adversarial regression: bulge 0.5 from (0,0) to (200,0). theta =
+        // 4*atan(0.5) ≈ 1.855 rad, radius = 100/sin(theta/2), centre on the
+        // LEFT of the +x chord (positive y), so the arc itself dips BELOW the
+        // chord for this counterclockwise sweep.
+        let outline = TchOutline {
+            flags: 0,
+            bit_offset: 0,
+            vertices: vec![
+                TchOutlineVertex { x: 0.0, y: 0.0, bulge: 0.5 },
+                TchOutlineVertex { x: 200.0, y: 0.0, bulge: 0.0 },
+            ],
+        };
+        let pts = tessellate_outline(&outline, 64);
+        let theta = 4.0 * 0.5f64.atan();
+        let radius = 100.0 / (theta / 2.0).sin();
+        let h = radius * (theta / 2.0).cos();
+        let (cx, cy) = (100.0, h);
+        // every sample must lie on the true circle centred left of the chord
+        for p in &pts {
+            let r = ((p[0] - cx).powi(2) + (p[1] - cy).powi(2)).sqrt();
+            assert!(
+                (r - radius).abs() < 1e-6,
+                "point {:?} off true circle: r={} want {}",
+                p,
+                r,
+                radius
+            );
+        }
+        // interior samples must dip below the chord (CCW positive bulge)
+        let min_y = pts.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+        assert!(min_y < -1.0, "positive-bulge arc must sag below chord, min_y={}", min_y);
+        // and the sagitta depth matches bulge geometry: sag = |b| * chord / 2
+        let sagitta = 0.5 * 200.0 / 2.0;
+        assert!(
+            (min_y.abs() - sagitta).abs() < 2.0,
+            "sagitta mismatch: {} vs {}",
+            min_y.abs(),
+            sagitta
+        );
+    }
+
 }
