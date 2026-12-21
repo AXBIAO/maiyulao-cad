@@ -1570,7 +1570,7 @@ pub fn pyo3_audit_json(
     auto_rotate: bool,
     gap_tol: Option<f64>,
 ) -> Result<String, CadError> {
-    crate::with_request_snapshot(path, || -> Result<String, CadError> {
+    crate::with_request_layout_snapshot(path, layout, || -> Result<String, CadError> {
         let file_path = Path::new(path);
         let (source_file, pack) = rule_pack_ctx::resolve_rule_pack_readonly(file_path, None)?;
         let eff_domain = rule_pack_ctx::resolve_audit_domain("core", &pack);
@@ -2487,8 +2487,9 @@ pub fn execute_measure_rooms(
     }
     let returned = vr.virtual_rooms.len();
     let rooms_meta = crate::domains::VirtualRoomsMeta::from_report(&vr);
-    let degraded = vr.degradation.degraded;
-    let degraded_reasons = vr.degradation.degraded_reasons.clone();
+    let mut degraded_reasons = vr.degradation.degraded_reasons.clone();
+    crate::dimensions_scale::append_pdf_degraded_reasons(&mut degraded_reasons, &cached.probe);
+    let degraded = vr.degradation.degraded || !degraded_reasons.is_empty();
     let degraded_hints =
         crate::response_envelope::degraded_hints_from_strings(&degraded_reasons);
 
@@ -2558,8 +2559,9 @@ pub fn execute_measure_symbols(
         rep.symbols.truncate(req.limit);
     }
     let returned = rep.symbols.len();
-    let degraded = rep.degradation.degraded;
-    let degraded_reasons = rep.degradation.degraded_reasons.clone();
+    let mut degraded_reasons = rep.degradation.degraded_reasons.clone();
+    crate::dimensions_scale::append_pdf_degraded_reasons(&mut degraded_reasons, &cached.probe);
+    let degraded = rep.degradation.degraded || !degraded_reasons.is_empty();
     let degraded_hints =
         crate::response_envelope::degraded_hints_from_strings(&degraded_reasons);
 
@@ -2833,7 +2835,7 @@ pub struct DiffRequest<'a> {
 /// The response `doc_id` is file_b's identity, recorded in the request slot by the diff
 /// itself; file_a's identity is not reported.
 pub fn execute_diff(req: DiffRequest<'_>) -> Result<(DiffOutcome, Value), CadError> {
-    crate::with_request_snapshot(req.file_b, || {
+    crate::with_request_layout_snapshot(req.file_b, req.layout, || {
         let target = Path::new(req.file_b);
         let (source_file, pack) =
             rule_pack_ctx::resolve_rule_pack_readonly(target, req.ctx.context)?;

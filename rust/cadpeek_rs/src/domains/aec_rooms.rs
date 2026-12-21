@@ -620,6 +620,67 @@ pub(crate) fn extract_rooms_on_layers_with_context(
     )
 }
 
+/// Two faces of the same unclassified architectural wall share a pen class; reject pairing a
+/// heavy wall stroke against a hairline background grid/hatch stroke.
+#[inline]
+fn pen_weight_mismatch(lwi: Option<f64>, lwj: Option<f64>) -> bool {
+    match (lwi, lwj) {
+        (Some(a), Some(b)) if a > 0.0 && b > 0.0 => a.max(b) / a.min(b) > 2.5,
+        _ => false,
+    }
+}
+
+/// Pure CAD-property bimodal pen-weight gate for unclassified double-line wall pairs: when no
+/// explicit wall layers exist and confirmed candidate pairs span heavy wall pens (`>= 0.30 mm`)
+/// and hairline grid/dimension pens (`<= 0.18 mm`, ratio `>= 2.0`), keep the heavy pen class
+/// (`>= 0.55 * max_lw`) if at least 4 heavy wall pairs exist.
+fn compute_bimodal_heavy_pen_wall_cutoff(
+    explicit_wall_count: usize,
+    primary_pair_cands: &[(usize, usize, f64, [f64; 2], [f64; 2], f64, f64, f64, f64)],
+    is_comb_hatch: &[bool],
+    cand_segs: &[RawSeg],
+) -> Option<f64> {
+    if explicit_wall_count != 0 {
+        return None;
+    }
+    let mut min_lw = f64::INFINITY;
+    let mut max_lw = 0.0_f64;
+    for &(i, j, _, _, _, _, _, _, _) in primary_pair_cands {
+        if is_comb_hatch[i] || is_comb_hatch[j] {
+            continue;
+        }
+        if let (Some(lwi), Some(lwj)) = (cand_segs[i].lineweight_mm, cand_segs[j].lineweight_mm) {
+            if lwi > 0.0 && lwj > 0.0 {
+                min_lw = min_lw.min(lwi).min(lwj);
+                max_lw = max_lw.max(lwi).max(lwj);
+            }
+        }
+    }
+    if !(max_lw >= 0.30 && min_lw <= 0.18 && max_lw / min_lw.max(1e-6) >= 2.0) {
+        return None;
+    }
+    let cut = max_lw * 0.55;
+    let heavy_pairs = primary_pair_cands
+        .iter()
+        .filter(|&&(i, j, _, _, _, _, _, _, _)| {
+            !is_comb_hatch[i]
+                && !is_comb_hatch[j]
+                && cand_segs[i].lineweight_mm.is_some_and(|w| w >= cut)
+                && cand_segs[j].lineweight_mm.is_some_and(|w| w >= cut)
+        })
+        .count();
+    (heavy_pairs >= 4).then_some(cut)
+}
+
+#[inline]
+fn pair_below_heavy_pen_cutoff(cutoff: Option<f64>, si: &RawSeg, sj: &RawSeg) -> bool {
+    let Some(cut) = cutoff else {
+        return false;
+    };
+    si.lineweight_mm.is_some_and(|w| w > 0.0 && w < cut)
+        || sj.lineweight_mm.is_some_and(|w| w > 0.0 && w < cut)
+}
+
 fn extract_rooms_on_layers_with_budget(
     doc: &CadDocument,
     file_str: &str,
@@ -1320,6 +1381,7 @@ fn extract_rooms_on_layers_with_budget(
                 {
                     continue;
                 }
+                if !(si.is_wall_layer && sj.is_wall_layer) && pen_weight_mismatch(si.lineweight_mm, sj.lineweight_mm) { continue; }
                 let nj_a = sj.a[0] * n_i[0] + sj.a[1] * n_i[1];
                 let nj_b = sj.b[0] * n_i[0] + sj.b[1] * n_i[1];
                 let nj_off = 0.5 * (nj_a + nj_b);
@@ -1511,10 +1573,10 @@ fn extract_rooms_on_layers_with_budget(
     let mut wall_pairs_detected = 0usize;
     let mut max_detected_wall_thick = 0.0_f64;
 
+    let heavy_pair_min_lw = compute_bimodal_heavy_pen_wall_cutoff(explicit_wall_count, &primary_pair_cands, &is_comb_hatch, &cand_segs);
+
     for (i, j, d_perp, u_i, n_i, ov_lo, ov_hi, ni_off, nj_off) in primary_pair_cands {
-        if is_comb_hatch[i] || is_comb_hatch[j] {
-            continue;
-        }
+        if is_comb_hatch[i] || is_comb_hatch[j] || pair_below_heavy_pen_cutoff(heavy_pair_min_lw, &cand_segs[i], &cand_segs[j]) { continue; }
         if let Some(ref allowed) = allowed_geo_wall_layers {
             if !allowed.contains(&cand_segs[i].layer.to_ascii_lowercase()) {
                 continue;
@@ -1634,9 +1696,7 @@ fn extract_rooms_on_layers_with_budget(
                 false
             };
         for (i, j, d_perp, u_i, n_i, ov_lo, ov_hi, ni_off, nj_off) in short_pair_cands {
-            if is_comb_hatch[i] || is_comb_hatch[j] {
-                continue;
-            }
+            if is_comb_hatch[i] || is_comb_hatch[j] || pair_below_heavy_pen_cutoff(heavy_pair_min_lw, &cand_segs[i], &cand_segs[j]) { continue; }
             if let Some(ref allowed) = allowed_geo_wall_layers {
                 if !allowed.contains(&cand_segs[i].layer.to_ascii_lowercase()) {
                     continue;

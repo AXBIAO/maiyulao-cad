@@ -21,7 +21,8 @@
 use crate::dimensions_scale::{GridTableItem, NativeTableItem};
 use crate::scene_ir::NormalizedScene;
 use crate::symbol_match::{
-    match_template_from_geoms, Circ2, MatchOptions, SceneGeomIndex, Seg2, SymbolMatchItem,
+    match_template_from_geoms_with_budget, Circ2, MatchOptions, MatchWorkBudget, SceneGeomIndex,
+    Seg2, SymbolMatchItem,
 };
 use cad_plugin_api::{RulePack, SymbolTakeoffRules};
 use rstar::primitives::{GeomWithData, Rectangle};
@@ -321,6 +322,7 @@ fn is_descriptive_legend_label(s: &str) -> bool {
     t.chars().any(|c| c.is_alphabetic() || !c.is_ascii())
 }
 
+#[derive(Clone)]
 struct LegendTemplate {
     label: String,
     tpl_bbox: [f64; 4],
@@ -328,6 +330,21 @@ struct LegendTemplate {
     tpl_circs: Vec<Circ2>,
     template_handles: Vec<String>,
     complexity: usize,
+}
+
+fn is_plausible_grid_table_for_legend(grid: &[Vec<String>]) -> bool {
+    if grid.len() < 2 {
+        return false;
+    }
+    let row_empty = |r: &Vec<String>| r.iter().all(|c| c.trim().is_empty());
+    // Double-line building floor plans misdetected as grid tables always produce empty
+    // wall-cavity strips at their top and/or bottom rows; real CAD tables populate their
+    // first and last rows.
+    if grid.first().is_some_and(row_empty) && grid.last().is_some_and(row_empty) {
+        return false;
+    }
+    let non_empty_rows = grid.iter().filter(|r| !row_empty(r)).count();
+    non_empty_rows >= 2 && non_empty_rows * 2 >= grid.len()
 }
 
 fn extract_legend_templates_from_table(
@@ -339,7 +356,8 @@ fn extract_legend_templates_from_table(
     min_symbol_cad: f64,
     max_symbol_cad: f64,
 ) -> Vec<LegendTemplate> {
-    if grid.len() < 2 || row_count < 2 || col_count < 2 {
+    if grid.len() < 2 || row_count < 2 || col_count < 2 || !is_plausible_grid_table_for_legend(grid)
+    {
         return Vec::new();
     }
     let w = (bbox[2] - bbox[0]).abs();
@@ -372,6 +390,11 @@ fn extract_legend_templates_from_table(
             let cx1 = col_xs[c_sym + 1];
             let cell_w = (cx1 - cx0).abs();
             if cell_w <= 1e-5 {
+                continue;
+            }
+            // Reject architectural rooms misdetected as grid tables: a legend graphic cell is
+            // symbol-scale, never a multi-metre floor-plan room (`> 2.5 * max_symbol_cad`).
+            if cell_w > max_symbol_cad * 2.5 || cell_h > max_symbol_cad * 2.5 {
                 continue;
             }
 
@@ -449,6 +472,12 @@ fn extract_legend_templates_from_table(
             if diag < min_symbol_cad || diag > max_symbol_cad {
                 continue;
             }
+            // A real legend graphic occupies a substantial share of its cell rather than a tiny
+            // fixture floating in a multi-metre room misdetected as a grid cell.
+            let cell_diag = cell_w.hypot(cell_h);
+            if cell_diag > max_symbol_cad * 1.6 && diag < cell_diag * 0.22 {
+                continue;
+            }
 
             let mut hset: BTreeSet<String> = BTreeSet::new();
             for s in &cell_segs {
@@ -479,6 +508,223 @@ fn extract_legend_templates_from_table(
         }
     }
     out
+}
+
+/// Pure-geometry detector for unbordered sidebar legends (common on architectural/MEP PDFs
+/// and CAD sheets): finds a vertically stacked column of `>= 2` aligned descriptive labels
+/// (any sheet rotation `0°/90°/180°/270°`) where each label has a small isolated vector symbol
+/// directly to its reading-direction left. Zero domain lexicons required.
+fn extract_sidebar_legend_templates(
+    scene: &NormalizedScene,
+    index: &SceneGeomIndex,
+    min_symbol_cad: f64,
+    max_symbol_cad: f64,
+) -> (Vec<LegendTemplate>, Vec<[f64; 4]>) {
+    struct SidebarRow {
+        label: String,
+        p0: [f64; 2],
+        u: [f64; 2],
+        n: [f64; 2],
+        h: f64,
+        tpl: LegendTemplate,
+        row_bbox: [f64; 4],
+    }
+
+    let mut rows: Vec<SidebarRow> = Vec::new();
+    for e in &scene.entities {
+        let Some(ref raw_txt) = e.text else {
+            continue;
+        };
+        let label = raw_txt.trim();
+        if !is_descriptive_legend_label(label) || label.chars().count() < 2 || label.chars().count() > 48 {
+            continue;
+        }
+        let bw = (e.bbox[2] - e.bbox[0]).abs();
+        let bh = (e.bbox[3] - e.bbox[1]).abs();
+        let h = bw.min(bh);
+        if !h.is_finite() || h <= 1e-4 {
+            continue;
+        }
+        let p0 = match e.points.first().copied() {
+            Some(p) => p,
+            None => [e.bbox[0], e.bbox[1]],
+        };
+        let rad = e.rotation_deg.to_radians();
+        let u = [rad.cos(), rad.sin()];
+        let n = [-u[1], u[0]];
+
+        // Search window immediately left of label insertion point in text's own reading frame.
+        let win_center = [
+            p0[0] - u[0] * (1.8 * h) + n[0] * (0.35 * h),
+            p0[1] - u[1] * (1.8 * h) + n[1] * (0.35 * h),
+        ];
+        let half_r = (2.1 * h).min(max_symbol_cad);
+        let env = AABB::from_corners(
+            [win_center[0] - half_r, win_center[1] - half_r],
+            [win_center[0] + half_r, win_center[1] + half_r],
+        );
+
+        let in_slot = |pt: [f64; 2]| -> bool {
+            let dx = pt[0] - p0[0];
+            let dy = pt[1] - p0[1];
+            let along = dx * u[0] + dy * u[1];
+            let perp = dx * n[0] + dy * n[1];
+            along >= -4.2 * h && along <= -0.10 * h && perp >= -0.95 * h && perp <= 1.65 * h
+        };
+
+        let max_stroke = (3.5 * h).min(max_symbol_cad);
+        let mut cell_segs: Vec<Seg2> = Vec::new();
+        for nb in index.seg_tree.locate_in_envelope_intersecting(env) {
+            let s = index.segs[nb.data];
+            if s.len <= max_stroke && in_slot(s.a) && in_slot(s.b) {
+                cell_segs.push(s);
+            }
+        }
+        let mut cell_circs: Vec<Circ2> = Vec::new();
+        for nb in index.circ_tree.locate_in_envelope_intersecting(env) {
+            let c = index.circs[nb.data];
+            if c.r * 2.0 <= max_stroke && in_slot(c.c) {
+                cell_circs.push(c);
+            }
+        }
+        if cell_segs.is_empty() && cell_circs.is_empty() {
+            continue;
+        }
+        let Some(tpl_bbox) = compute_bbox(&cell_segs, &cell_circs) else {
+            continue;
+        };
+        let diag = (tpl_bbox[2] - tpl_bbox[0]).hypot(tpl_bbox[3] - tpl_bbox[1]);
+        if diag < min_symbol_cad.min(h * 0.4) || diag > max_symbol_cad || diag > h * 4.5 {
+            continue;
+        }
+        let mut hset: BTreeSet<String> = BTreeSet::new();
+        for s in &cell_segs {
+            if let Some(ei) = s.entity_idx {
+                if let Some(hh) = index.handles.get(ei).filter(|x| !x.is_empty()) {
+                    hset.insert(hh.clone());
+                }
+            }
+        }
+        for c in &cell_circs {
+            if let Some(ei) = c.entity_idx {
+                if let Some(hh) = index.handles.get(ei).filter(|x| !x.is_empty()) {
+                    hset.insert(hh.clone());
+                }
+            }
+        }
+        let complexity = cell_segs.len() + cell_circs.len() * 2;
+        let row_bbox = [
+            tpl_bbox[0].min(e.bbox[0]),
+            tpl_bbox[1].min(e.bbox[1]),
+            tpl_bbox[2].max(e.bbox[2]),
+            tpl_bbox[3].max(e.bbox[3]),
+        ];
+        rows.push(SidebarRow {
+            label: label.to_string(),
+            p0,
+            u,
+            n,
+            h,
+            tpl: LegendTemplate {
+                label: label.to_string(),
+                tpl_bbox,
+                tpl_segs: cell_segs,
+                tpl_circs: cell_circs,
+                template_handles: hset.into_iter().collect(),
+                complexity,
+            },
+            row_bbox,
+        });
+    }
+
+    if rows.len() < 2 {
+        return (Vec::new(), Vec::new());
+    }
+
+    // Group rows into aligned vertical stacks (same orientation, same text height, aligned left edge).
+    let mut used = vec![false; rows.len()];
+    let mut out_tpls: Vec<LegendTemplate> = Vec::new();
+    let mut out_bboxes: Vec<[f64; 4]> = Vec::new();
+
+    for i in 0..rows.len() {
+        if used[i] {
+            continue;
+        }
+        let ri = &rows[i];
+        let mut group: Vec<usize> = vec![i];
+        for j in (i + 1)..rows.len() {
+            if used[j] {
+                continue;
+            }
+            let rj = &rows[j];
+            let dot = ri.u[0] * rj.u[0] + ri.u[1] * rj.u[1];
+            let hr = (ri.h / rj.h).max(rj.h / ri.h);
+            if dot < 0.98 || hr > 1.25 {
+                continue;
+            }
+            let dx = rj.p0[0] - ri.p0[0];
+            let dy = rj.p0[1] - ri.p0[1];
+            let along = (dx * ri.u[0] + dy * ri.u[1]).abs();
+            if along <= ri.h * 1.25 {
+                group.push(j);
+            }
+        }
+        if group.len() < 2 {
+            continue;
+        }
+        // Sort stack top-to-bottom along `-n` and keep contiguous uniformly-spaced runs (`>= 2`).
+        group.sort_by(|&a, &b| {
+            let pa = -(rows[a].p0[0] * ri.n[0] + rows[a].p0[1] * ri.n[1]);
+            let pb = -(rows[b].p0[0] * ri.n[0] + rows[b].p0[1] * ri.n[1]);
+            pa.total_cmp(&pb)
+        });
+        let mut run: Vec<usize> = vec![group[0]];
+        let mut best_runs: Vec<Vec<usize>> = Vec::new();
+        for &idx in group.iter().skip(1) {
+            let Some(&prev) = run.last() else {
+                run.push(idx);
+                continue;
+            };
+            let step = (-(rows[idx].p0[0] * ri.n[0] + rows[idx].p0[1] * ri.n[1]))
+                - (-(rows[prev].p0[0] * ri.n[0] + rows[prev].p0[1] * ri.n[1]));
+            if step >= ri.h * 1.15 && step <= ri.h * 5.0 {
+                run.push(idx);
+            } else {
+                if run.len() >= 2 {
+                    best_runs.push(std::mem::take(&mut run));
+                } else {
+                    run.clear();
+                }
+                run.push(idx);
+            }
+        }
+        if run.len() >= 2 {
+            best_runs.push(run);
+        }
+        for r in best_runs {
+            let mut bb = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+            let mut seen_lbls: HashSet<String> = HashSet::new();
+            let mut stack_tpls: Vec<LegendTemplate> = Vec::new();
+            for idx in &r {
+                used[*idx] = true;
+                let row = &rows[*idx];
+                if !seen_lbls.insert(row.label.to_ascii_lowercase()) {
+                    continue;
+                }
+                bb[0] = bb[0].min(row.row_bbox[0]);
+                bb[1] = bb[1].min(row.row_bbox[1]);
+                bb[2] = bb[2].max(row.row_bbox[2]);
+                bb[3] = bb[3].max(row.row_bbox[3]);
+                stack_tpls.push(row.tpl.clone());
+            }
+            if stack_tpls.len() >= 2 {
+                out_bboxes.push(bb);
+                out_tpls.extend(stack_tpls);
+            }
+        }
+    }
+
+    (out_tpls, out_bboxes)
 }
 
 /// Union-Find helper (zero `.unwrap()`).
@@ -724,9 +970,6 @@ pub fn extract_exploded_symbols_from_scene(
         }
     }
     for gt in grid_tables {
-        if gt.bbox[2] > gt.bbox[0] && gt.bbox[3] > gt.bbox[1] {
-            all_table_bboxes.push(gt.bbox);
-        }
         let tpls = extract_legend_templates_from_table(
             &index,
             &gt.grid,
@@ -736,9 +979,31 @@ pub fn extract_exploded_symbols_from_scene(
             min_symbol_cad,
             max_symbol_cad,
         );
+        let dense_table = is_plausible_grid_table_for_legend(&gt.grid);
+        let avg_cell_w = (gt.bbox[2] - gt.bbox[0]).abs() / gt.col_count.max(1) as f64;
+        let avg_cell_h = (gt.bbox[3] - gt.bbox[1]).abs() / gt.row_count.max(1) as f64;
+        if gt.bbox[2] > gt.bbox[0]
+            && gt.bbox[3] > gt.bbox[1]
+            && (!tpls.is_empty()
+                || (dense_table
+                    && avg_cell_w <= max_symbol_cad * 1.6
+                    && avg_cell_h <= max_symbol_cad * 1.6))
+        {
+            all_table_bboxes.push(gt.bbox);
+        }
         if !tpls.is_empty() {
             legend_table_bboxes.push(gt.bbox);
             legend_templates.extend(tpls);
+        }
+    }
+
+    if legend_templates.is_empty() {
+        let (sb_tpls, sb_bboxes) =
+            extract_sidebar_legend_templates(scene, &index, min_symbol_cad, max_symbol_cad);
+        if !sb_tpls.is_empty() {
+            legend_table_bboxes.extend(sb_bboxes.iter().copied());
+            all_table_bboxes.extend(sb_bboxes);
+            legend_templates.extend(sb_tpls);
         }
     }
 
@@ -765,15 +1030,25 @@ pub fn extract_exploded_symbols_from_scene(
         field_matches: Vec<SymbolMatchItem>,
         legend_excluded: usize,
     }
+    let mut work_budget = MatchWorkBudget::default();
     let mut raw_legend_results: Vec<RawLegendResult> = Vec::with_capacity(legend_templates.len());
     for tpl in &legend_templates {
         crate::cache_version::check_cancelled()?;
-        let outcome = match_template_from_geoms(
+        if work_budget.is_exhausted() {
+            degradation.push("hypothesis_cap_reached");
+            raw_legend_results.push(RawLegendResult {
+                field_matches: Vec::new(),
+                legend_excluded: 0,
+            });
+            continue;
+        }
+        let outcome = match_template_from_geoms_with_budget(
             &index,
             tpl.tpl_bbox,
             tpl.tpl_segs.clone(),
             tpl.tpl_circs.clone(),
             match_opts,
+            &mut work_budget,
         );
         match outcome {
             Ok(res) => {
@@ -862,98 +1137,25 @@ pub fn extract_exploded_symbols_from_scene(
     }
 
     // Pass 3: Unsupervised 0-layer exploded-symbol discovery outside blocks, tables & legend hits
-    let mut unlabeled_clusters_count = 0usize;
-    if rules.discover_unlabeled {
-        let min_cluster_count = rules.min_cluster_count.max(2);
-        let clusters = cluster_loose_exploded_primitives(
-            &index,
-            &all_table_bboxes,
-            &covered_bboxes,
-            min_symbol_cad,
-            max_symbol_cad,
-            &mut degradation,
-        );
-        let mut probes = 0usize;
-        for cl in clusters {
-            crate::cache_version::check_cancelled()?;
-            if probes >= MAX_AUTO_CLUSTER_PROBES {
-                degradation.push("hypothesis_cap_reached");
-                break;
-            }
-            let cl_center = [
-                0.5 * (cl.bbox[0] + cl.bbox[2]),
-                0.5 * (cl.bbox[1] + cl.bbox[3]),
-            ];
-            let already_covered = covered_bboxes.iter().any(|&bb| {
-                let d = (cl_center[0] - 0.5 * (bb[0] + bb[2]))
-                    .hypot(cl_center[1] - 0.5 * (bb[1] + bb[3]));
-                d < cl.diag * 0.45 || bbox_iou(cl.bbox, bb) > 0.35
-            });
-            if already_covered {
-                continue;
-            }
-            probes += 1;
-
-            let Ok(res) = match_template_from_geoms(
-                &index,
-                cl.bbox,
-                cl.segs,
-                cl.circs,
+    let unlabeled_clusters_count = if rules.discover_unlabeled {
+        discover_unlabeled_exploded_clusters(
+            &UnlabeledClusterOpts {
+                index: &index,
+                all_table_bboxes: &all_table_bboxes,
+                min_symbol_cad,
+                max_symbol_cad,
+                min_cluster_count: rules.min_cluster_count.max(2),
                 match_opts,
-            ) else {
-                continue;
-            };
-
-            let mut field_insts: Vec<SymbolMatchItem> = Vec::new();
-            let mut legend_excl = 0usize;
-            for m in res.matches {
-                if m.in_legend
-                    || all_table_bboxes
-                        .iter()
-                        .any(|&tb| point_in_bbox_padded(m.center, tb, 0.02))
-                {
-                    legend_excl += 1;
-                    continue;
-                }
-                if bbox_filter.is_some_and(|(x0, y0, x1, y1)| {
-                    m.center[0] < x0 || m.center[0] > x1 || m.center[1] < y0 || m.center[1] > y1
-                }) {
-                    continue;
-                }
-                let diag_m = (m.bbox[2] - m.bbox[0]).hypot(m.bbox[3] - m.bbox[1]).max(1e-6);
-                let overlaps_cov = covered_bboxes.iter().any(|&bb| {
-                    let d = (m.center[0] - 0.5 * (bb[0] + bb[2]))
-                        .hypot(m.center[1] - 0.5 * (bb[1] + bb[3]));
-                    d < diag_m * 0.45 || bbox_iou(m.bbox, bb) > 0.35
-                });
-                if !overlaps_cov {
-                    field_insts.push(m);
-                }
-            }
-
-            if field_insts.len() >= min_cluster_count {
-                unlabeled_clusters_count += 1;
-                for (k, item) in field_insts.iter_mut().enumerate() {
-                    item.index = k + 1;
-                    covered_bboxes.push(item.bbox);
-                }
-                symbols.push(ExplodedSymbolGroup {
-                    label: format!("exploded_symbol_{unlabeled_clusters_count}"),
-                    source: "auto_cluster",
-                    field_count: field_insts.len(),
-                    legend_excluded_count: legend_excl,
-                    template_bbox: [
-                        r3(cl.bbox[0]),
-                        r3(cl.bbox[1]),
-                        r3(cl.bbox[2]),
-                        r3(cl.bbox[3]),
-                    ],
-                    template_handles: cl.handles,
-                    instances: field_insts,
-                });
-            }
-        }
-    }
+                bbox_filter,
+            },
+            &mut covered_bboxes,
+            &mut work_budget,
+            &mut degradation,
+            &mut symbols,
+        )?
+    } else {
+        0
+    };
 
     let total_symbol_groups = symbols.len();
     let total_field_instances: usize = symbols.iter().map(|s| s.field_count).sum();
@@ -972,6 +1174,120 @@ pub fn extract_exploded_symbols_from_scene(
         symbols,
         degradation,
     })
+}
+
+struct UnlabeledClusterOpts<'a> {
+    index: &'a SceneGeomIndex,
+    all_table_bboxes: &'a [[f64; 4]],
+    min_symbol_cad: f64,
+    max_symbol_cad: f64,
+    min_cluster_count: usize,
+    match_opts: MatchOptions<'a>,
+    bbox_filter: Option<(f64, f64, f64, f64)>,
+}
+
+fn discover_unlabeled_exploded_clusters(
+    opts: &UnlabeledClusterOpts<'_>,
+    covered_bboxes: &mut Vec<[f64; 4]>,
+    work_budget: &mut MatchWorkBudget,
+    degradation: &mut cad_kernel::DegradationMeta,
+    symbols: &mut Vec<ExplodedSymbolGroup>,
+) -> Result<usize, String> {
+    let clusters = cluster_loose_exploded_primitives(
+        opts.index,
+        opts.all_table_bboxes,
+        covered_bboxes,
+        opts.min_symbol_cad,
+        opts.max_symbol_cad,
+        degradation,
+    );
+    let mut unlabeled_clusters_count = 0usize;
+    let mut probes = 0usize;
+    for cl in clusters {
+        crate::cache_version::check_cancelled()?;
+        if probes >= MAX_AUTO_CLUSTER_PROBES || work_budget.is_exhausted() {
+            degradation.push("hypothesis_cap_reached");
+            break;
+        }
+        let cl_center = [
+            0.5 * (cl.bbox[0] + cl.bbox[2]),
+            0.5 * (cl.bbox[1] + cl.bbox[3]),
+        ];
+        let already_covered = covered_bboxes.iter().any(|&bb| {
+            let d = (cl_center[0] - 0.5 * (bb[0] + bb[2]))
+                .hypot(cl_center[1] - 0.5 * (bb[1] + bb[3]));
+            d < cl.diag * 0.45 || bbox_iou(cl.bbox, bb) > 0.35
+        });
+        if already_covered {
+            continue;
+        }
+        probes += 1;
+
+        let Ok(res) = match_template_from_geoms_with_budget(
+            opts.index,
+            cl.bbox,
+            cl.segs,
+            cl.circs,
+            opts.match_opts,
+            work_budget,
+        ) else {
+            continue;
+        };
+        for r in &res.degraded_reasons {
+            degradation.push((*r).to_string());
+        }
+
+        let mut field_insts: Vec<SymbolMatchItem> = Vec::new();
+        let mut legend_excl = 0usize;
+        for m in res.matches {
+            if m.in_legend
+                || opts
+                    .all_table_bboxes
+                    .iter()
+                    .any(|&tb| point_in_bbox_padded(m.center, tb, 0.02))
+            {
+                legend_excl += 1;
+                continue;
+            }
+            if opts.bbox_filter.is_some_and(|(x0, y0, x1, y1)| {
+                m.center[0] < x0 || m.center[0] > x1 || m.center[1] < y0 || m.center[1] > y1
+            }) {
+                continue;
+            }
+            let diag_m = (m.bbox[2] - m.bbox[0]).hypot(m.bbox[3] - m.bbox[1]).max(1e-6);
+            let overlaps_cov = covered_bboxes.iter().any(|&bb| {
+                let d = (m.center[0] - 0.5 * (bb[0] + bb[2]))
+                    .hypot(m.center[1] - 0.5 * (bb[1] + bb[3]));
+                d < diag_m * 0.45 || bbox_iou(m.bbox, bb) > 0.35
+            });
+            if !overlaps_cov {
+                field_insts.push(m);
+            }
+        }
+
+        if field_insts.len() >= opts.min_cluster_count {
+            unlabeled_clusters_count += 1;
+            for (k, item) in field_insts.iter_mut().enumerate() {
+                item.index = k + 1;
+                covered_bboxes.push(item.bbox);
+            }
+            symbols.push(ExplodedSymbolGroup {
+                label: format!("exploded_symbol_{unlabeled_clusters_count}"),
+                source: "auto_cluster",
+                field_count: field_insts.len(),
+                legend_excluded_count: legend_excl,
+                template_bbox: [
+                    r3(cl.bbox[0]),
+                    r3(cl.bbox[1]),
+                    r3(cl.bbox[2]),
+                    r3(cl.bbox[3]),
+                ],
+                template_handles: cl.handles,
+                instances: field_insts,
+            });
+        }
+    }
+    Ok(unlabeled_clusters_count)
 }
 
 #[cfg(test)]
@@ -1261,5 +1577,23 @@ mod tests {
         .expect("negatives");
         assert_eq!(rep.legend_tables_found, 0);
         assert_eq!(rep.legend_templates_count, 0);
+    }
+
+    #[test]
+    fn empty_wall_cavity_grid_table_rejected_and_sidebar_legend_counted() {
+        // Floor plan misdetected as grid table (empty top & bottom rows) must be rejected.
+        let fake_plan_grid = vec![
+            vec!["".into(), "".into()],
+            vec!["ROOM A".into(), "ROOM B".into()],
+            vec!["".into(), "".into()],
+        ];
+        assert!(!is_plausible_grid_table_for_legend(&fake_plan_grid));
+
+        // Real 2-row legend table passes.
+        let real_legend = vec![
+            vec!["".into(), "SMOKE DETECTOR".into()],
+            vec!["".into(), "DOWNLIGHT".into()],
+        ];
+        assert!(is_plausible_grid_table_for_legend(&real_legend));
     }
 }

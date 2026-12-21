@@ -2609,7 +2609,7 @@ fn run() -> Result<(), CadError> {
                 println!("CJK Font    : {}", if font_ok { "OK (detected)" } else { "MISSING (install fonts-noto-cjk)" });
             }
         }
-        Commands::Inspect(args) => _rust_core::with_request_snapshot(&args.file.clone(), || -> Result<(), CadError> {
+        Commands::Inspect(args) => _rust_core::with_request_layout_snapshot(&args.file.clone(), &args.layout.clone(), || -> Result<(), CadError> {
             let InspectArgs {
                 file,
                 layout,
@@ -3009,7 +3009,7 @@ fn run() -> Result<(), CadError> {
             context,
             save_context,
             json,
-        } => _rust_core::with_request_snapshot(&file, || -> Result<(), CadError> {
+        } => _rust_core::with_request_layout_snapshot(&file, &layout, || -> Result<(), CadError> {
             let kinds = parse_csv_list(&entity_type);
             if let Some(key) = dependencies.as_ref().or(suggest_links.as_ref()) {
                 let filters = source.is_some()
@@ -3493,7 +3493,7 @@ fn run() -> Result<(), CadError> {
                 json,
             )?;
         }
-        Commands::Measure(boxed) => _rust_core::with_measure_snapshot(&boxed.file.clone(), || -> Result<(), CadError> {
+        Commands::Measure(boxed) => _rust_core::with_request_layout_snapshot(&boxed.file.clone(), &boxed.layout.clone(), || -> Result<(), CadError> {
             let MeasureArgs {
                 file,
                 source,
@@ -4171,7 +4171,7 @@ fn run() -> Result<(), CadError> {
             }
             Ok(())
         })?,
-        Commands::Render(boxed) => _rust_core::with_request_snapshot(&boxed.file.clone(), || -> Result<(), CadError> {
+        Commands::Render(boxed) => _rust_core::with_request_layout_snapshot(&boxed.file.clone(), &boxed.layout.clone(), || -> Result<(), CadError> {
             let RenderArgs {
                 plot,
                 stb_layers,
@@ -4509,7 +4509,7 @@ fn run() -> Result<(), CadError> {
                 json,
             )?;
         }
-        Commands::Crop(boxed) => _rust_core::with_request_snapshot(&boxed.file.clone(), || -> Result<(), CadError> {
+        Commands::Crop(boxed) => _rust_core::with_request_layout_snapshot(&boxed.file.clone(), &boxed.layout.clone(), || -> Result<(), CadError> {
             let CropArgs {
                 file,
                 out,
@@ -4555,7 +4555,7 @@ fn run() -> Result<(), CadError> {
             )?;
             Ok(())
         })?,
-        Commands::Pdf(args) => _rust_core::with_request_snapshot(&args.file.clone(), || -> Result<(), CadError> {
+        Commands::Pdf(args) => _rust_core::with_request_layout_snapshot(&args.file.clone(), &args.layout.clone(), || -> Result<(), CadError> {
             let PdfArgs {
                 file,
                 out,
@@ -4738,7 +4738,7 @@ fn run() -> Result<(), CadError> {
             context,
             save_context,
             json,
-        } => _rust_core::with_request_snapshot(&file, || -> Result<(), CadError> {
+        } => _rust_core::with_request_layout_snapshot(&file, &layout, || -> Result<(), CadError> {
             command_dispatch::validate_audit_line_faces(&file, &layout, line_faces)?;
             _rust_core::error_classify::validate_domain_typed(&domain)?;
             let (source_file, pack) =
@@ -5423,7 +5423,7 @@ fn run() -> Result<(), CadError> {
                 );
             }
         }
-        Commands::Svg(args) => _rust_core::with_request_snapshot(&args.file.clone(), || -> Result<(), CadError> {
+        Commands::Svg(args) => _rust_core::with_request_layout_snapshot(&args.file.clone(), &args.layout.clone(), || -> Result<(), CadError> {
             let SvgArgs {
                 file,
                 out,
@@ -5827,6 +5827,7 @@ mod tests {
                 invalid_entity_samples: Vec::new(),
                 minsert_clamped_count: 0,
                 dxf_has_geodata_marker: false,
+                ..Default::default()
             },
             active_layout: "Model".to_string(),
             raw_layout: "Model".to_string(),

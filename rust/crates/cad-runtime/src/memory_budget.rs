@@ -365,6 +365,32 @@ pub fn reading(size: u64, dwg: bool) -> Result<Reservation<'static>, CadError> {
     reserve_typed("drawing read", estimate)
 }
 
+/// Reader-phase working-set bound for zero-copy mmap PDF inputs. Raw PDF bytes stay backed by
+/// the OS page cache rather than heap-duplicated, and decoded entities are governed directly by
+/// `CADPEEK_MAX_EXPANDED_ENTITIES` + `CADPEEK_WORKING_SET_MB` (`effective_limit()`).
+pub fn reading_pdf(size: u64) -> Result<Reservation<'static>, CadError> {
+    let size = usize::try_from(size).unwrap_or(usize::MAX);
+    // Reserve lightweight xref / single-page interpretation workspace (capped to 32 MiB) plus
+    // virtual address space check for the mmap mapping itself on Linux RLIMIT_AS sandboxes.
+    let estimate = size.min(16 * MIB).saturating_add(16 * MIB);
+    #[cfg(target_os = "linux")]
+    if let Some(max) = rustix::process::getrlimit(rustix::process::Resource::As).current {
+        let virtual_bytes = size.saturating_add(32 * MIB);
+        let used = kb_field("/proc/self/status", "VmSize:").unwrap_or(0);
+        let left_as = usize::try_from(max)
+            .unwrap_or(usize::MAX)
+            .saturating_sub(used)
+            .saturating_sub(32 * MIB);
+        if virtual_bytes > left_as {
+            let busy = TOTAL_RESERVED.load(Relaxed);
+            return Err(CadError::resource_memory_limit(format!(
+                "PDF read needs ~{virtual_bytes} bytes, {busy} reserved, {left_as} available budget"
+            )));
+        }
+    }
+    reserve_typed("PDF read", estimate)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
