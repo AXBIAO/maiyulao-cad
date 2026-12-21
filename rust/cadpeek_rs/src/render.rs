@@ -3647,6 +3647,7 @@ impl<'a> PreparedFrameRenderBatch<'a> {
 pub fn render_scene(
     render_opts: &RenderSceneOpts<'_>,
 ) -> Result<(RenderOutcome, Option<crate::svg_labels::LabelsExportOutcome>), String> {
+    crate::ensure_domain_hooks_registered();
     let RenderSceneOpts {
         path: path_str,
         out_path: out_path_str,

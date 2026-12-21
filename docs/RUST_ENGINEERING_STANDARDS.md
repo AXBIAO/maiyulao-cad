@@ -90,7 +90,7 @@ Every standards gate below locks existing debt **strictly downward** (new files 
 | `[P2-NO-PROD-CAD-REVIEW-ENV]` | Zero `CAD_REVIEW_*` offline review env vars in non-test production code | 0 | 0 | Enforced (`#282`) |
 | `[P2-NO-SILENT-IO-SWALLOW]` | Zero silent `let _ =` filesystem/writeback/header-read/doc-insert swallows (`+ clippy::let_underscore_must_use`) | 0 | 0 | Enforced (`#285`) |
 | `[P2-NO-NAN-UNSAFE-SORT]` | Zero new `partial_cmp(...).unwrap_or(...)` across `rust/` | 0 | 0 | Enforced (`#276` closed) |
-| `[P2-NO-NEW-TOO-MANY-ARGS]` | Zero new `#[allow(clippy::too_many_arguments)]` per file across `rust/` | 31 files (92 hits) | 0 (non-FFI) | `#266` |
+| `[P2-NO-NEW-TOO-MANY-ARGS]` | Zero new `#[allow(clippy::too_many_arguments)]` per file across `rust/` | 32 files (92 hits) | 0 (non-FFI) | `#266` |
 | `[P2-MAX-NEW-FN-LINES]` | Zero new prod functions `> 150` lines (and legacy growth `<= +10` lines) | 167 legacy fns | 0 | `#266` |
 | `[P2-NO-NEW-SCORE-MAGIC]` | Zero new heuristic `score +=` float accumulators (uses `TieredDetection` strict tiers) | 0 | 0 | Enforced (`#278` closed) |
 | `[P2-ZERO-MCP-BACKEDGE]` | Zero lower-layer (`L0..L4`) references to `mcp_stdio` | 0 | 0 | `#260` |

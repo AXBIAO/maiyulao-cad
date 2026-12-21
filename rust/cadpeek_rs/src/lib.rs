@@ -6,8 +6,8 @@
 
 pub mod advanced_tables;
 pub mod batch_frames;
-mod cache_version;
-mod components;
+pub use cad_scene_ir::cache_version;
+pub use cad_scene_ir::components;
 pub(crate) use cad_runtime::curve_cache;
 pub(crate) use cad_runtime::memory_budget;
 pub mod cad_protocol;
@@ -17,19 +17,19 @@ pub mod cli_schema;
 pub use cad_render_assets::ctb;
 pub use cad_kernel::canonical_scene;
 pub use cad_kernel::curves;
-pub mod decode_ctx;
+pub use cad_scene_ir::decode_ctx;
 pub use cad_runtime::doc_identity;
 pub use cad_runtime::agent_hints;
 pub mod dim_audit;
 pub mod domains;
-pub(crate) mod entity_geom;
+pub use cad_scene_ir::entity_geom;
 pub mod command_dispatch;
 pub use cad_runtime::error_classify;
 pub use cad_runtime::error_classify::{CadError, CadErrorCode};
 pub use cad_kernel::expander;
-pub mod fidelity_ext;
+pub use cad_scene_ir::fidelity_ext;
 pub use cad_kernel::format_units;
-pub(crate) mod hatch_table;
+pub use cad_scene_ir::hatch_table;
 pub mod drawing;
 mod writeback;
 pub mod health_annotate;
@@ -39,15 +39,13 @@ pub mod mcp_stdio;
 pub mod pdf_export;
 pub(crate) mod pdf_ingest;
 pub mod project_audit;
-pub mod protocol;
 pub(crate) use cad_runtime::presentation;
 pub mod render;
 pub mod response_envelope;
 pub mod rich_ir;
 pub use cad_runtime::rule_pack_ctx;
 pub mod runtime_report;
-pub(crate) mod scale_consensus;
-pub mod scene_ir;
+pub use cad_scene_ir::scale_consensus;
 pub use cad_shx as shx_font;
 pub mod sidecar_accore;
 pub mod svg_labels;
@@ -59,6 +57,181 @@ pub use cad_runtime::block_defs;
 pub mod elicitation_eval;
 pub mod native_enablers_bridge;
 pub use cad_kernel::transform;
+
+/// Unified L2 Scene IR facade re-exporting `cad_scene_ir::scene_ir` plus lazy domain-hook
+/// registration and test-only cross-layer/render probes kept in `maiyulao-cad`.
+pub mod scene_ir {
+    pub use cad_scene_ir::scene_ir::*;
+
+    pub fn build_normalized_scene(
+        doc: &acadrust::CadDocument,
+        layout_arg: &str,
+        shx_dirs: &[std::path::PathBuf],
+    ) -> Result<cad_scene_ir::scene_ir::NormalizedScene, String> {
+        crate::ensure_domain_hooks_registered();
+        cad_scene_ir::scene_ir::build_normalized_scene(doc, layout_arg, shx_dirs)
+    }
+
+    pub fn build_normalized_scene_with_opts(
+        doc: &acadrust::CadDocument,
+        parent_path: Option<&std::path::Path>,
+        layout_arg: &str,
+        auto_rotate: bool,
+        shx_dirs: &[std::path::PathBuf],
+    ) -> Result<cad_scene_ir::scene_ir::NormalizedScene, String> {
+        crate::ensure_domain_hooks_registered();
+        cad_scene_ir::scene_ir::build_normalized_scene_with_opts(
+            doc,
+            parent_path,
+            layout_arg,
+            auto_rotate,
+            shx_dirs,
+        )
+    }
+
+    pub fn load_or_build_scene(
+        path_str: &str,
+        layout: &str,
+    ) -> Result<std::sync::Arc<cad_scene_ir::scene_ir::NormalizedScene>, String> {
+        crate::ensure_domain_hooks_registered();
+        cad_scene_ir::scene_ir::load_or_build_scene(path_str, layout)
+    }
+
+    pub fn load_or_build_scene_with_rotate(
+        path_str: &str,
+        layout: &str,
+        auto_rotate: bool,
+    ) -> Result<std::sync::Arc<cad_scene_ir::scene_ir::NormalizedScene>, String> {
+        crate::ensure_domain_hooks_registered();
+        cad_scene_ir::scene_ir::load_or_build_scene_with_rotate(path_str, layout, auto_rotate)
+    }
+
+    pub fn decode_cad_text_for_font(raw: &str, font_name: &str) -> String {
+        crate::ensure_domain_hooks_registered();
+        cad_scene_ir::scene_ir::decode_cad_text_for_font(raw, font_name)
+    }
+
+    #[cfg(test)]
+    mod layer_probe;
+    #[cfg(test)]
+    mod mixed_gap_tests;
+    #[cfg(test)]
+    mod cross_layer_tests;
+}
+
+/// Custom-object protocol facade preserving lazy domain-hook registration for direct callers.
+pub mod protocol {
+    pub use cad_scene_ir::protocol::*;
+
+    pub fn decode_single_tarch_dxf_entity(
+        ent: &acadrust::EntityType,
+    ) -> Option<cad_scene_ir::protocol::TarchDecodedEntity> {
+        crate::ensure_domain_hooks_registered();
+        cad_scene_ir::protocol::decode_single_tarch_dxf_entity(ent)
+    }
+
+    pub fn decode_single_tarch_dxf_entity_scaled(
+        ent: &acadrust::EntityType,
+        dim_scale: f64,
+    ) -> Option<cad_scene_ir::protocol::TarchDecodedEntity> {
+        crate::ensure_domain_hooks_registered();
+        cad_scene_ir::protocol::decode_single_tarch_dxf_entity_scaled(ent, dim_scale)
+    }
+}
+
+/// Document loader facade preserving lazy domain-hook registration for direct callers.
+pub mod doc_loader {
+    pub use cad_scene_ir::doc_loader::*;
+
+    pub fn load_cad_doc(
+        path: &std::path::Path,
+    ) -> Result<(acadrust::CadDocument, cad_scene_ir::doc_loader::ProbeInfo), String> {
+        crate::ensure_domain_hooks_registered();
+        cad_scene_ir::doc_loader::load_cad_doc(path)
+    }
+
+    pub fn load_cad_doc_typed(
+        path: &std::path::Path,
+    ) -> Result<(acadrust::CadDocument, cad_scene_ir::doc_loader::ProbeInfo), crate::CadError> {
+        crate::ensure_domain_hooks_registered();
+        cad_scene_ir::doc_loader::load_cad_doc_typed(path)
+    }
+
+    pub fn load_cached_doc(
+        path: &std::path::Path,
+    ) -> Result<(std::sync::Arc<acadrust::CadDocument>, cad_scene_ir::doc_loader::ProbeInfo, bool), String> {
+        crate::ensure_domain_hooks_registered();
+        cad_scene_ir::doc_loader::load_cached_doc(path)
+    }
+
+    pub fn load_cad_doc_cached_with_hit(
+        path_str: &str,
+    ) -> Result<(std::sync::Arc<cad_scene_ir::doc_loader::CachedCadDoc>, bool), String> {
+        crate::ensure_domain_hooks_registered();
+        cad_scene_ir::doc_loader::load_cad_doc_cached_with_hit(path_str)
+    }
+
+    pub fn load_cad_doc_cached(
+        path: &str,
+    ) -> Result<std::sync::Arc<cad_scene_ir::doc_loader::CachedCadDoc>, String> {
+        crate::ensure_domain_hooks_registered();
+        cad_scene_ir::doc_loader::load_cad_doc_cached(path)
+    }
+
+    pub fn load_cad_doc_for_layout_cached(
+        path: &str,
+        layout: &str,
+    ) -> Result<std::sync::Arc<cad_scene_ir::doc_loader::CachedCadDoc>, String> {
+        crate::ensure_domain_hooks_registered();
+        cad_scene_ir::doc_loader::load_cad_doc_for_layout_cached(path, layout)
+    }
+
+    pub fn load_cad_doc_typed_with_pdf_scope(
+        path: &std::path::Path,
+        pdf_scope: cad_scene_ir::doc_loader::PdfLoadScope,
+    ) -> Result<(acadrust::CadDocument, cad_scene_ir::doc_loader::ProbeInfo), crate::CadError> {
+        crate::ensure_domain_hooks_registered();
+        cad_scene_ir::doc_loader::load_cad_doc_typed_with_pdf_scope(path, pdf_scope)
+    }
+
+    pub fn load_cad_doc_cached_typed(
+        path: &str,
+    ) -> Result<std::sync::Arc<cad_scene_ir::doc_loader::CachedCadDoc>, crate::CadError> {
+        crate::ensure_domain_hooks_registered();
+        cad_scene_ir::doc_loader::load_cad_doc_cached_typed(path)
+    }
+
+    pub fn load_versioned_doc(
+        path_str: &str,
+        known: Option<cad_scene_ir::cache_version::FileVersion>,
+    ) -> Result<
+        (
+            std::sync::Arc<cad_scene_ir::doc_loader::CachedCadDoc>,
+            bool,
+            cad_scene_ir::cache_version::FileVersion,
+        ),
+        crate::CadError,
+    > {
+        crate::ensure_domain_hooks_registered();
+        cad_scene_ir::doc_loader::load_versioned_doc(path_str, known)
+    }
+
+    pub fn load_versioned_doc_for_layout(
+        path_str: &str,
+        layout: &str,
+        known: Option<cad_scene_ir::cache_version::FileVersion>,
+    ) -> Result<
+        (
+            std::sync::Arc<cad_scene_ir::doc_loader::CachedCadDoc>,
+            bool,
+            cad_scene_ir::cache_version::FileVersion,
+        ),
+        crate::CadError,
+    > {
+        crate::ensure_domain_hooks_registered();
+        cad_scene_ir::doc_loader::load_versioned_doc_for_layout(path_str, layout, known)
+    }
+}
 
 #[cfg(feature = "python")]
 use pyo3::prelude::*;
@@ -85,12 +258,19 @@ pub(crate) fn ensure_cache_eviction_hooks_registered() {
     });
 }
 
-/// Register all domain-layer hooks once into pure-kernel modules (`decode_ctx`, `protocol`,
+/// Register all domain-layer & L2b/L5 hooks once into pure-kernel modules (`cad-scene-ir`,
 /// `render`, `batch_frames`, `cad_protocol`) so kernel modules hold zero `domains::*` imports.
-pub(crate) fn ensure_domain_hooks_registered() {
+pub fn ensure_domain_hooks_registered() {
     ensure_cache_eviction_hooks_registered();
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
+        cad_scene_ir::register_domain_hooks_bootstrap(ensure_domain_hooks_registered);
+        cad_scene_ir::explode::register_acis_render_compile_hook(
+            crate::rich_ir::explode_bridge::acis_render_compile_stage3,
+        );
+        cad_scene_ir::doc_loader::register_pdf_ingest_hook(
+            crate::pdf_ingest::load_pdf_as_cad_document_scoped,
+        );
         crate::decode_ctx::register_private_pua_decoder(
             crate::domains::aec::decode_rebar_private_codes_hook,
         );
@@ -122,30 +302,85 @@ pub const BUILD_GIT_HEAD: &str = env!("CADPEEK_GIT_HEAD");
 pub const BUILD_SRC_HASH: &str = env!("CADPEEK_SRC_HASH");
 pub const BUILD_ID: &str = env!("CADPEEK_BUILD_ID");
 
+// ---------------------------------------------------------------------------
+// Cohesive internal modules & L2 re-exports (R1 Phase P2 / Workspace Step 3A)
+// ---------------------------------------------------------------------------
+/// CAD text decoding facade preserving lazy domain-hook registration (PUA/rebar glyphs).
+pub mod text_decode {
+    pub use cad_scene_ir::text_decode::*;
 
-// ---------------------------------------------------------------------------
-// Cohesive internal modules extracted from lib.rs (R1 Phase P2)
-// ---------------------------------------------------------------------------
-pub(crate) mod doc_loader;
-pub(crate) mod text_decode;
+    pub fn decode_cad_text_rs(raw: &str) -> String {
+        crate::ensure_domain_hooks_registered();
+        cad_scene_ir::text_decode::decode_cad_text_rs(raw)
+    }
+
+    pub fn decode_cad_text_with_font_rs(raw: &str, font_name: &str) -> String {
+        crate::ensure_domain_hooks_registered();
+        cad_scene_ir::text_decode::decode_cad_text_with_font_rs(raw, font_name)
+    }
+
+    pub fn decode_cad_text_with_font_cp_rs(
+        raw: &str,
+        font_name: &str,
+        code_page: &str,
+    ) -> (String, usize, bool) {
+        crate::ensure_domain_hooks_registered();
+        cad_scene_ir::text_decode::decode_cad_text_with_font_cp_rs(raw, font_name, code_page)
+    }
+
+    pub fn strip_mtext_formatting(raw: &str) -> String {
+        crate::ensure_domain_hooks_registered();
+        cad_scene_ir::text_decode::strip_mtext_formatting(raw)
+    }
+
+    pub fn strip_mtext_formatting_with_font(raw: &str, font_name: &str) -> String {
+        crate::ensure_domain_hooks_registered();
+        cad_scene_ir::text_decode::strip_mtext_formatting_with_font(raw, font_name)
+    }
+}
 pub(crate) use text_decode::*;
-pub use cad_kernel::{domain_lexicons_disabled, CadUnits, DegradationMeta, PhysicalMm, ScaleContext};
-pub use text_decode::{MAX_MINSERT_GRID, DrawingScaleContext, register_heap_collector, maybe_trim_heap, decode_cad_text_with_font_cp_rs, decode_cad_text_with_font_rs, decode_cad_text_rs, strip_mtext_formatting, strip_mtext_formatting_with_font, MAX_SAFE_COORD, DEFAULT_MAX_OLE_BYTES};
+pub use cad_kernel::{
+    domain_lexicons_disabled, CadUnits, DegradationMeta, PhysicalMm, ScaleContext,
+};
+pub use text_decode::{
+    decode_cad_text_rs, decode_cad_text_with_font_cp_rs, decode_cad_text_with_font_rs,
+    maybe_trim_heap, register_heap_collector, strip_mtext_formatting,
+    strip_mtext_formatting_with_font, DrawingScaleContext, DEFAULT_MAX_OLE_BYTES,
+    MAX_MINSERT_GRID, MAX_SAFE_COORD,
+};
 pub(crate) use doc_loader::*;
+pub use doc_loader::request_doc_id;
+pub use doc_loader::{
+    check_expansion_budget, check_ole_budget, clear_cad_doc_cache, entity_aci_rs,
+    entity_is_visible, estimate_expanded_entities, load_cad_doc, load_cad_doc_cached,
+    load_cad_doc_cached_with_hit, rot_xy, CachedCadDoc, ProbeInfo, DEFAULT_MAX_EXPANDED_ENTITIES,
+};
 pub use doc_loader::{
     with_request_layout_snapshot, with_request_snapshot,
     with_request_snapshot as with_measure_snapshot,
 };
-pub use doc_loader::request_doc_id;
-pub use doc_loader::{ProbeInfo, DEFAULT_MAX_EXPANDED_ENTITIES, estimate_expanded_entities, check_expansion_budget, check_ole_budget, load_cad_doc, CachedCadDoc, clear_cad_doc_cache, load_cad_doc_cached_with_hit, load_cad_doc_cached, entity_is_visible, entity_aci_rs, rot_xy};
-pub use cache_version::{request_doc_id_or_derive, verify_file_snapshot_version, verify_request_snapshot_version};
-pub(crate) mod geometry_core;
-pub(crate) mod wcs_view;
+pub use cache_version::{
+    request_doc_id_or_derive, verify_file_snapshot_version, verify_request_snapshot_version,
+};
+pub use cad_scene_ir::geometry_core;
+pub use cad_scene_ir::wcs_view;
 pub(crate) use geometry_core::*;
-pub use geometry_core::{ocs_xy, ocs_to_wcs_xy, dxftype_name, collect_layouts, layout_entities, list_target_layouts_for_all, list_target_layouts_for_all_file, resolve_active_layout, resolve_active_layout_with_reason, resolve_measure_layout_with_reason, detect_ucs_deg, eval_spline_2d, BBoxDict, LayoutSummary, TextItem};
+pub use geometry_core::{
+    collect_layouts, detect_ucs_deg, dxftype_name, eval_spline_2d, layout_entities,
+    list_target_layouts_for_all, list_target_layouts_for_all_file, ocs_to_wcs_xy, ocs_xy,
+    resolve_active_layout, resolve_active_layout_with_reason, resolve_measure_layout_with_reason,
+    BBoxDict, LayoutSummary, TextItem,
+};
 pub(crate) mod dimensions_scale;
 pub(crate) use dimensions_scale::*;
-pub use dimensions_scale::{DimBoundTarget, DimItem, DimScaleSample, NativeTableItem, DesignNoteBlock, TitleCandidate, CalibratedScale, OtherLayoutHint, RejectedTitleField, TitleBlockInfo, VerticalLabelItem, CalloutClusterItem, TextRowItem, GridCellItem, GridTableItem, UnitMismatchWarning, detect_unit_mismatch_from_texts, ScaleZoneRow, detect_unit_mismatch_for_doc, DynamicFieldItem, PaperLayoutSummary, EntityRow, InspectOutput, BlockStatRow, LayerStatRow, StatsOutput, rule_telemetry};
+pub use dimensions_scale::{
+    detect_unit_mismatch_for_doc, detect_unit_mismatch_from_texts, rule_telemetry, BlockStatRow,
+    CalibratedScale, CalloutClusterItem, DesignNoteBlock, DimBoundTarget, DimItem, DimScaleSample,
+    DynamicFieldItem, EntityRow, GridCellItem, GridTableItem, InspectOutput, LayerStatRow,
+    NativeTableItem, OtherLayoutHint, PaperLayoutSummary, RejectedTitleField, ScaleZoneRow,
+    StatsOutput, TextRowItem, TitleBlockInfo, TitleCandidate, UnitMismatchWarning,
+    VerticalLabelItem,
+};
 pub use json_projection::{apply_token_budget, project_fields};
 pub use response_envelope::{
     BlockInstancesPageBody, InspectBody, InspectCliEnvelope, InspectFramesSection,
@@ -153,11 +388,16 @@ pub use response_envelope::{
 };
 pub(crate) mod inspect_engine;
 pub(crate) use inspect_engine::*;
-pub use inspect_engine::{inspect_for_output, inspect_for_output_scoped, inspect_for_output_with_aliases, InspectOutputOpts, inspect_impl, inspect_impl_with_opts, inspect_doc_rs, inspect_doc_rs_with_opts, inspect_doc_rs_with_aliases, parse_fields_set, truncate_json_array, format_inspect_obj_value, attach_frames_to_inspect_obj, apply_inspect_token_budget, apply_multi_layout_inspect_token_budget};
+pub use inspect_engine::{
+    apply_inspect_token_budget, apply_multi_layout_inspect_token_budget,
+    attach_frames_to_inspect_obj, format_inspect_obj_value, inspect_doc_rs,
+    inspect_doc_rs_with_aliases, inspect_doc_rs_with_opts, inspect_for_output,
+    inspect_for_output_scoped, inspect_for_output_with_aliases, inspect_impl,
+    inspect_impl_with_opts, parse_fields_set, truncate_json_array, InspectOutputOpts,
+};
 pub(crate) mod titleblock_tables;
 pub(crate) use titleblock_tables::*;
 pub(crate) mod measure_search;
-pub(crate) use measure_search::*;
 pub use measure_search::{
     measure_only, measure_only_typed, search_file_rs, search_file_rs_filtered_paged,
     search_file_rs_paged, search_file_rs_with_opts, search_inspect_output,

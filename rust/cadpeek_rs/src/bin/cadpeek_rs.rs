@@ -5592,6 +5592,7 @@ fn run() -> Result<(), CadError> {
 }
 
 fn main() -> ExitCode {
+    _rust_core::ensure_domain_hooks_registered();
     let want_json = std::env::args().any(|a| a == "--json");
     match run() {
         Ok(()) => ExitCode::SUCCESS,
