@@ -4,6 +4,9 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 
 ## [Unreleased]
 
+- `query --type` (MCP `cad_query` `types`) now rejects entity types that are neither known nor present in the drawing with `INVALID_ARGS` (exit 2), listing common valid values and a `did you mean` suggestion (`TXT` -> `TEXT`), instead of silently returning zero rows (#258). Known types that the drawing lacks (e.g. `3DSOLID`) still return `total: 0`.
+- `annotate --create`: layer `color` is optional and defaults to 7; spec errors in `layers`, `blocks`, `linetypes`, `dimension_styles`, `text_styles` and `layouts` name the element (`layers[1]: missing field 'name'`) and point to `schema annotate` (#259). The generic `INVALID_ARGS` hint now says to fix the named argument and run `maiyulao-cad schema <command>`, instead of mentioning mutually exclusive filter flags.
+
 ## [11.7.0] - 2026-12-21
 
 **全引擎单源架构收敛（Wave 1–5 彻底清零老遍历器）、2D 语义房间算量与 0 层炸开符号计数、多源比例共识、天正 `TCH_DIMENSION2` 解码与 Windows/MCP 全面加固 · Full Single-Source Scene Convergence (Waves 1–5), 2D Semantic Takeoff & 0-Layer Exploded Symbols, Multi-Source Scale Consensus, Tianzheng `TCH_DIMENSION2` & Cross-Platform Hardening**
