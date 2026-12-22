@@ -3510,7 +3510,11 @@ fn build_tb_from_fields(
         None
     } else {
         match tb_lookup_slot(&fields, CanonicalTbSlot::DrawingTitle) {
-            Some(v) => {
+            Some(raw_v) => {
+                let v = tb_hooks()
+                    .and_then(|h| (h.strip_title_prefix)(&raw_v))
+                    .map(str::to_string)
+                    .unwrap_or(raw_v);
                 if let Some(reason) = tb_boilerplate_reason(&v) {
                     crate::rule_telemetry::record_hit("titleblock.reject_title_boilerplate");
                     fields_rejected.push(RejectedTitleField {
@@ -3555,7 +3559,11 @@ fn build_tb_from_fields(
     } else {
         tb_lookup_slot(&fields, CanonicalTbSlot::Scale)
     } {
-        Some(v) => {
+        Some(raw_v) => {
+            let v = tb_hooks()
+                .and_then(|h| (h.strip_scale_prefix)(&raw_v))
+                .map(str::to_string)
+                .unwrap_or(raw_v);
             if let Some(reason) = validate_scale_bnf(&v) {
                 crate::rule_telemetry::record_hit("titleblock.reject_scale");
                 fields_rejected.push(RejectedTitleField {

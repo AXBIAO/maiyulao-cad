@@ -2750,7 +2750,11 @@ pub(crate) fn extract_title_block_rs_with_aliases(
         &fields,
         crate::cad_protocol::CanonicalTbSlot::DrawingTitle,
     ) {
-        Some(v) => {
+        Some(raw_v) => {
+            let v = crate::cad_protocol::tb_hooks()
+                .and_then(|h| (h.strip_title_prefix)(&raw_v))
+                .map(str::to_string)
+                .unwrap_or(raw_v);
             if let Some(reason) = boilerplate_reason(&v) {
                 rule_telemetry::record_hit("titleblock.reject_title_boilerplate");
                 fields_rejected.push(RejectedTitleField {
@@ -2788,7 +2792,11 @@ pub(crate) fn extract_title_block_rs_with_aliases(
         &fields,
         crate::cad_protocol::CanonicalTbSlot::Scale,
     ) {
-        Some(v) => {
+        Some(raw_v) => {
+            let v = crate::cad_protocol::tb_hooks()
+                .and_then(|h| (h.strip_scale_prefix)(&raw_v))
+                .map(str::to_string)
+                .unwrap_or(raw_v);
             if let Some(reason) = validate_title_scale(&v) {
                 rule_telemetry::record_hit("titleblock.reject_scale");
                 fields_rejected.push(RejectedTitleField {

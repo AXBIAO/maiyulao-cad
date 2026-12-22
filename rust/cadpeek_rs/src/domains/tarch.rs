@@ -918,6 +918,9 @@ pub fn decode_binary_tarch_fields(
                     }
                 }
             }
+            if verts.len() >= 3 {
+                verts = crate::domains::tarch_binary::trim_diagonal_outlier_bookends(verts);
+            }
             // A lone pair with no corroborating structure is only credible when it is
             // axis-aligned (the dominant real case); two unrelated noise points otherwise
             // draw a garbage diagonal across the sheet.
