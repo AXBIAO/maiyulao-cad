@@ -6,7 +6,7 @@
 //! - **BigFont 1.0** (`AutoCAD-86 bigfont 1.0\r\n\x1a` — GB2312/GBK/GB18030 CJK double-byte fonts)
 
 use acadrust::{CadDocument, EntityType, TextStyle};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_4, PI};
 use std::fs;
 pub mod builtin_shx;
@@ -1639,7 +1639,31 @@ pub fn find_missing_shx_fonts_with_registry(
         }
     }
 
-    let mut missing: BTreeSet<String> = BTreeSet::new();
+    let mut missing: BTreeMap<String, String> = BTreeMap::new();
+    let mut record_missing = |raw: &str| {
+        let label = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
+        let key = normalize_shx_key(label);
+        if key.is_empty() {
+            return;
+        }
+        let candidate = label.to_string();
+        missing
+            .entry(key)
+            .and_modify(|existing| {
+                // Prefer explicit `.shx` lowercase form over bare uppercase stem (e.g. `gbcbig.shx` over `GBCBIG`).
+                let cand_shx = candidate.to_ascii_lowercase().ends_with(".shx");
+                let cur_shx = existing.to_ascii_lowercase().ends_with(".shx");
+                let cand_lower = candidate == candidate.to_ascii_lowercase();
+                let cur_lower = *existing == existing.to_ascii_lowercase();
+                if (cand_shx && !cur_shx)
+                    || (cand_shx == cur_shx && cand_lower && !cur_lower)
+                    || (cand_shx == cur_shx && cand_lower == cur_lower && candidate < *existing)
+                {
+                    *existing = candidate.clone();
+                }
+            })
+            .or_insert(candidate);
+    };
     for style in doc.text_styles.iter() {
         let style_used = used_styles.contains(&style.name.to_ascii_lowercase());
         let primary = style.font_file.trim();
@@ -1654,8 +1678,7 @@ pub fn find_missing_shx_fonts_with_registry(
                         && is_known_shx_stem(&stem)
                         && (stem != "txt" || style_used));
                 if check_primary && !shx_ref_exists_on_disk(primary, reg) {
-                    let label = primary.rsplit(['/', '\\']).next().unwrap_or(primary).trim();
-                    missing.insert(label.to_string());
+                    record_missing(primary);
                 }
             }
         }
@@ -1665,12 +1688,13 @@ pub fn find_missing_shx_fonts_with_registry(
             let lower = big.to_ascii_lowercase();
             let is_ttf = lower.ends_with(".ttf") || lower.ends_with(".ttc") || lower.ends_with(".otf");
             if !is_ttf && !shx_ref_exists_on_disk(big, reg) {
-                let label = big.rsplit(['/', '\\']).next().unwrap_or(big).trim();
-                missing.insert(label.to_string());
+                record_missing(big);
             }
         }
     }
-    missing.into_iter().collect()
+    let mut out: Vec<String> = missing.into_values().collect();
+    out.sort();
+    out
 }
 
 /// Report referenced `.shx` / BigFont files in `doc.text_styles` that cannot be found on disk.
@@ -2391,5 +2415,26 @@ mod tests {
             ]
         );
         assert!(autocad_font_dirs(&root.path().join("missing")).is_empty());
+    }
+
+    #[test]
+    fn find_missing_shx_fonts_deduplicates_stem_and_prefers_lowercase_shx() {
+        use acadrust::tables::TextStyle;
+        let mut doc = CadDocument::new();
+        let mut s1 = TextStyle::new("S1");
+        s1.font_file = "SIMPLEX".to_string();
+        s1.big_font_file = "GBCBIG".to_string();
+        let mut s2 = TextStyle::new("S2");
+        s2.font_file = "simplex.shx".to_string();
+        s2.big_font_file = "gbcbig.shx".to_string();
+        let mut s3 = TextStyle::new("S3");
+        s3.font_file = "SIMPLEX.SHX".to_string();
+        let _ = doc.text_styles.add(s1);
+        let _ = doc.text_styles.add(s2);
+        let _ = doc.text_styles.add(s3);
+
+        let reg = ShxFontRegistry::default();
+        let missing = find_missing_shx_fonts_with_registry(&doc, &reg);
+        assert_eq!(missing, vec!["gbcbig.shx".to_string(), "simplex.shx".to_string()]);
     }
 }
