@@ -109,6 +109,11 @@ pub(crate) fn tb_is_title_key(k: &str) -> bool {
 }
 
 #[inline]
+pub(crate) fn tb_is_explicit_title_label(s: &str) -> bool {
+    tb_hooks().is_some_and(|h| (h.is_explicit_title_label)(s))
+}
+
+#[inline]
 pub(crate) fn tb_lookup_slot(fields: &BTreeMap<String, String>, slot: CanonicalTbSlot) -> Option<String> {
     tb_hooks().and_then(|h| (h.lookup_canonical_field)(fields, slot))
 }

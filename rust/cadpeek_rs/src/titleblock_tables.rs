@@ -2759,6 +2759,14 @@ pub(crate) fn extract_title_block_rs_with_aliases(
                     reason,
                 });
                 None
+            } else if crate::cad_protocol::tb_is_explicit_title_label(&v) {
+                rule_telemetry::record_hit("titleblock.reject_title_label_key");
+                fields_rejected.push(RejectedTitleField {
+                    field: "drawing_title".to_string(),
+                    value: v,
+                    reason: "label_key_not_value",
+                });
+                None
             } else {
                 Some(v)
             }
@@ -3416,6 +3424,17 @@ mod tests {
             "outlier giant room heading must not hijack ungridded title candidate: {:?}",
             tb.drawing_title_candidate
         );
+    }
+
+    #[test]
+    fn explicit_title_label_rejects_bilingual_header_labels_only() {
+        assert!(crate::cad_protocol::tb_is_explicit_title_label("图纸名称"));
+        assert!(crate::cad_protocol::tb_is_explicit_title_label("Drawing Title"));
+        assert!(crate::cad_protocol::tb_is_explicit_title_label("DRAWING TITLE"));
+        assert!(crate::cad_protocol::tb_is_explicit_title_label("图名"));
+        assert!(crate::cad_protocol::tb_is_explicit_title_label("Sheet Title"));
+        assert!(!crate::cad_protocol::tb_is_explicit_title_label("屋顶平面图"));
+        assert!(!crate::cad_protocol::tb_is_explicit_title_label("Ground Floor Plan"));
     }
 
     #[test]
